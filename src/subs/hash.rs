@@ -47,7 +47,11 @@ mod tests {
         let word = |off: usize| -> u64 {
             let mut v: u64 = 0;
             for k in 0..8 {
-                let b = if off + k < size { data[off + k] as u64 } else { 0 };
+                let b = if off + k < size {
+                    data[off + k] as u64
+                } else {
+                    0
+                };
                 v |= b << (8 * k);
             }
             v
@@ -141,6 +145,9 @@ mod tests {
     fn wraps_on_overflow() {
         let data = vec![0xFFu8; 65536 * 2];
         let mut c = std::io::Cursor::new(data.clone());
-        assert_eq!(hash_reader(&mut c, data.len() as u64).unwrap(), reference(&data));
+        assert_eq!(
+            hash_reader(&mut c, data.len() as u64).unwrap(),
+            reference(&data)
+        );
     }
 }

@@ -32,6 +32,10 @@ pub fn prepare(
 /// downloaded. An in-progress episode (unwatched with a resume point) counts as unwatched, so
 /// when it is the next one after the last watched it is the first item of the window.
 /// A rewatch in progress (watched with offset) counts as watched.
+///
+/// Fallback: when nothing unwatched remains after the last watched episode (e.g. the finale or
+/// the newest video of a channel was watched first) but earlier episodes are still unwatched,
+/// the window starts at the earliest unwatched episode instead of being empty.
 pub fn window_from(eps: &[EpisodeState], min_start: usize, keep: usize) -> Vec<String> {
     if keep == 0 || min_start >= eps.len() {
         return Vec::new();
@@ -41,12 +45,19 @@ pub fn window_from(eps: &[EpisodeState], min_start: usize, keep: usize) -> Vec<S
         .rposition(|e| e.watched)
         .map(|i| min_start + i + 1)
         .unwrap_or(min_start);
-    eps[start..]
-        .iter()
-        .filter(|e| !e.watched)
-        .take(keep)
-        .map(|e| e.rating_key.clone())
-        .collect()
+    let pick = |from: usize| -> Vec<String> {
+        eps[from..]
+            .iter()
+            .filter(|e| !e.watched)
+            .take(keep)
+            .map(|e| e.rating_key.clone())
+            .collect()
+    };
+    let v = pick(start);
+    if v.is_empty() && start > min_start {
+        return pick(min_start);
+    }
+    v
 }
 
 /// Show rule window: next `keep` unwatched episodes of the whole show.
@@ -86,6 +97,17 @@ mod tests {
     }
     fn keys(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn falls_back_to_earliest_unwatched_when_last_episodes_watched() {
+        let eps = vec![
+            ep(1, 1, false, 0),
+            ep(1, 2, false, 0),
+            ep(1, 3, false, 0),
+            ep(1, 4, true, 0),
+        ];
+        assert_eq!(show_window(eps, 2, false), keys(&["s1e1", "s1e2"]));
     }
 
     #[test]

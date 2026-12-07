@@ -1,5 +1,7 @@
-//! Pure player logic: resume offsets, next-episode selection, language options.
+//! Pure player logic: resume offsets, next-episode selection, language options, stream
+//! URLs and per-file mpv properties.
 use crate::model::{Item, ItemKind, Subtitle, WatchState};
+use crate::plex::StreamInfo;
 
 /// Offsets this close to the end (fraction of duration) restart from the beginning.
 const NEAR_END_FRACTION: f64 = 0.98;
@@ -43,6 +45,47 @@ pub fn next_episode<'a>(
         .filter(|i| episode_key(i) > cur)
         .filter(|i| i.local_path.as_deref().is_some_and(&exists))
         .min_by_key(|i| episode_key(i))
+}
+
+/// The episode after `current` in a server episode list (strict (season, episode) order).
+pub fn next_entry<'a>(
+    eps: &'a [crate::plex::Entry],
+    current: &Item,
+) -> Option<&'a crate::plex::Entry> {
+    let cur = episode_key(current);
+    eps.iter()
+        .filter(|e| e.kind == "episode" && e.rating_key != current.rating_key)
+        .filter_map(|e| Some(((e.season_index?, e.episode_index?), e)))
+        .filter(|(k, _)| *k > cur)
+        .min_by_key(|(k, _)| *k)
+        .map(|(_, e)| e)
+}
+
+/// For offline autoplay: the next downloaded episode, plus the immediate successor in order if
+/// that one was skipped because it isn't downloaded.
+pub fn offline_next<'a>(
+    items: &'a [Item],
+    current: &Item,
+    exists: impl Fn(&str) -> bool,
+) -> Option<(&'a Item, Option<&'a Item>)> {
+    let next = next_episode(items, current, &exists)?;
+    let cur = episode_key(current);
+    let skipped = items
+        .iter()
+        .filter(|i| i.kind == ItemKind::Episode && i.rating_key != current.rating_key)
+        .filter(|i| episode_key(i) > cur)
+        .min_by_key(|i| episode_key(i))
+        .filter(|s| s.rating_key != next.rating_key);
+    Some((next, skipped))
+}
+
+/// "S01E04".
+pub fn episode_code(i: &Item) -> String {
+    format!(
+        "S{:02}E{:02}",
+        i.season_index.unwrap_or(0),
+        i.episode_index.unwrap_or(0)
+    )
 }
 
 /// "S01E03 - Title" for OSD messages.
@@ -140,7 +183,7 @@ pub fn lang_rank(lang: Option<&str>, prefs: &[String]) -> Option<usize> {
 
 /// Pick which sidecar subtitle (index into `subs`) should be selected when mpv selected none:
 /// best language preference first, then regular over SDH over forced.
-pub fn pick_subtitle(subs: &[Subtitle], prefs: &[String]) -> Option<usize> {
+pub fn pick_subtitle(subs: &[SubSpec], prefs: &[String]) -> Option<usize> {
     subs.iter()
         .enumerate()
         .filter_map(|(i, s)| {
@@ -156,6 +199,137 @@ pub fn pick_subtitle(subs: &[Subtitle], prefs: &[String]) -> Option<usize> {
         })
         .min_by_key(|(k, _)| *k)
         .map(|(_, i)| i)
+}
+
+/// Where a request's media comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Local,
+    Stream,
+}
+
+impl Source {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Source::Local => "local",
+            Source::Stream => "stream",
+        }
+    }
+}
+
+/// An external subtitle to add with `sub-add`: a local file or a URL on the Plex server.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubSpec {
+    pub url: String,
+    pub title: Option<String>,
+    pub language: Option<String>,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+}
+
+impl SubSpec {
+    pub fn is_remote(&self) -> bool {
+        self.url.starts_with("http://") || self.url.starts_with("https://")
+    }
+
+    pub fn from_local(s: &Subtitle) -> SubSpec {
+        SubSpec {
+            url: s.local_path.clone(),
+            title: s.title.clone(),
+            language: s.language.clone(),
+            forced: s.forced,
+            hearing_impaired: s.hearing_impaired,
+        }
+    }
+
+    /// Track title shown in mpv's menu.
+    pub fn display_title(&self) -> String {
+        let mut t = self
+            .title
+            .clone()
+            .or_else(|| self.language.clone())
+            .unwrap_or_else(|| "External".into());
+        if self.forced && !t.to_lowercase().contains("forced") {
+            t.push_str(" (forced)");
+        }
+        if self.hearing_impaired && !t.to_lowercase().contains("sdh") {
+            t.push_str(" (SDH)");
+        }
+        t
+    }
+}
+
+/// Join the server base URL and a server path.
+pub fn server_url(base: &str, path: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if path.starts_with('/') {
+        format!("{base}{path}")
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
+/// URL mpv streams the original file from (`download=0`: no "download" accounting on the server).
+pub fn stream_url(base: &str, part_key: &str) -> String {
+    let sep = if part_key.contains('?') { '&' } else { '?' };
+    format!("{}{sep}download=0", server_url(base, part_key))
+}
+
+/// Plex sidecar subtitle streams (those with a `key`) as URLs on the server.
+pub fn plex_sub_specs(base: &str, streams: &[StreamInfo]) -> Vec<SubSpec> {
+    streams
+        .iter()
+        .filter(|s| s.stream_type == 3)
+        .filter_map(|s| {
+            let key = s.key.as_deref()?;
+            Some(SubSpec {
+                url: server_url(base, key),
+                title: s.display_title.clone().or_else(|| s.title.clone()),
+                language: s.language_code.clone(),
+                forced: s.forced,
+                hearing_impaired: s.hearing_impaired,
+            })
+        })
+        .collect()
+}
+
+/// Value of mpv's `http-header-fields` (comma-separated list) for authenticated requests.
+pub fn http_header_fields(token: &str, client_id: &str, product: &str) -> String {
+    // Commas separate list entries; strip them (and newlines) from values to keep the list intact.
+    let clean = |v: &str| v.replace([',', '\r', '\n'], "");
+    format!(
+        "X-Plex-Token: {},X-Plex-Client-Identifier: {},X-Plex-Product: {}",
+        clean(token),
+        clean(client_id),
+        clean(product)
+    )
+}
+
+/// mpv properties set before each `loadfile`. Every load sets the same keys so nothing leaks
+/// from a stream into a following local file (e.g. the token header) or vice versa.
+pub fn load_props(source: Source, headers: Option<&str>) -> Vec<(String, String)> {
+    let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
+    match source {
+        Source::Stream => vec![
+            kv("http-header-fields", headers.unwrap_or("")),
+            kv("cache", "yes"),
+            kv("demuxer-max-bytes", "512MiB"),
+            kv("demuxer-readahead-secs", "60"),
+            kv("network-timeout", "30"),
+            kv(
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=10",
+            ),
+        ],
+        Source::Local => vec![
+            kv("http-header-fields", ""),
+            kv("cache", "auto"),
+            kv("demuxer-max-bytes", "150MiB"),
+            kv("demuxer-readahead-secs", "1"),
+            kv("network-timeout", "60"),
+            kv("stream-lavf-o", ""),
+        ],
+    }
 }
 
 #[cfg(test)]
@@ -274,18 +448,12 @@ mod tests {
 
     #[test]
     fn subtitle_pick() {
-        let sub = |lang: &str, forced: bool, hi: bool| Subtitle {
-            id: 0,
-            server_id: "s".into(),
-            rating_key: "1".into(),
+        let sub = |lang: &str, forced: bool, hi: bool| SubSpec {
+            url: "x.srt".into(),
+            title: None,
             language: Some(lang.into()),
-            codec: None,
-            source: "manual".into(),
             forced,
             hearing_impaired: hi,
-            title: None,
-            local_path: "x.srt".into(),
-            created_at: 0,
         };
         let prefs = vec!["no".to_string(), "en".to_string()];
         let subs = vec![
@@ -296,5 +464,85 @@ mod tests {
         assert_eq!(pick_subtitle(&subs, &prefs), Some(2));
         assert_eq!(pick_subtitle(&subs[..2], &prefs), Some(1));
         assert_eq!(pick_subtitle(&[sub("swe", false, false)], &prefs), None);
+    }
+
+    #[test]
+    fn stream_urls_and_props() {
+        assert_eq!(
+            stream_url("http://h:32400/", "/library/parts/1/2/file.mkv"),
+            "http://h:32400/library/parts/1/2/file.mkv?download=0"
+        );
+        assert_eq!(
+            stream_url("http://h", "/p?x=1"),
+            "http://h/p?x=1&download=0"
+        );
+        assert_eq!(
+            server_url("http://h/", "library/streams/5"),
+            "http://h/library/streams/5"
+        );
+        let h = http_header_fields("to,ken", "cid", "Plex Offline");
+        assert_eq!(
+            h,
+            "X-Plex-Token: token,X-Plex-Client-Identifier: cid,X-Plex-Product: Plex Offline"
+        );
+        let s = load_props(Source::Stream, Some(&h));
+        let l = load_props(Source::Local, None);
+        let get =
+            |v: &[(String, String)], k: &str| v.iter().find(|(n, _)| n == k).unwrap().1.clone();
+        assert_eq!(get(&s, "http-header-fields"), h);
+        assert_eq!(get(&s, "cache"), "yes");
+        assert_eq!(get(&s, "demuxer-max-bytes"), "512MiB");
+        assert!(get(&s, "stream-lavf-o").contains("reconnect_streamed=1"));
+        // Local loads reset every key a stream sets (no token leaks into later loads).
+        let keys = |v: &[(String, String)]| v.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&s), keys(&l));
+        assert_eq!(get(&l, "http-header-fields"), "");
+    }
+
+    #[test]
+    fn plex_sidecar_subs() {
+        let st = |id: i64, ty: i32, key: Option<&str>| StreamInfo {
+            id,
+            stream_type: ty,
+            codec: Some("srt".into()),
+            language_code: Some("eng".into()),
+            display_title: Some("English (SRT External)".into()),
+            title: None,
+            forced: false,
+            hearing_impaired: id == 3,
+            key: key.map(String::from),
+            selected: false,
+        };
+        let streams = vec![
+            st(1, 1, None),
+            st(2, 3, None), // embedded: in the file already
+            st(3, 3, Some("/library/streams/3")),
+            st(4, 2, None),
+        ];
+        let subs = plex_sub_specs("http://h:1/", &streams);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].url, "http://h:1/library/streams/3");
+        assert!(subs[0].is_remote());
+        assert_eq!(subs[0].language.as_deref(), Some("eng"));
+        assert_eq!(subs[0].display_title(), "English (SRT External) (SDH)");
+    }
+
+    #[test]
+    fn offline_next_reports_skipped_episode() {
+        let items = vec![
+            ep("a", 1, 1, true),
+            ep("b", 1, 2, false),
+            ep("c", 1, 3, true),
+        ];
+        let all = |_: &str| true;
+        let (n, sk) = offline_next(&items, &items[0], all).unwrap();
+        assert_eq!(
+            (n.rating_key.as_str(), sk.map(|s| s.rating_key.as_str())),
+            ("c", Some("b"))
+        );
+        assert_eq!(episode_code(sk.unwrap()), "S01E02");
+        let (n, sk) = offline_next(&items, &items[1], all).unwrap();
+        assert_eq!((n.rating_key.as_str(), sk.is_none()), ("c", true));
+        assert!(offline_next(&items, &items[2], all).is_none());
     }
 }

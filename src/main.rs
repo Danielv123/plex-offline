@@ -31,8 +31,15 @@ fn parse_args() -> anyhow::Result<Args> {
         match arg.as_str() {
             "--headless" => a.headless = true,
             "--autostart" => a.autostart = true,
-            "--data-dir" => a.data_dir = Some(PathBuf::from(it.next().ok_or_else(|| anyhow::anyhow!("--data-dir needs a path"))?)),
-            s if s.starts_with("--data-dir=") => a.data_dir = Some(PathBuf::from(&s["--data-dir=".len()..])),
+            "--data-dir" => {
+                a.data_dir = Some(PathBuf::from(
+                    it.next()
+                        .ok_or_else(|| anyhow::anyhow!("--data-dir needs a path"))?,
+                ))
+            }
+            s if s.starts_with("--data-dir=") => {
+                a.data_dir = Some(PathBuf::from(&s["--data-dir=".len()..]))
+            }
             other => anyhow::bail!("unknown argument: {other}"),
         }
     }
@@ -46,12 +53,19 @@ fn main() -> anyhow::Result<()> {
     if let Some(d) = &args.data_dir {
         let d = std::path::absolute(d)?;
         // A custom data dir is a separate instance (e.g. for testing next to the real one).
-        mutex_name = format!("{mutex_name}-{:x}", fnv(&d.to_string_lossy().to_lowercase()));
+        mutex_name = format!(
+            "{mutex_name}-{:x}",
+            fnv(&d.to_string_lossy().to_lowercase())
+        );
         paths.data_dir = d;
     }
     paths.ensure()?;
     let _log_guard = app::system::init_logging(&paths.log_dir())?;
-    tracing::info!("Plex Offline {} starting, data dir {}", env!("CARGO_PKG_VERSION"), paths.data_dir.display());
+    tracing::info!(
+        "Plex Offline {} starting, data dir {}",
+        env!("CARGO_PKG_VERSION"),
+        paths.data_dir.display()
+    );
 
     let instance = match app::system::single_instance(&mutex_name, &paths.data_dir)? {
         Ok(g) => g,
@@ -66,7 +80,9 @@ fn main() -> anyhow::Result<()> {
 
     let db = db::Db::open(&paths.db_file())?;
     db.requeue_interrupted()?;
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let app = rt.block_on(async { app::App::new(db, paths) })?;
 
     let settings = app.settings();
@@ -79,9 +95,11 @@ fn main() -> anyhow::Result<()> {
 
     let addr = rt.block_on(async {
         app::start_services(&app);
+        app::tray::spawn_notifier(app.clone());
         web::serve(app.clone()).await
     })?;
     let url = format!("http://{addr}/");
+    app::system::spawn_keep_awake(app.clone());
     instance.publish_url(&url);
 
     // Ctrl+C (console / headless) triggers graceful shutdown.
@@ -116,5 +134,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn fnv(s: &str) -> u64 {
-    s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    })
 }

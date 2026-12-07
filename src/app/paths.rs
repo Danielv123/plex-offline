@@ -23,13 +23,18 @@ impl Paths {
         } else if exe_dir.join("data").is_dir() || exe_dir.join("portable.txt").exists() {
             exe_dir.join("data")
         } else {
-            dirs::data_local_dir().unwrap_or_else(|| exe_dir.clone()).join("PlexOffline")
+            dirs::data_local_dir()
+                .unwrap_or_else(|| exe_dir.clone())
+                .join("PlexOffline")
         };
         Paths { data_dir, exe_dir }
     }
 
     pub fn for_dir(data_dir: PathBuf) -> Paths {
-        Paths { exe_dir: data_dir.clone(), data_dir }
+        Paths {
+            exe_dir: data_dir.clone(),
+            data_dir,
+        }
     }
 
     pub fn ensure(&self) -> std::io::Result<()> {
@@ -57,6 +62,8 @@ impl Paths {
         if self.data_dir.starts_with(&self.exe_dir) {
             return self.data_dir.join("media");
         }
-        dirs::video_dir().unwrap_or_else(|| self.data_dir.clone()).join("Plex Offline")
+        dirs::video_dir()
+            .unwrap_or_else(|| self.data_dir.clone())
+            .join("Plex Offline")
     }
 }

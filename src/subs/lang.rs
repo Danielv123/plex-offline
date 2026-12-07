@@ -57,11 +57,41 @@ pub static LANGS: &[Lang] = &[
     lang!("swe", Some("sv"), "Swedish", W1252, ["swedish", "svenska"]),
     lang!("dan", Some("da"), "Danish", W1252, ["danish", "dansk"]),
     lang!("fin", Some("fi"), "Finnish", W1252, ["finnish", "suomi"]),
-    lang!("ice", Some("is"), "Icelandic", W1252, ["isl", "icelandic", "íslenska"]),
-    lang!("ger", Some("de"), "German", W1252, ["deu", "german", "deutsch"]),
-    lang!("dut", Some("nl"), "Dutch", W1252, ["nld", "dutch", "nederlands", "flemish"]),
-    lang!("fre", Some("fr"), "French", W1252, ["fra", "french", "français", "francais"]),
-    lang!("spa", Some("es"), "Spanish", W1252, ["spanish", "español", "espanol", "castilian"]),
+    lang!(
+        "ice",
+        Some("is"),
+        "Icelandic",
+        W1252,
+        ["isl", "icelandic", "íslenska"]
+    ),
+    lang!(
+        "ger",
+        Some("de"),
+        "German",
+        W1252,
+        ["deu", "german", "deutsch"]
+    ),
+    lang!(
+        "dut",
+        Some("nl"),
+        "Dutch",
+        W1252,
+        ["nld", "dutch", "nederlands", "flemish"]
+    ),
+    lang!(
+        "fre",
+        Some("fr"),
+        "French",
+        W1252,
+        ["fra", "french", "français", "francais"]
+    ),
+    lang!(
+        "spa",
+        Some("es"),
+        "Spanish",
+        W1252,
+        ["spanish", "español", "espanol", "castilian"]
+    ),
     lang!("ita", Some("it"), "Italian", W1252, ["italian", "italiano"]),
     lang!(
         "por",
@@ -75,19 +105,67 @@ pub static LANGS: &[Lang] = &[
         Some("pt-BR"),
         "Portuguese (Brazil)",
         W1252,
-        ["pt-br", "pb", "brazilian", "brazilian portuguese", "portuguese (brazil)"]
+        [
+            "pt-br",
+            "pb",
+            "brazilian",
+            "brazilian portuguese",
+            "portuguese (brazil)"
+        ]
     ),
     lang!("cat", Some("ca"), "Catalan", W1252, ["catalan", "català"]),
-    lang!("baq", Some("eu"), "Basque", W1252, ["eus", "basque", "euskara"]),
+    lang!(
+        "baq",
+        Some("eu"),
+        "Basque",
+        W1252,
+        ["eus", "basque", "euskara"]
+    ),
     lang!("glg", Some("gl"), "Galician", W1252, ["galician", "galego"]),
     lang!("gle", Some("ga"), "Irish", W1252, ["irish", "gaeilge"]),
-    lang!("wel", Some("cy"), "Welsh", W1252, ["cym", "welsh", "cymraeg"]),
-    lang!("alb", Some("sq"), "Albanian", W1250, ["sqi", "albanian", "shqip"]),
+    lang!(
+        "wel",
+        Some("cy"),
+        "Welsh",
+        W1252,
+        ["cym", "welsh", "cymraeg"]
+    ),
+    lang!(
+        "alb",
+        Some("sq"),
+        "Albanian",
+        W1250,
+        ["sqi", "albanian", "shqip"]
+    ),
     lang!("pol", Some("pl"), "Polish", W1250, ["polish", "polski"]),
-    lang!("cze", Some("cs"), "Czech", W1250, ["ces", "czech", "čeština", "cestina"]),
-    lang!("slo", Some("sk"), "Slovak", W1250, ["slk", "slovak", "slovenčina"]),
-    lang!("slv", Some("sl"), "Slovenian", W1250, ["slovenian", "slovene", "slovenščina"]),
-    lang!("hun", Some("hu"), "Hungarian", W1250, ["hungarian", "magyar"]),
+    lang!(
+        "cze",
+        Some("cs"),
+        "Czech",
+        W1250,
+        ["ces", "czech", "čeština", "cestina"]
+    ),
+    lang!(
+        "slo",
+        Some("sk"),
+        "Slovak",
+        W1250,
+        ["slk", "slovak", "slovenčina"]
+    ),
+    lang!(
+        "slv",
+        Some("sl"),
+        "Slovenian",
+        W1250,
+        ["slovenian", "slovene", "slovenščina"]
+    ),
+    lang!(
+        "hun",
+        Some("hu"),
+        "Hungarian",
+        W1250,
+        ["hungarian", "magyar"]
+    ),
     lang!(
         "rum",
         Some("ro"),
@@ -95,47 +173,176 @@ pub static LANGS: &[Lang] = &[
         W1250,
         ["ron", "romanian", "română", "romana", "moldavian"]
     ),
-    lang!("hrv", Some("hr"), "Croatian", W1250, ["scr", "croatian", "hrvatski"]),
+    lang!(
+        "hrv",
+        Some("hr"),
+        "Croatian",
+        W1250,
+        ["scr", "croatian", "hrvatski"]
+    ),
     lang!("bos", Some("bs"), "Bosnian", W1250, ["bosnian", "bosanski"]),
-    lang!("srp", Some("sr"), "Serbian", W1251, ["scc", "serbian", "srpski", "српски"]),
-    lang!("mac", Some("mk"), "Macedonian", W1251, ["mkd", "macedonian", "македонски"]),
-    lang!("bul", Some("bg"), "Bulgarian", W1251, ["bulgarian", "български"]),
+    lang!(
+        "srp",
+        Some("sr"),
+        "Serbian",
+        W1251,
+        ["scc", "serbian", "srpski", "српски"]
+    ),
+    lang!(
+        "mac",
+        Some("mk"),
+        "Macedonian",
+        W1251,
+        ["mkd", "macedonian", "македонски"]
+    ),
+    lang!(
+        "bul",
+        Some("bg"),
+        "Bulgarian",
+        W1251,
+        ["bulgarian", "български"]
+    ),
     lang!("rus", Some("ru"), "Russian", W1251, ["russian", "русский"]),
-    lang!("ukr", Some("uk"), "Ukrainian", W1251, ["ukrainian", "українська"]),
-    lang!("bel", Some("be"), "Belarusian", W1251, ["belarusian", "беларуская"]),
-    lang!("est", Some("et"), "Estonian", "windows-1257", ["estonian", "eesti"]),
-    lang!("lav", Some("lv"), "Latvian", "windows-1257", ["latvian", "latviešu"]),
-    lang!("lit", Some("lt"), "Lithuanian", "windows-1257", ["lithuanian", "lietuvių"]),
-    lang!("gre", Some("el"), "Greek", "windows-1253", ["ell", "greek", "ελληνικά"]),
-    lang!("tur", Some("tr"), "Turkish", "windows-1254", ["turkish", "türkçe", "turkce"]),
-    lang!("heb", Some("he"), "Hebrew", "windows-1255", ["iw", "hebrew", "עברית"]),
-    lang!("ara", Some("ar"), "Arabic", "windows-1256", ["arabic", "العربية"]),
-    lang!("per", Some("fa"), "Persian", "windows-1256", ["fas", "persian", "farsi", "فارسی"]),
+    lang!(
+        "ukr",
+        Some("uk"),
+        "Ukrainian",
+        W1251,
+        ["ukrainian", "українська"]
+    ),
+    lang!(
+        "bel",
+        Some("be"),
+        "Belarusian",
+        W1251,
+        ["belarusian", "беларуская"]
+    ),
+    lang!(
+        "est",
+        Some("et"),
+        "Estonian",
+        "windows-1257",
+        ["estonian", "eesti"]
+    ),
+    lang!(
+        "lav",
+        Some("lv"),
+        "Latvian",
+        "windows-1257",
+        ["latvian", "latviešu"]
+    ),
+    lang!(
+        "lit",
+        Some("lt"),
+        "Lithuanian",
+        "windows-1257",
+        ["lithuanian", "lietuvių"]
+    ),
+    lang!(
+        "gre",
+        Some("el"),
+        "Greek",
+        "windows-1253",
+        ["ell", "greek", "ελληνικά"]
+    ),
+    lang!(
+        "tur",
+        Some("tr"),
+        "Turkish",
+        "windows-1254",
+        ["turkish", "türkçe", "turkce"]
+    ),
+    lang!(
+        "heb",
+        Some("he"),
+        "Hebrew",
+        "windows-1255",
+        ["iw", "hebrew", "עברית"]
+    ),
+    lang!(
+        "ara",
+        Some("ar"),
+        "Arabic",
+        "windows-1256",
+        ["arabic", "العربية"]
+    ),
+    lang!(
+        "per",
+        Some("fa"),
+        "Persian",
+        "windows-1256",
+        ["fas", "persian", "farsi", "فارسی"]
+    ),
     lang!("urd", Some("ur"), "Urdu", "windows-1256", ["urdu"]),
     lang!("hin", Some("hi"), "Hindi", "utf-8", ["hindi", "हिन्दी"]),
     lang!("ben", Some("bn"), "Bengali", "utf-8", ["bengali", "bangla"]),
     lang!("tam", Some("ta"), "Tamil", "utf-8", ["tamil"]),
     lang!("tel", Some("te"), "Telugu", "utf-8", ["telugu"]),
     lang!("tha", Some("th"), "Thai", "windows-874", ["thai", "ไทย"]),
-    lang!("vie", Some("vi"), "Vietnamese", "windows-1258", ["vietnamese", "tiếng việt"]),
-    lang!("ind", Some("id"), "Indonesian", W1252, ["indonesian", "bahasa indonesia"]),
-    lang!("may", Some("ms"), "Malay", W1252, ["msa", "malay", "bahasa melayu"]),
-    lang!("tgl", Some("tl"), "Tagalog", W1252, ["fil", "tagalog", "filipino"]),
+    lang!(
+        "vie",
+        Some("vi"),
+        "Vietnamese",
+        "windows-1258",
+        ["vietnamese", "tiếng việt"]
+    ),
+    lang!(
+        "ind",
+        Some("id"),
+        "Indonesian",
+        W1252,
+        ["indonesian", "bahasa indonesia"]
+    ),
+    lang!(
+        "may",
+        Some("ms"),
+        "Malay",
+        W1252,
+        ["msa", "malay", "bahasa melayu"]
+    ),
+    lang!(
+        "tgl",
+        Some("tl"),
+        "Tagalog",
+        W1252,
+        ["fil", "tagalog", "filipino"]
+    ),
     lang!(
         "chi",
         Some("zh"),
         "Chinese",
         "gbk",
-        ["zho", "chinese", "zh-cn", "zh-hans", "chs", "simplified chinese", "中文"]
+        [
+            "zho",
+            "chinese",
+            "zh-cn",
+            "zh-hans",
+            "chs",
+            "simplified chinese",
+            "中文"
+        ]
     ),
     lang!(
         "zht",
         Some("zh-TW"),
         "Chinese (Traditional)",
         "big5",
-        ["zh-tw", "zh-hant", "zh-hk", "cht", "traditional chinese", "chinese (traditional)"]
+        [
+            "zh-tw",
+            "zh-hant",
+            "zh-hk",
+            "cht",
+            "traditional chinese",
+            "chinese (traditional)"
+        ]
     ),
-    lang!("jpn", Some("ja"), "Japanese", "shift_jis", ["japanese", "日本語"]),
+    lang!(
+        "jpn",
+        Some("ja"),
+        "Japanese",
+        "shift_jis",
+        ["japanese", "日本語"]
+    ),
     lang!("kor", Some("ko"), "Korean", "euc-kr", ["korean", "한국어"]),
     lang!("arm", Some("hy"), "Armenian", "utf-8", ["hye", "armenian"]),
     lang!("geo", Some("ka"), "Georgian", "utf-8", ["kat", "georgian"]),
@@ -174,7 +381,12 @@ pub fn lookup(s: &str) -> Option<&'static Lang> {
 /// Returns None for empty / "undetermined" values.
 pub fn canonical(s: &str) -> Option<String> {
     let t = s.trim().to_lowercase();
-    if t.is_empty() || matches!(t.as_str(), "und" | "unknown" | "xx" | "zxx" | "mul" | "none") {
+    if t.is_empty()
+        || matches!(
+            t.as_str(),
+            "und" | "unknown" | "xx" | "zxx" | "mul" | "none"
+        )
+    {
         return None;
     }
     Some(match lookup(&t) {
@@ -215,7 +427,9 @@ pub fn display_name(code: &str) -> String {
 }
 
 pub fn legacy_encoding(code: Option<&str>) -> &'static str {
-    code.and_then(lookup).map(|l| l.legacy_encoding).unwrap_or(W1252)
+    code.and_then(lookup)
+        .map(|l| l.legacy_encoding)
+        .unwrap_or(W1252)
 }
 
 /// Normalise a settings list (dedupe, keep order).
@@ -254,7 +468,16 @@ mod tests {
         for s in ["en", "eng", "English", "ENGLISH", " en-US ", "en_GB"] {
             assert_eq!(canonical(s).as_deref(), Some("eng"), "{s}");
         }
-        for s in ["no", "nor", "nob", "nb", "Norwegian", "norsk", "Norsk bokmål", "nb-NO"] {
+        for s in [
+            "no",
+            "nor",
+            "nob",
+            "nb",
+            "Norwegian",
+            "norsk",
+            "Norsk bokmål",
+            "nb-NO",
+        ] {
             assert_eq!(canonical(s).as_deref(), Some("nor"), "{s}");
         }
         assert_eq!(canonical("nn").as_deref(), Some("nno"));

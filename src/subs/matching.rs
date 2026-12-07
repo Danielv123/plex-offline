@@ -46,7 +46,11 @@ fn title_tokens(title: &str) -> Vec<String> {
         }
     }
     let t: Vec<String> = tokens(&clean);
-    let filtered: Vec<String> = t.iter().filter(|w| !STOP.contains(&w.as_str())).cloned().collect();
+    let filtered: Vec<String> = t
+        .iter()
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .cloned()
+        .collect();
     if filtered.is_empty() {
         t
     } else {
@@ -55,7 +59,10 @@ fn title_tokens(title: &str) -> Vec<String> {
 }
 
 fn compact(s: &str) -> String {
-    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// Does `text` mention `title` (fuzzy: most title tokens present, or the compacted title appears)?
@@ -178,7 +185,8 @@ pub fn assess_name(item: &Item, name: &str) -> NameMatch {
             if markers.is_empty() {
                 return NameMatch::Unknown;
             }
-            let Some(&(_, _, pos)) = markers.iter().find(|m| m.0 == season && m.1 == episode) else {
+            let Some(&(_, _, pos)) = markers.iter().find(|m| m.0 == season && m.1 == episode)
+            else {
                 return NameMatch::Contradicted;
             };
             let first = markers.iter().map(|m| m.2).min().unwrap_or(pos);
@@ -189,7 +197,10 @@ pub fn assess_name(item: &Item, name: &str) -> NameMatch {
                 return NameMatch::Confirmed;
             }
             // Something names a show before the marker, and it isn't ours: another show.
-            let prefix_words = tokens(prefix).into_iter().filter(|t| t.chars().any(|c| c.is_alphabetic())).count();
+            let prefix_words = tokens(prefix)
+                .into_iter()
+                .filter(|t| t.chars().any(|c| c.is_alphabetic()))
+                .count();
             if prefix_words > 0 && !show.is_empty() {
                 return NameMatch::Contradicted;
             }
@@ -266,7 +277,11 @@ fn parse_ts(s: &str) -> Option<i64> {
         return None;
     }
     let ms_frac: i64 = frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32);
-    let parts: Vec<i64> = hms.split(':').map(|p| p.trim().parse::<i64>()).collect::<Result<_, _>>().ok()?;
+    let parts: Vec<i64> = hms
+        .split(':')
+        .map(|p| p.trim().parse::<i64>())
+        .collect::<Result<_, _>>()
+        .ok()?;
     let secs = match parts.as_slice() {
         [h, m, s] => h * 3600 + m * 60 + s,
         [m, s] => m * 60 + s,
@@ -286,10 +301,18 @@ pub fn check_duration(text: &str, duration_ms: Option<i64>) -> Result<(), String
     };
     let fmt = |ms: i64| format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60);
     if last > d + 5 * 60_000 {
-        return Err(format!("last subtitle at {} but the video is only {} long", fmt(last), fmt(d)));
+        return Err(format!(
+            "last subtitle at {} but the video is only {} long",
+            fmt(last),
+            fmt(d)
+        ));
     }
     if last < d / 2 {
-        return Err(format!("subtitles end at {} but the video is {} long", fmt(last), fmt(d)));
+        return Err(format!(
+            "subtitles end at {} but the video is {} long",
+            fmt(last),
+            fmt(d)
+        ));
     }
     Ok(())
 }
@@ -336,23 +359,38 @@ mod tests {
     #[test]
     fn markers() {
         assert_eq!(
-            episode_markers("Show.S01E02.720p").iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
+            episode_markers("Show.S01E02.720p")
+                .iter()
+                .map(|m| (m.0, m.1))
+                .collect::<Vec<_>>(),
             vec![(1, 2)]
         );
         assert_eq!(
-            episode_markers("Show S01 E02").iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
+            episode_markers("Show S01 E02")
+                .iter()
+                .map(|m| (m.0, m.1))
+                .collect::<Vec<_>>(),
             vec![(1, 2)]
         );
         assert_eq!(
-            episode_markers("show.s01.e02").iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
+            episode_markers("show.s01.e02")
+                .iter()
+                .map(|m| (m.0, m.1))
+                .collect::<Vec<_>>(),
             vec![(1, 2)]
         );
         assert_eq!(
-            episode_markers("Show.S01E02E03").iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
+            episode_markers("Show.S01E02E03")
+                .iter()
+                .map(|m| (m.0, m.1))
+                .collect::<Vec<_>>(),
             vec![(1, 2), (1, 3)]
         );
         assert_eq!(
-            episode_markers("Show.S01E02-E03").iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(),
+            episode_markers("Show.S01E02-E03")
+                .iter()
+                .map(|m| (m.0, m.1))
+                .collect::<Vec<_>>(),
             vec![(1, 2), (1, 3)]
         );
         assert_eq!(
@@ -369,7 +407,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(2, 10)]
         );
-        assert!(episode_markers("Movie.1920x1080.x264").is_empty() || episode_markers("Movie.1920x1080.x264").iter().all(|m| m.0 > 100));
+        assert!(
+            episode_markers("Movie.1920x1080.x264").is_empty()
+                || episode_markers("Movie.1920x1080.x264")
+                    .iter()
+                    .all(|m| m.0 > 100)
+        );
         assert!(episode_markers("Show.720p.x264-GROUP").is_empty());
         assert!(episode_markers("Movie (2001) 1080p").is_empty());
     }
@@ -378,32 +421,74 @@ mod tests {
     fn episode_matching() {
         let mustard = episode("Mustard", 1, 14);
         // The incident: a Simpsons S06E14 subtitle must never be auto-picked for Mustard S01E14.
-        assert_eq!(assess_name(&mustard, "The.Simpsons.S06E14.DVDRip.XviD"), NameMatch::Contradicted);
-        assert_eq!(assess_name(&mustard, "The.Simpsons.S01E14.DVDRip"), NameMatch::Contradicted);
-        assert_eq!(assess_name(&mustard, "The Simpsons 1x14"), NameMatch::Contradicted);
-        assert!(!auto_acceptable(assess(&mustard, &["The.Simpsons.S06E14"]), true));
-        assert_eq!(assess_name(&mustard, "Mustard.S01E14.1080p.WEB.h264-GRP"), NameMatch::Confirmed);
-        assert_eq!(assess_name(&mustard, "mustard s01 e14"), NameMatch::Confirmed);
+        assert_eq!(
+            assess_name(&mustard, "The.Simpsons.S06E14.DVDRip.XviD"),
+            NameMatch::Contradicted
+        );
+        assert_eq!(
+            assess_name(&mustard, "The.Simpsons.S01E14.DVDRip"),
+            NameMatch::Contradicted
+        );
+        assert_eq!(
+            assess_name(&mustard, "The Simpsons 1x14"),
+            NameMatch::Contradicted
+        );
+        assert!(!auto_acceptable(
+            assess(&mustard, &["The.Simpsons.S06E14"]),
+            true
+        ));
+        assert_eq!(
+            assess_name(&mustard, "Mustard.S01E14.1080p.WEB.h264-GRP"),
+            NameMatch::Confirmed
+        );
+        assert_eq!(
+            assess_name(&mustard, "mustard s01 e14"),
+            NameMatch::Confirmed
+        );
         assert_eq!(assess_name(&mustard, "S01E14.WEB"), NameMatch::Unknown);
-        assert_eq!(assess_name(&mustard, "Mustard.S01E15"), NameMatch::Contradicted);
-        assert_eq!(assess_name(&mustard, "Mustard complete season"), NameMatch::Unknown);
+        assert_eq!(
+            assess_name(&mustard, "Mustard.S01E15"),
+            NameMatch::Contradicted
+        );
+        assert_eq!(
+            assess_name(&mustard, "Mustard complete season"),
+            NameMatch::Unknown
+        );
 
         let cm = episode("Criminal Minds", 4, 7);
         assert_eq!(
-            assess_name(&cm, "Criminal Minds - 04x07 - Memoriam.SAiNTS.English.orig.Addic7ed.com"),
+            assess_name(
+                &cm,
+                "Criminal Minds - 04x07 - Memoriam.SAiNTS.English.orig.Addic7ed.com"
+            ),
             NameMatch::Confirmed
         );
-        assert_eq!(assess_name(&cm, "Criminal.Minds.S04E07.HDTV.XviD-LOL"), NameMatch::Confirmed);
-        assert_eq!(assess_name(&cm, "CriminalMinds.S04E07"), NameMatch::Confirmed);
-        assert_eq!(assess_name(&cm, "Criminal.Minds.Beyond.Borders.S01E07"), NameMatch::Contradicted);
+        assert_eq!(
+            assess_name(&cm, "Criminal.Minds.S04E07.HDTV.XviD-LOL"),
+            NameMatch::Confirmed
+        );
+        assert_eq!(
+            assess_name(&cm, "CriminalMinds.S04E07"),
+            NameMatch::Confirmed
+        );
+        assert_eq!(
+            assess_name(&cm, "Criminal.Minds.Beyond.Borders.S01E07"),
+            NameMatch::Contradicted
+        );
         let shameless = episode("Shameless (US)", 2, 3);
-        assert_eq!(assess_name(&shameless, "Shameless.US.S02E03.720p"), NameMatch::Confirmed);
+        assert_eq!(
+            assess_name(&shameless, "Shameless.US.S02E03.720p"),
+            NameMatch::Confirmed
+        );
 
         assert!(auto_acceptable(NameMatch::Unknown, true));
         assert!(!auto_acceptable(NameMatch::Unknown, false));
         assert!(auto_acceptable(NameMatch::Confirmed, false));
         assert!(!auto_acceptable(NameMatch::Contradicted, true));
-        assert_eq!(assess(&cm, &["", "S04E07", "Criminal.Minds.S04E07"]), NameMatch::Confirmed);
+        assert_eq!(
+            assess(&cm, &["", "S04E07", "Criminal.Minds.S04E07"]),
+            NameMatch::Confirmed
+        );
         assert_eq!(
             assess(&cm, &["Criminal.Minds.S04E07", "Criminal.Minds.S04E08"]),
             NameMatch::Contradicted
@@ -413,19 +498,37 @@ mod tests {
     #[test]
     fn movie_matching() {
         let m = movie("The Matrix", 1999);
-        assert_eq!(assess_name(&m, "The.Matrix.1999.1080p.BluRay"), NameMatch::Confirmed);
-        assert_eq!(assess_name(&m, "The.Matrix.2000.REMASTERED"), NameMatch::Confirmed); // ±1
-        assert_eq!(assess_name(&m, "The.Matrix.Resurrections.2021.1080p"), NameMatch::Contradicted);
+        assert_eq!(
+            assess_name(&m, "The.Matrix.1999.1080p.BluRay"),
+            NameMatch::Confirmed
+        );
+        assert_eq!(
+            assess_name(&m, "The.Matrix.2000.REMASTERED"),
+            NameMatch::Confirmed
+        ); // ±1
+        assert_eq!(
+            assess_name(&m, "The.Matrix.Resurrections.2021.1080p"),
+            NameMatch::Contradicted
+        );
         assert_eq!(assess_name(&m, "Matrix"), NameMatch::Confirmed);
         assert_eq!(assess_name(&m, "Inception.2010"), NameMatch::Contradicted);
         assert_eq!(assess_name(&m, "Inception 1080p"), NameMatch::Unknown);
-        assert_eq!(assess_name(&m, "The.Matrix.S01E01"), NameMatch::Contradicted);
+        assert_eq!(
+            assess_name(&m, "The.Matrix.S01E01"),
+            NameMatch::Contradicted
+        );
         let lotr = movie("The Lord of the Rings: The Fellowship of the Ring", 2001);
         assert_eq!(
-            assess_name(&lotr, "Lord.of.the.Rings.Fellowship.of.the.Ring.2001.EXTENDED"),
+            assess_name(
+                &lotr,
+                "Lord.of.the.Rings.Fellowship.of.the.Ring.2001.EXTENDED"
+            ),
             NameMatch::Confirmed
         );
-        assert_eq!(assess_name(&lotr, "Lord.of.the.Rings.The.Two.Towers.2002"), NameMatch::Unknown);
+        assert_eq!(
+            assess_name(&lotr, "Lord.of.the.Rings.The.Two.Towers.2002"),
+            NameMatch::Unknown
+        );
     }
 
     #[test]

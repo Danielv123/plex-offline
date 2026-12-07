@@ -344,34 +344,123 @@ async function afterSignIn() {
 function localThumb(sid, rk) { return '/api/local-thumb/' + enc(sid) + '/' + enc(rk); }
 
 async function viewLibrary(root, parts, isCurrent) {
-  const lib = await api('/api/library');
+  const [lib, rules] = await Promise.all([api('/api/library'), api('/api/rules').catch(() => null)]);
   if (!isCurrent()) return;
   if (parts[0] === 'show') return libraryShow(root, lib, parts[1], parts[2]);
   if (parts[0] === 'movie') return libraryMovie(root, lib, parts[1], parts[2]);
 
+  const st = S.status || {};
+  const diskTxt = fmtBytes(lib.total_size) + ' used' + (st.disk_free_bytes != null ? ' · ' + fmtBytes(st.disk_free_bytes) + ' free' : '');
   root.appendChild(h('div', { class: 'row spread' },
     h('h1', null, 'Offline library'),
-    h('span', { class: 'muted' }, lib.shows.length + ' shows \u00b7 ' + lib.movies.length + ' movies \u00b7 ' + fmtBytes(lib.total_size))));
+    h('span', { class: 'muted' }, lib.shows.length + ' shows · ' + lib.movies.length + ' movies · ' + diskTxt)));
+
+  const onboarding = onboardingCard(rules);
+  if (onboarding) root.appendChild(onboarding);
+
   if (!lib.shows.length && !lib.movies.length) {
     root.appendChild(h('div', { class: 'empty' }, h('h2', null, 'Nothing downloaded yet'),
       h('p', null, 'Browse your Plex servers and download episodes or movies to watch them offline.'),
       h('a', { class: 'btn primary', href: '#/browse' }, 'Browse Plex')));
     return;
   }
-  if (lib.shows.length) {
-    root.appendChild(h('h2', null, 'TV shows'));
-    root.appendChild(h('div', { class: 'grid' }, lib.shows.map((s) => h('a', { class: 'tile', href: '#/library/show/' + enc(s.server_id) + '/' + enc(s.show_rating_key) },
-      poster(localThumb(s.server_id, s.show_rating_key), s.title, { badge: s.unwatched_count ? String(s.unwatched_count) : null, watched: !s.unwatched_count }),
-      h('div', { class: 't', title: s.title }, s.title),
-      h('div', { class: 's' }, s.episode_count + ' episode' + (s.episode_count === 1 ? '' : 's') + ' \u00b7 ' + fmtBytes(s.size_bytes))))));
+
+  // Continue watching: in-progress local items, most recently watched first.
+  const all = lib.movies.concat(...lib.shows.map((s) => s.seasons.flatMap((se) => se.episodes)));
+  const inProgress = all.filter((i) => i.file_exists && !i.watched && i.view_offset_ms > 10000)
+    .sort((a, b) => (b.last_viewed_at || 0) - (a.last_viewed_at || 0));
+  if (inProgress.length) {
+    root.appendChild(h('h2', null, 'Continue watching'));
+    root.appendChild(h('div', { class: 'grid wide' }, inProgress.slice(0, 12).map((i) => playTile(i, 'Resume ' + fmtClock(i.view_offset_ms)))));
   }
-  if (lib.movies.length) {
-    root.appendChild(h('h2', null, 'Movies'));
-    root.appendChild(h('div', { class: 'grid' }, lib.movies.map((m) => h('a', { class: 'tile', href: '#/library/movie/' + enc(m.server_id) + '/' + enc(m.rating_key) },
-      poster(localThumb(m.server_id, m.rating_key), m.title, { watched: m.watched, progress: progressOf(m) }),
-      h('div', { class: 't', title: m.title }, m.title),
-      h('div', { class: 's' }, [m.year, fmtDur(m.duration_ms)].filter(Boolean).join(' \u00b7 '))))));
+  // Up next: the next unwatched local episode per show (not already in progress).
+  const busyShows = new Set(inProgress.filter((i) => i.show_rating_key).map((i) => i.server_id + ':' + i.show_rating_key));
+  const upNext = lib.shows.filter((s) => !busyShows.has(s.server_id + ':' + s.show_rating_key)).map(nextUp).filter(Boolean)
+    .sort((a, b) => (b.added_at || 0) - (a.added_at || 0));
+  if (upNext.length) {
+    root.appendChild(h('h2', null, 'Up next'));
+    root.appendChild(h('div', { class: 'grid wide' }, upNext.slice(0, 12).map((i) => playTile(i, 'Play'))));
   }
+
+  // Filter + sort for the full library.
+  const prefs = JSON.parse(localStorage.getItem('libView') || '{}');
+  const q = h('input', { type: 'search', placeholder: 'Filter library', value: prefs.q || '' });
+  const sort = h('select', null, [['title', 'Title'], ['added', 'Recently added'], ['size', 'Size'], ['unwatched', 'Unwatched first']]
+    .map(([v, l]) => h('option', { value: v, selected: (prefs.sort || 'title') === v }, l)));
+  sort.value = prefs.sort || 'title';
+  const grids = h('div');
+  root.appendChild(h('div', { class: 'toolbar', style: { marginTop: '22px' } }, q, h('span', { class: 'muted' }, 'Sort'), sort));
+  root.appendChild(grids);
+  const draw = () => {
+    localStorage.setItem('libView', JSON.stringify({ q: q.value, sort: sort.value }));
+    const needle = q.value.trim().toLowerCase();
+    const match = (title, extra) => !needle || title.toLowerCase().includes(needle) || (extra || []).some((x) => (x || '').toLowerCase().includes(needle));
+    const cmp = {
+      title: (a, b) => a.title.localeCompare(b.title),
+      added: (a, b) => (b.added || 0) - (a.added || 0),
+      size: (a, b) => (b.size || 0) - (a.size || 0),
+      unwatched: (a, b) => (b.unwatched - a.unwatched) || a.title.localeCompare(b.title),
+    }[sort.value];
+    const shows = lib.shows.filter((s) => match(s.title, s.seasons.flatMap((se) => se.episodes.map((e) => e.title))))
+      .map((s) => ({ s, title: s.title, added: s.last_added, size: s.size_bytes, unwatched: s.unwatched_count })).sort(cmp);
+    const movies = lib.movies.filter((m) => match(m.title, [String(m.year || '')]))
+      .map((m) => ({ m, title: m.title, added: m.added_at, size: m.size_bytes, unwatched: m.watched ? 0 : 1 })).sort(cmp);
+    clear(grids);
+    if (shows.length) {
+      grids.appendChild(h('h2', null, 'TV shows'));
+      grids.appendChild(h('div', { class: 'grid' }, shows.map(({ s }) => h('a', { class: 'tile', href: '#/library/show/' + enc(s.server_id) + '/' + enc(s.show_rating_key) },
+        poster(localThumb(s.server_id, s.show_rating_key), s.title, { badge: s.unwatched_count ? String(s.unwatched_count) : null, watched: !s.unwatched_count }),
+        h('div', { class: 't', title: s.title }, s.title),
+        h('div', { class: 's' }, s.episode_count + ' episode' + (s.episode_count === 1 ? '' : 's') + ' · ' + fmtBytes(s.size_bytes))))));
+    }
+    if (movies.length) {
+      grids.appendChild(h('h2', null, 'Movies'));
+      grids.appendChild(h('div', { class: 'grid' }, movies.map(({ m }) => h('a', { class: 'tile', href: '#/library/movie/' + enc(m.server_id) + '/' + enc(m.rating_key) },
+        poster(localThumb(m.server_id, m.rating_key), m.title, { watched: m.watched, progress: progressOf(m) }),
+        h('div', { class: 't', title: m.title }, m.title),
+        h('div', { class: 's' }, [m.year, fmtDur(m.duration_ms), fmtBytes(m.size_bytes)].filter(Boolean).join(' · '))))));
+    }
+    if (!shows.length && !movies.length) grids.appendChild(h('div', { class: 'muted' }, 'Nothing matches “' + q.value + '”.'));
+  };
+  q.addEventListener('input', draw);
+  sort.addEventListener('change', draw);
+  draw();
+}
+
+/** Wide tile that starts playback (resume) on click; the caption links to the show/movie page. */
+function playTile(i, label) {
+  const href = i.kind === 'episode' && i.show_rating_key
+    ? '#/library/show/' + enc(i.server_id) + '/' + enc(i.show_rating_key)
+    : '#/library/movie/' + enc(i.server_id) + '/' + enc(i.rating_key);
+  const title = i.kind === 'episode' ? (i.show_title || i.title) : i.title;
+  const sub = i.kind === 'episode' ? epCode(i) + ' · ' + i.title : [i.year, fmtDur(i.duration_ms)].filter(Boolean).join(' · ');
+  const pst = poster(localThumb(i.server_id, i.rating_key), title, { wide: true, progress: progressOf(i) });
+  pst.appendChild(h('span', { class: 'badge grey left' }, '▶ ' + label));
+  pst.title = label;
+  pst.addEventListener('click', act(() => post('/api/play', { server_id: i.server_id, rating_key: i.rating_key, from_start: false })));
+  return h('div', { class: 'tile' }, pst,
+    h('a', { class: 't', href, title }, title),
+    h('div', { class: 's' }, sub));
+}
+
+/** First-run card: shown while signed in without any rules (dismissable). */
+function onboardingCard(rules) {
+  if (!rules || rules.length || !(S.auth && S.auth.signed_in) || localStorage.getItem('onboardingDismissed')) return null;
+  const card = h('div', { class: 'card onboarding' },
+    h('div', { class: 'row spread' }, h('h2', { style: { margin: 0 } }, 'Get started'),
+      h('button', { class: 'btn small', onclick: () => { localStorage.setItem('onboardingDismissed', '1'); card.remove(); } }, 'Dismiss')),
+    h('p', null, 'Plex Offline can keep your shows downloaded automatically, in episode order, so there is always something to watch offline.'),
+    h('ul', null,
+      h('li', null, h('b', null, 'Pick shows to keep downloaded: '), 'open a show in ', h('a', { href: '#/browse' }, 'Browse'), ' and choose “Keep next N downloaded”.'),
+      h('li', null, h('b', null, 'Continue Watching: '), 'a Continue Watching rule follows your Plex “On Deck” list and keeps the next episodes of everything you are watching downloaded.')),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn primary', onclick: act(async () => {
+        const r = await post('/api/onboarding/ondeck');
+        toast(r.created.length ? 'Your Continue Watching will be kept downloaded (next 2 episodes per show)' : 'Continue Watching rule already exists', 'ok');
+        softRefresh(200);
+      }) }, 'Keep my Continue Watching downloaded (next 2 per show)'),
+      h('a', { class: 'btn', href: '#/browse' }, 'Pick shows')));
+  return card;
 }
 
 function progressOf(i) { return i.duration_ms && i.view_offset_ms && !i.watched ? i.view_offset_ms / i.duration_ms : 0; }
@@ -690,12 +779,18 @@ async function browseShow(body, sid, showRk, focusSeasonRk) {
 
 function onlineItemActions(sid, e) {
   const out = [];
+  const watchedNow = (e.view_count || 0) > 0;
+  const resumable = (e.view_offset_ms || 0) > 10000 && !watchedNow;
+  const playIt = (fromStart) => act(() => post('/api/play', { server_id: sid, rating_key: e.rating_key, from_start: fromStart }));
+  out.push(h('button', { class: 'btn small primary', title: e.downloaded ? 'Play the downloaded file' : 'Stream from the server', onclick: playIt(false) },
+    resumable ? '▶ Resume ' + fmtClock(e.view_offset_ms) : '▶ Play'));
+  if (resumable) out.push(h('button', { class: 'btn small', onclick: playIt(true) }, 'From start'));
   if (e.downloaded) {
-    out.push(h('button', { class: 'btn small primary', onclick: act(() => post('/api/play', { server_id: sid, rating_key: e.rating_key, from_start: false })) }, '\u25b6 Play'));
+    out.push(h('span', { class: 'tag ok' }, 'Downloaded'));
   } else if (e.download && e.download.state !== 'failed') {
     out.push(h('a', { class: 'btn small', href: '#/downloads' }, 'In queue'));
   } else {
-    out.push(h('button', { class: 'btn small primary', onclick: act(() => enqueue({ server_id: sid, rating_key: e.rating_key })) }, '\u2193 Download'));
+    out.push(h('button', { class: 'btn small', onclick: act(() => enqueue({ server_id: sid, rating_key: e.rating_key })) }, '↓ Download'));
   }
   const watched = (e.view_count || 0) > 0;
   out.push(h('button', { class: 'btn small', onclick: act(async () => {
@@ -996,6 +1091,23 @@ function playerComponent(lib) {
   return box;
 }
 
+/** Copy the diagnostics report; falls back to a dialog for manual copying. */
+async function copyDiagnostics() {
+  const { text } = await api('/api/diagnostics');
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Diagnostics copied to the clipboard', 'ok');
+    return;
+  } catch (_) { /* show it instead */ }
+  const ta = h('textarea', { class: 'diag', readonly: true }, text);
+  const bg = h('div', { class: 'modal-bg', onclick: (e) => { if (e.target === bg) bg.remove(); } },
+    h('div', { class: 'modal' },
+      h('div', { class: 'head' }, h('h2', null, 'Diagnostics'), h('button', { class: 'btn small', onclick: () => bg.remove() }, 'Close')),
+      h('p', { class: 'muted small' }, 'Select all and copy. Passwords and tokens are not included.'), ta));
+  $('#modal-root').appendChild(bg);
+  ta.select();
+}
+
 async function viewSettings(root) {
   const [s, st, pl] = await Promise.all([api('/api/settings'), api('/api/status').catch(() => null), api('/api/player').catch(() => null)]);
   const f = {};
@@ -1022,6 +1134,7 @@ async function viewSettings(root) {
     h('h2', { class: 'full' }, 'Downloads'),
     row('Media folder', text('media_dir'), 'Where downloaded movies and episodes are stored.'),
     row('Simultaneous downloads', num('max_concurrent_downloads', 1, 10)),
+    row('Connections per download', num('download_connections_per_file', 1, 8), 'Parallel connections per file (faster on slow links). Total = simultaneous downloads x this.'),
     row('Bandwidth limit (KiB/s)', num('bandwidth_limit_kbps', 0, 1000000), '0 = unlimited'),
     row('Minimum free space (MiB)', num('min_free_space_mb', 0, 10000000), 'Downloads pause when the disk gets this full.' + (st && st.disk_free_bytes != null ? ' Currently free: ' + fmtBytes(st.disk_free_bytes) + '.' : '')),
     row('Sync interval (seconds)', num('sync_interval_secs', 30, 86400)),
@@ -1039,10 +1152,14 @@ async function viewSettings(root) {
     h('h2', { class: 'full' }, 'App'),
     row('Start with Windows', chk('start_with_windows')),
     row('Open this page on start', chk('open_ui_on_start')),
+    row('Keep PC awake while downloading', chk('prevent_sleep_while_downloading'), 'Prevents sleep only while a download is running.'),
+    row('Desktop notifications', chk('notifications'), 'Downloads finished or failed, subtitles ready (needs the tray icon).'),
     row('Web UI port', num('web_port', 1024, 65535), 'Takes effect after restart.'),
     h('div', { class: 'full row', style: { marginTop: '10px' } },
       h('button', { class: 'btn primary', type: 'submit' }, 'Save settings'),
-      h('button', { class: 'btn', type: 'button', onclick: act(() => post('/api/open-media-folder')) }, 'Open media folder')));
+      h('button', { class: 'btn', type: 'button', onclick: act(() => post('/api/open-media-folder')) }, 'Open media folder'),
+      h('button', { class: 'btn', type: 'button', onclick: act(() => post('/api/open-log-folder')) }, 'Open log folder'),
+      h('button', { class: 'btn', type: 'button', title: 'Version, settings without passwords, server status and recent errors', onclick: act(copyDiagnostics) }, 'Copy diagnostics')));
   root.appendChild(h('h1', null, 'Settings'));
   root.appendChild(h('div', { class: 'card' }, form));
   root.appendChild(h('h2', null, 'Account'));

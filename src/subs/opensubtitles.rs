@@ -100,7 +100,9 @@ impl Client {
                             base = b;
                         }
                     }
-                    Err(e) => tracing::warn!("OpenSubtitles login failed, continuing anonymously: {e:#}"),
+                    Err(e) => {
+                        tracing::warn!("OpenSubtitles login failed, continuing anonymously: {e:#}")
+                    }
                 }
             }
         }
@@ -117,7 +119,12 @@ impl Client {
         *self.session.lock().await = None;
     }
 
-    async fn login(&self, creds: &Creds, user: &str, pass: &str) -> Result<(String, Option<String>)> {
+    async fn login(
+        &self,
+        creds: &Creds,
+        user: &str,
+        pass: &str,
+    ) -> Result<(String, Option<String>)> {
         #[derive(Deserialize)]
         struct LoginResp {
             token: String,
@@ -172,7 +179,11 @@ impl Client {
             bail!("OpenSubtitles search HTTP {status}");
         }
         let body: SearchResp = resp.json().await.context("OpenSubtitles search response")?;
-        Ok(body.data.into_iter().filter_map(Found::from_entry).collect())
+        Ok(body
+            .data
+            .into_iter()
+            .filter_map(Found::from_entry)
+            .collect())
     }
 
     /// Request a download link for `file_id` and fetch the file.
@@ -200,13 +211,20 @@ impl Client {
         let text = resp.text().await.unwrap_or_default();
         let parsed: Option<DlResp> = serde_json::from_str(&text).ok();
         if !status.is_success() {
-            let msg = parsed.and_then(|p| p.message).unwrap_or_else(|| text.chars().take(200).collect());
+            let msg = parsed
+                .and_then(|p| p.message)
+                .unwrap_or_else(|| text.chars().take(200).collect());
             bail!("OpenSubtitles download HTTP {status}: {msg}");
         }
         let link = parsed
             .and_then(|p| p.link)
             .ok_or_else(|| anyhow!("OpenSubtitles download: no link in response"))?;
-        let file = self.http.get(&link).send().await.context("OpenSubtitles file fetch")?;
+        let file = self
+            .http
+            .get(&link)
+            .send()
+            .await
+            .context("OpenSubtitles file fetch")?;
         let st = file.status();
         if !st.is_success() {
             bail!("OpenSubtitles file fetch HTTP {st}");
@@ -262,7 +280,11 @@ pub fn ids_from_guids(guids: &[String]) -> (Option<String>, Option<String>) {
     let mut tmdb = None;
     for g in guids {
         if let Some(v) = g.strip_prefix("imdb://") {
-            let digits: String = v.trim_start_matches("tt").chars().filter(|c| c.is_ascii_digit()).collect();
+            let digits: String = v
+                .trim_start_matches("tt")
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
             let trimmed = digits.trim_start_matches('0');
             if !trimmed.is_empty() {
                 imdb.get_or_insert_with(|| trimmed.to_string());
@@ -317,10 +339,20 @@ struct Feature {
 
 impl Feature {
     fn name(&self) -> Option<String> {
-        let episode = self.feature_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("episode")) || self.parent_title.is_some();
+        let episode = self
+            .feature_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("episode"))
+            || self.parent_title.is_some();
         if episode {
-            let show = self.parent_title.as_deref().filter(|s| !s.trim().is_empty())?;
-            Some(format!("{show} S{:02}E{:02}", self.season_number?, self.episode_number?))
+            let show = self
+                .parent_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())?;
+            Some(format!(
+                "{show} S{:02}E{:02}",
+                self.season_number?, self.episode_number?
+            ))
         } else {
             let t = self.title.as_deref().filter(|s| !s.trim().is_empty())?;
             Some(match self.year {
@@ -354,7 +386,8 @@ impl Found {
             download_count: a.download_count.unwrap_or(0),
             hearing_impaired: a.hearing_impaired.unwrap_or(false),
             foreign_parts_only: a.foreign_parts_only.unwrap_or(false),
-            ai_translated: a.ai_translated.unwrap_or(false) || a.machine_translated.unwrap_or(false),
+            ai_translated: a.ai_translated.unwrap_or(false)
+                || a.machine_translated.unwrap_or(false),
             moviehash_match: a.moviehash_match.unwrap_or(false),
             from_trusted: a.from_trusted.unwrap_or(false),
             season: a.feature_details.as_ref().and_then(|f| f.season_number),
@@ -366,7 +399,11 @@ impl Found {
 
 pub fn parse_search(json: &str) -> Result<Vec<Found>> {
     let body: SearchResp = serde_json::from_str(json)?;
-    Ok(body.data.into_iter().filter_map(Found::from_entry).collect())
+    Ok(body
+        .data
+        .into_iter()
+        .filter_map(Found::from_entry)
+        .collect())
 }
 
 #[cfg(test)]
@@ -394,8 +431,15 @@ mod tests {
 
     #[test]
     fn guid_ids() {
-        let g = vec!["imdb://tt0012345".to_string(), "tmdb://987".to_string(), "tvdb://5".to_string()];
-        assert_eq!(ids_from_guids(&g), (Some("12345".into()), Some("987".into())));
+        let g = vec![
+            "imdb://tt0012345".to_string(),
+            "tmdb://987".to_string(),
+            "tvdb://5".to_string(),
+        ];
+        assert_eq!(
+            ids_from_guids(&g),
+            (Some("12345".into()), Some("987".into()))
+        );
         assert_eq!(ids_from_guids(&[]), (None, None));
     }
 

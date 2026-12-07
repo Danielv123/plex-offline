@@ -38,7 +38,14 @@ pub fn is_text_codec(codec: Option<&str>) -> bool {
 
 /// `<video basename>.<lang>[.forced][.sdh].<ext>` next to the video. `variant` > 0 inserts a
 /// counter before the language (`Movie.2.en.srt`) so the language stays the last tag.
-pub fn build_path(video: &Path, language: Option<&str>, forced: bool, sdh: bool, ext: &str, variant: u32) -> PathBuf {
+pub fn build_path(
+    video: &Path,
+    language: Option<&str>,
+    forced: bool,
+    sdh: bool,
+    ext: &str,
+    variant: u32,
+) -> PathBuf {
     let dir = video.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = video
         .file_stem()
@@ -47,7 +54,14 @@ pub fn build_path(video: &Path, language: Option<&str>, forced: bool, sdh: bool,
     dir.join(build_name(&stem, language, forced, sdh, ext, variant))
 }
 
-pub fn build_name(stem: &str, language: Option<&str>, forced: bool, sdh: bool, ext: &str, variant: u32) -> String {
+pub fn build_name(
+    stem: &str,
+    language: Option<&str>,
+    forced: bool,
+    sdh: bool,
+    ext: &str,
+    variant: u32,
+) -> String {
     let mut name = stem.to_string();
     if variant > 0 {
         name.push_str(&format!(".{}", variant + 1));
@@ -170,16 +184,27 @@ pub fn detect_format(text: &str) -> Option<Format> {
     if head.starts_with("WEBVTT") {
         return Some(Format::Vtt);
     }
-    let lower_head: String = head.chars().take(4096).collect::<String>().to_ascii_lowercase();
-    if lower_head.contains("[script info]") || lower_head.contains("[v4+ styles]") || lower_head.contains("[v4 styles]") {
+    let lower_head: String = head
+        .chars()
+        .take(4096)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_head.contains("[script info]")
+        || lower_head.contains("[v4+ styles]")
+        || lower_head.contains("[v4 styles]")
+    {
         let ass = lower_head.contains("[v4+ styles]") || lower_head.contains("scripttype: v4.00+");
-        let has_events = text.contains("Dialogue:") || text.to_ascii_lowercase().contains("[events]");
+        let has_events =
+            text.contains("Dialogue:") || text.to_ascii_lowercase().contains("[events]");
         if has_events {
             return Some(if ass { Format::Ass } else { Format::Ssa });
         }
         return None;
     }
-    if lower_head.starts_with("<!doctype") || lower_head.starts_with("<html") || lower_head.starts_with('{') {
+    if lower_head.starts_with("<!doctype")
+        || lower_head.starts_with("<html")
+        || lower_head.starts_with('{')
+    {
         return None;
     }
     let cues = text.lines().filter(|l| is_srt_timing(l)).take(2).count();
@@ -191,7 +216,9 @@ pub fn detect_format(text: &str) -> Option<Format> {
 
 /// `00:01:02,345 --> 00:01:04,000` (also tolerates `.` and missing hour padding).
 fn is_srt_timing(line: &str) -> bool {
-    let Some((a, b)) = line.split_once("-->") else { return false };
+    let Some((a, b)) = line.split_once("-->") else {
+        return false;
+    };
     let b = b.split_whitespace().next().unwrap_or("");
     is_timestamp(a.trim()) && is_timestamp(b)
 }
@@ -237,7 +264,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     {
-        let mut f = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -265,10 +293,22 @@ mod tests {
             build_name("Movie (2000)", Some("nob"), true, false, "ass", 0),
             "Movie (2000).no.forced.ass"
         );
-        assert_eq!(build_name("Movie", Some("eng"), false, true, "srt", 0), "Movie.en.sdh.srt");
-        assert_eq!(build_name("Movie", Some("eng"), true, true, "srt", 1), "Movie.2.en.forced.sdh.srt");
-        assert_eq!(build_name("Movie", None, false, false, "vtt", 0), "Movie.und.vtt");
-        assert_eq!(build_name("a.b.c", Some("pob"), false, false, "srt", 0), "a.b.c.pt-BR.srt");
+        assert_eq!(
+            build_name("Movie", Some("eng"), false, true, "srt", 0),
+            "Movie.en.sdh.srt"
+        );
+        assert_eq!(
+            build_name("Movie", Some("eng"), true, true, "srt", 1),
+            "Movie.2.en.forced.sdh.srt"
+        );
+        assert_eq!(
+            build_name("Movie", None, false, false, "vtt", 0),
+            "Movie.und.vtt"
+        );
+        assert_eq!(
+            build_name("a.b.c", Some("pob"), false, false, "srt", 0),
+            "a.b.c.pt-BR.srt"
+        );
     }
 
     #[test]
@@ -289,7 +329,10 @@ mod tests {
                 sdh: true
             }
         );
-        assert_eq!(parse_name_tags("Movie.Norwegian.srt").language.as_deref(), Some("nor"));
+        assert_eq!(
+            parse_name_tags("Movie.Norwegian.srt").language.as_deref(),
+            Some("nor")
+        );
         assert_eq!(
             parse_name_tags("Movie.2.en.hi.srt"),
             NameTags {
@@ -333,8 +376,14 @@ mod tests {
     #[test]
     fn format_detection() {
         assert_eq!(detect_format(SRT), Some(Format::Srt));
-        assert_eq!(detect_format("\u{feff}1\n0:00:01.000 --> 0:00:02.000\nx\n"), Some(Format::Srt));
-        assert_eq!(detect_format("WEBVTT\n\n00:01.000 --> 00:02.000\nhi\n"), Some(Format::Vtt));
+        assert_eq!(
+            detect_format("\u{feff}1\n0:00:01.000 --> 0:00:02.000\nx\n"),
+            Some(Format::Srt)
+        );
+        assert_eq!(
+            detect_format("WEBVTT\n\n00:01.000 --> 00:02.000\nhi\n"),
+            Some(Format::Vtt)
+        );
         let ass = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n";
         assert_eq!(detect_format(ass), Some(Format::Ass));
         let ssa =

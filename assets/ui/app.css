@@ -202,3 +202,10 @@ table.rules th { color: var(--muted); font-weight: 600; font-size: 12px; }
   .form .help { grid-column: 1; margin-top: -10px; }
   .statusbar .hide-sm { display: none; }
 }
+
+/* onboarding + diagnostics */
+.onboarding { border-color: var(--accent-dim); margin: 6px 0 18px; }
+.onboarding ul { margin: 8px 0 14px; padding-left: 20px; color: #c8ccd2; }
+.onboarding li + li { margin-top: 4px; }
+textarea.diag { width: 100%; height: 50vh; background: #0b0d10; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 10px; font: 12px/1.4 Consolas, monospace; }
+.tile .poster { cursor: pointer; }

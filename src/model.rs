@@ -91,7 +91,10 @@ pub struct Item {
 
 impl Item {
     pub fn item_ref(&self) -> ItemRef {
-        ItemRef { server_id: self.server_id.clone(), rating_key: self.rating_key.clone() }
+        ItemRef {
+            server_id: self.server_id.clone(),
+            rating_key: self.rating_key.clone(),
+        }
     }
     /// "Show - S01E02 - Title" or "Movie (Year)".
     pub fn display_name(&self) -> String {
@@ -236,6 +239,9 @@ pub struct Settings {
     pub max_concurrent_downloads: u32,
     /// Bandwidth limit in KiB/s for all downloads combined (0 = unlimited).
     pub bandwidth_limit_kbps: u64,
+    /// Parallel HTTP connections (Range segments) per file. Total connections =
+    /// max_concurrent_downloads x this. 1 = single stream.
+    pub download_connections_per_file: u32,
     /// Preferred subtitle languages, ISO 639-1 or 639-2 (e.g. ["en", "no"]).
     pub subtitle_languages: Vec<String>,
     /// Preferred audio languages for the player.
@@ -260,6 +266,10 @@ pub struct Settings {
     pub sync_interval_secs: u64,
     /// Open the web UI on startup.
     pub open_ui_on_start: bool,
+    /// Keep the PC awake (no sleep) while a download is running.
+    pub prevent_sleep_while_downloading: bool,
+    /// Desktop notifications (download finished/failed, subtitles arrived).
+    pub notifications: bool,
 }
 
 impl Default for Settings {
@@ -268,6 +278,7 @@ impl Default for Settings {
             media_dir: String::new(),
             max_concurrent_downloads: 2,
             bandwidth_limit_kbps: 0,
+            download_connections_per_file: 4,
             subtitle_languages: vec!["en".into()],
             audio_languages: vec![],
             auto_subtitles: true,
@@ -281,6 +292,8 @@ impl Default for Settings {
             min_free_space_mb: 2048,
             sync_interval_secs: 300,
             open_ui_on_start: true,
+            prevent_sleep_while_downloading: true,
+            notifications: true,
         }
     }
 }
@@ -289,13 +302,45 @@ impl Default for Settings {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AppEvent {
-    DownloadProgress { id: i64, server_id: String, rating_key: String, bytes_done: i64, bytes_total: Option<i64>, speed_bps: u64 },
-    DownloadStateChanged { id: i64, server_id: String, rating_key: String, state: DownloadState, error: Option<String> },
-    WatchStateChanged { server_id: String, rating_key: String },
-    SubtitlesChanged { server_id: String, rating_key: String },
-    ConnectivityChanged { server_id: String, online: bool },
-    SyncFinished { ok: bool, message: Option<String> },
-    PlayerStateChanged { playing: Option<ItemRef>, position_ms: i64, paused: bool },
-    Notice { level: String, message: String },
+    DownloadProgress {
+        id: i64,
+        server_id: String,
+        rating_key: String,
+        bytes_done: i64,
+        bytes_total: Option<i64>,
+        speed_bps: u64,
+    },
+    DownloadStateChanged {
+        id: i64,
+        server_id: String,
+        rating_key: String,
+        state: DownloadState,
+        error: Option<String>,
+    },
+    WatchStateChanged {
+        server_id: String,
+        rating_key: String,
+    },
+    SubtitlesChanged {
+        server_id: String,
+        rating_key: String,
+    },
+    ConnectivityChanged {
+        server_id: String,
+        online: bool,
+    },
+    SyncFinished {
+        ok: bool,
+        message: Option<String>,
+    },
+    PlayerStateChanged {
+        playing: Option<ItemRef>,
+        position_ms: i64,
+        paused: bool,
+    },
+    Notice {
+        level: String,
+        message: String,
+    },
     AuthChanged,
 }

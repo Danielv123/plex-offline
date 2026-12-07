@@ -42,6 +42,8 @@ struct MockState {
     log: Mutex<Vec<(String, Option<u64>, u16)>>,
     /// Optional per-chunk delay to make transfers slow and observable.
     chunk_delay_ms: AtomicU64,
+    /// Replace a file (path, data, etag) once this many requests have been logged.
+    swap_after: Mutex<Option<(usize, String, Vec<u8>, String)>>,
 }
 
 struct Mock {
@@ -99,6 +101,27 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
         .and_then(|v| v.strip_prefix("bytes="))
         .and_then(|v| v.split('-').next())
         .and_then(|v| v.parse().ok());
+    let range_end: Option<u64> = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split('-').nth(1))
+        .and_then(|v| v.trim().parse().ok());
+    {
+        let n = lock(&st.log).len();
+        let mut sw = lock(&st.swap_after);
+        if sw.as_ref().is_some_and(|x| n >= x.0) {
+            let (_, p, d, e) = sw.take().unwrap();
+            lock(&st.files).insert(
+                p,
+                MockFile {
+                    data: Arc::new(d),
+                    etag: e,
+                },
+            );
+        }
+    }
     let reply = |status: u16| {
         lock(&st.log).push((path.clone(), range_start, status));
         Response::builder()
@@ -145,10 +168,16 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
     };
     lock(&st.log).push((path.clone(), range_start, status));
     let delay = st.chunk_delay_ms.load(Ordering::Relaxed);
+    // Exclusive end of the body.
+    let stop = if status == 206 {
+        range_end.map(|e| e.min(len - 1) + 1).unwrap_or(len)
+    } else {
+        len
+    };
     let stream = async_stream::stream! {
         let mut pos = start;
         let mut sent = 0u64;
-        while pos < len {
+        while pos < stop {
             if let Some(n) = drop_after {
                 if sent >= n {
                     yield Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "injected drop"));
@@ -160,7 +189,7 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                 }
             }
-            let mut n = (64 * 1024).min(len - pos);
+            let mut n = (64 * 1024).min(stop - pos);
             if let Some(lim) = drop_after.or(stall_after) {
                 if sent < lim {
                     n = n.min(lim - sent);
@@ -176,7 +205,7 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
     };
     let mut b = Response::builder()
         .status(StatusCode::from_u16(status).unwrap())
-        .header(header::CONTENT_LENGTH, (len - start).to_string())
+        .header(header::CONTENT_LENGTH, (stop - start).to_string())
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ETAG, format!("\"{etag}\""))
         .header(
@@ -186,7 +215,7 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
     if status == 206 {
         b = b.header(
             header::CONTENT_RANGE,
-            format!("bytes {start}-{}/{len}", len - 1),
+            format!("bytes {start}-{}/{len}", stop - 1),
         );
     }
     b.body(Body::from_stream(stream)).unwrap()
@@ -269,6 +298,18 @@ fn test_cfg() -> TransferConfig {
         min_free_bytes: 0,
         backoff_base: Duration::from_millis(50),
         backoff_cap: Duration::from_millis(300),
+        connections: 1,
+        segment_size: 256 * 1024,
+        min_speed_bps: 0,
+        slow_window: Duration::from_secs(60),
+    }
+}
+
+fn seg_cfg(n: u32) -> TransferConfig {
+    TransferConfig {
+        connections: n,
+        segment_size: 512 * 1024,
+        ..test_cfg()
     }
 }
 
@@ -771,6 +812,15 @@ impl Env {
     }
 }
 
+/// Lowest range start among requests logged after index `n` (segments run in parallel).
+fn min_start_after(mock: &Mock, n: usize) -> u64 {
+    mock.log()[n..]
+        .iter()
+        .map(|l| l.1.unwrap_or(0))
+        .min()
+        .expect("no requests")
+}
+
 fn all_completed(app: &App, ids: &[i64]) -> bool {
     ids.iter().all(|id| {
         app.db
@@ -888,7 +938,13 @@ async fn download_manager_earlier_episode_preempts_running_one() {
         .into_iter()
         .filter(|l| l.0.contains("/105/"))
         .collect();
-    assert!(log.len() >= 2 && log[1].1.unwrap_or(0) > 0, "{log:?}");
+    // Only one request ever started at byte 0: the preempted transfer resumed, not restarted.
+    assert!(log.len() >= 2, "{log:?}");
+    assert_eq!(
+        log.iter().filter(|l| l.1.unwrap_or(0) == 0).count(),
+        1,
+        "{log:?}"
+    );
     assert_same_file(
         Path::new(
             &env.app
@@ -1006,7 +1062,7 @@ async fn download_manager_pause_resume_remove() {
     dm.resume(&env.app, id).unwrap();
     env.wait_for("completed", 20, |a| all_completed(a, &[id]))
         .await;
-    assert_eq!(env.mock.log()[requests_before].1, Some(len1));
+    assert_eq!(min_start_after(&env.mock, requests_before), len1);
     assert_same_file(&fin, &data);
     // Subtitle sidecar gets removed with the files.
     let sub = fin.with_extension("en.srt");
@@ -1157,7 +1213,7 @@ async fn download_manager_survives_kill_and_restart() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let resumed_at = env.mock.log()[n_before].1.unwrap();
+    let resumed_at = min_start_after(&env.mock, n_before);
     assert!(
         resumed_at > 0 && resumed_at <= part_len,
         "resumed at {resumed_at}, part was {part_len}"
@@ -1325,10 +1381,368 @@ fn download_part_status_parsing() {
     assert!(PartStatus::from_metadata_json(b"{}").is_none());
 }
 
+// ------------------------------------------------------------------ segmented transfers
+
+fn final_of(dir: &Path) -> PathBuf {
+    dir.join("out").join("Show - S01E01 - Pilot.mkv")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_parallel_byte_identical() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/40/1/file.mkv";
+    let data = mock.add(p, gen(20 * MIB as usize, 40), "e40");
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    let (n, errs) = run_until_done(
+        &mock,
+        p,
+        dir.path(),
+        Some(data.len() as u64),
+        &rec,
+        &seg_cfg(4),
+    )
+    .await;
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(n, data.len() as u64);
+    assert_same_file(&final_of(dir.path()), &data);
+    let log = mock.log();
+    assert_eq!(log.len(), 40, "one request per 512 KiB segment");
+    assert!(log.iter().all(|l| l.2 == 206));
+    assert_eq!(rec.restarts.load(Ordering::Relaxed), 0);
+    assert_eq!(lock(&rec.etag).as_deref(), Some("\"e40\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_survives_drops_and_errors_on_some_segments() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/41/1/file.mkv";
+    let data = mock.add(p, gen(10 * MIB as usize, 41), "e41");
+    mock.faults(vec![
+        Fault::DropAfter(100 * 1024),
+        Fault::Status(503),
+        Fault::DropAfter(1),
+        Fault::StallAfter(200 * 1024),
+        Fault::DropAfter(300 * 1024),
+        Fault::Status(500),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    let mut cfg = seg_cfg(4);
+    cfg.read_timeout = Duration::from_millis(400);
+    let (_, errs) = run_until_done(&mock, p, dir.path(), Some(data.len() as u64), &rec, &cfg).await;
+    assert!(
+        errs.is_empty(),
+        "segment failures are retried inside the transfer: {errs:?}"
+    );
+    assert_same_file(&final_of(dir.path()), &data);
+    assert_eq!(rec.restarts.load(Ordering::Relaxed), 0);
+    // Partial segments were kept: some retry requests start mid-segment.
+    assert!(
+        mock.log()
+            .iter()
+            .any(|l| l.1.is_some_and(|s| s % (512 * 1024) != 0)),
+        "{:?}",
+        mock.log()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_kill_midway_resumes_from_part_length() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/42/1/file.mkv";
+    let data = mock.add(p, gen(16 * MIB as usize, 42), "e42");
+    mock.st.chunk_delay_ms.store(3, Ordering::Relaxed);
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    let cancel = CancellationToken::new();
+    *lock(&rec.cancel_at) = Some((5 * MIB, cancel.clone()));
+    let cfg = seg_cfg(4);
+    let r = run_transfer(
+        &http(),
+        &job(&mock, p, dir.path(), Some(data.len() as u64), &rec),
+        &cfg,
+        &RateLimiter::default(),
+        &cancel,
+        &rec,
+    )
+    .await;
+    assert_eq!(r, Err(TransferError::Cancelled));
+    let part = naming::part_path(&final_of(dir.path()));
+    let part_len = std::fs::metadata(&part).unwrap().len();
+    assert!(part_len >= 5 * MIB && part_len < 16 * MIB, "{part_len}");
+    assert_eq!(rec.durable.load(Ordering::Relaxed), part_len);
+    // The .part is a clean prefix of the file (written strictly in order).
+    let got = std::fs::read(&part).unwrap();
+    assert!(got[..] == data[..part_len as usize]);
+    // Bounded read-ahead: nothing was requested beyond write position + window.
+    let window = 4 * 512 * 1024;
+    let n1 = mock.log().len();
+    assert!(
+        mock.log()
+            .iter()
+            .all(|l| l.1.unwrap_or(0) < part_len + window + 512 * 1024),
+        "{:?}",
+        mock.log()
+    );
+    // Fresh "process".
+    mock.st.chunk_delay_ms.store(0, Ordering::Relaxed);
+    *lock(&rec.cancel_at) = None;
+    let (_, errs) = run_until_done(&mock, p, dir.path(), Some(data.len() as u64), &rec, &cfg).await;
+    assert!(errs.is_empty());
+    assert_eq!(min_start_after(&mock, n1), part_len);
+    assert_same_file(&final_of(dir.path()), &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_etag_change_midway_restarts_from_zero() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/43/1/file.mkv";
+    let old = mock.add(p, gen(8 * MIB as usize, 43), "old");
+    let new = gen(8 * MIB as usize, 4343);
+    *lock(&mock.st.swap_after) = Some((5, p.to_string(), new.clone(), "new".into()));
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    let (_, errs) = run_until_done(
+        &mock,
+        p,
+        dir.path(),
+        Some(old.len() as u64),
+        &rec,
+        &seg_cfg(4),
+    )
+    .await;
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(rec.restarts.load(Ordering::Relaxed) >= 1);
+    assert_eq!(lock(&rec.etag).as_deref(), Some("\"new\""));
+    assert_same_file(&final_of(dir.path()), &new);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_server_answering_200_falls_back_to_single_stream() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/44/1/file.mkv";
+    let data = mock.add(p, gen(6 * MIB as usize, 44), "e44");
+    mock.faults(vec![Fault::IgnoreRange; 30]);
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    let (_, errs) = run_until_done(
+        &mock,
+        p,
+        dir.path(),
+        Some(data.len() as u64),
+        &rec,
+        &seg_cfg(4),
+    )
+    .await;
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_same_file(&final_of(dir.path()), &data);
+    assert!(mock.log().iter().any(|l| l.2 == 200));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_bandwidth_limit_is_global() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/45/1/file.mkv";
+    let data = mock.add(p, gen(3 * MIB as usize, 45), "e45");
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    let t = Instant::now();
+    let r = run_transfer(
+        &http(),
+        &job(&mock, p, dir.path(), Some(data.len() as u64), &rec),
+        &seg_cfg(4),
+        &RateLimiter::new(2 * MIB),
+        &CancellationToken::new(),
+        &rec,
+    )
+    .await;
+    assert_eq!(r, Ok(data.len() as u64));
+    assert!(
+        t.elapsed() >= Duration::from_millis(1200),
+        "4 connections must share the limit: {:?}",
+        t.elapsed()
+    );
+    assert_same_file(&final_of(dir.path()), &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_and_single_report_slow_route() {
+    for n in [1, 4] {
+        let mock = Mock::start().await;
+        let p = "/library/parts/46/1/file.mkv";
+        let data = mock.add(p, gen(8 * MIB as usize, 46), "e46");
+        mock.st.chunk_delay_ms.store(40, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Rec::default();
+        let cfg = TransferConfig {
+            min_speed_bps: 200 * MIB,
+            slow_window: Duration::from_millis(400),
+            ..seg_cfg(n)
+        };
+        let r = run_transfer(
+            &http(),
+            &job(&mock, p, dir.path(), Some(data.len() as u64), &rec),
+            &cfg,
+            &RateLimiter::default(),
+            &CancellationToken::new(),
+            &rec,
+        )
+        .await;
+        assert!(
+            matches!(r, Err(TransferError::Slow(_))),
+            "connections={n}: {r:?}"
+        );
+        // Progress is kept for the next route.
+        assert!(
+            std::fs::metadata(naming::part_path(&final_of(dir.path())))
+                .unwrap()
+                .len()
+                > 0
+        );
+    }
+}
+
+// ------------------------------------------------------------------ route selection
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_route_benchmark_picks_fastest() {
+    let slow = Mock::start().await;
+    let fast = Mock::start().await;
+    let p = "/library/parts/50/1/file.mkv";
+    let data = gen(4 * MIB as usize, 50);
+    slow.add(p, data.clone(), "e");
+    fast.add(p, data, "e");
+    slow.st.chunk_delay_ms.store(40, Ordering::Relaxed);
+    let bases = vec![
+        slow.base.clone(),
+        "http://127.0.0.1:1".to_string(),
+        fast.base.clone(),
+    ];
+    let cfg = route::BenchConfig {
+        sample_bytes: 512 * 1024,
+        max_time: Duration::from_millis(500),
+        connect_budget: Duration::from_secs(2),
+    };
+    let headers = vec![("X-Plex-Token".to_string(), TOKEN.to_string())];
+    let samples = route::benchmark(&http(), &bases, p, &headers, MIB, &cfg).await;
+    assert!(samples[1].bps.is_none());
+    let (s, f) = (samples[0].bps.unwrap(), samples[2].bps.unwrap());
+    assert!(f > 3 * s, "fast {f} vs slow {s}");
+    assert_eq!(route::best(&samples).unwrap().base, fast.base);
+    assert_eq!(slow.log()[0].1, Some(MIB));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_manager_picks_fastest_route_and_reroutes_when_slow() {
+    // The metadata connection (what plex.connect picked, e.g. a hairpinned local address) is slow.
+    let env = Env::new(1, 0).await;
+    let fast = Mock::start().await;
+    env.mock.st.chunk_delay_ms.store(40, Ordering::Relaxed);
+    env.app
+        .db
+        .upsert_server(&ServerInfo {
+            id: "srv".into(),
+            name: "Test".into(),
+            access_token: TOKEN.into(),
+            owned: true,
+            connections: vec![
+                ServerConnection {
+                    uri: env.mock.base.clone(),
+                    local: true,
+                    relay: false,
+                },
+                ServerConnection {
+                    uri: fast.base.clone(),
+                    local: false,
+                    relay: true,
+                },
+            ],
+            best_uri: None,
+            last_seen: None,
+        })
+        .unwrap();
+    env.app.downloads.set_bench_config(route::BenchConfig {
+        sample_bytes: 256 * 1024,
+        max_time: Duration::from_millis(400),
+        connect_budget: Duration::from_secs(2),
+    });
+    env.app.downloads.set_config(TransferConfig {
+        slow_window: Duration::from_millis(600),
+        ..test_cfg()
+    });
+    let (e1, d1) = env.add_episode("srv", "61", "Routed", 1, 1, 3 * MIB as usize);
+    fast.add(e1.part_key.as_deref().unwrap(), (*d1).clone(), "etag-61");
+    DownloadManager::start(env.app.clone());
+    let i1 = env
+        .app
+        .downloads
+        .enqueue(&env.app, &e1.item_ref(), None)
+        .await
+        .unwrap();
+    env.wait_for("e1", 20, |a| all_completed(a, &[i1])).await;
+    assert_same_file(
+        Path::new(
+            &env.app
+                .db
+                .item(&e1.item_ref())
+                .unwrap()
+                .unwrap()
+                .local_path
+                .unwrap(),
+        ),
+        &d1,
+    );
+    assert_eq!(env.app.downloads.route_for("srv").unwrap().0, fast.base);
+    // Only the benchmark touched the slow route; the bytes came from the fast one.
+    let parts = |m: &Mock| {
+        m.log()
+            .into_iter()
+            .filter(|l| l.0.starts_with("/library/parts/"))
+            .count()
+    };
+    assert_eq!(parts(&env.mock), 1, "{:?}", env.mock.log());
+    assert!(fast.log().len() > 3);
+    let kv = env.app.db.kv_get("download.route.srv").unwrap().unwrap();
+    assert!(kv.contains(&fast.base));
+
+    // Mid-download the fast route degrades badly and the other one recovers: re-benchmark + switch.
+    let (e2, d2) = env.add_episode("srv", "62", "Routed", 1, 2, 12 * MIB as usize);
+    fast.add(e2.part_key.as_deref().unwrap(), (*d2).clone(), "etag-62");
+    let i2 = env
+        .app
+        .downloads
+        .enqueue(&env.app, &e2.item_ref(), None)
+        .await
+        .unwrap();
+    env.wait_for("e2 progress", 10, |a| {
+        a.db.download(i2).unwrap().unwrap().bytes_done > 0
+    })
+    .await;
+    fast.st.chunk_delay_ms.store(150, Ordering::Relaxed);
+    env.mock.st.chunk_delay_ms.store(0, Ordering::Relaxed);
+    env.wait_for("e2", 30, |a| all_completed(a, &[i2])).await;
+    assert_eq!(env.app.downloads.route_for("srv").unwrap().0, env.mock.base);
+    assert_same_file(
+        Path::new(
+            &env.app
+                .db
+                .item(&e2.item_ref())
+                .unwrap()
+                .unwrap()
+                .local_path
+                .unwrap(),
+        ),
+        &d2,
+    );
+    env.app.shutdown.cancel();
+}
+
 // ------------------------------------------------------------------ live (real server)
 
-/// Downloads ~50 MB of a real part from the owned server through the transfer core, "kills" it,
-/// resumes to ~60 MB, and checks a resumed region byte-for-byte against a direct Range request.
+/// New engine against the real owned server: benchmark all routes, download ~30 MB segmented,
+/// "kill", resume to ~60 MB, and check a resumed region byte-for-byte against a direct Range
+/// request on the metadata connection.
 /// Run: `cargo test download_live -- --ignored --nocapture`. Uses dev-secrets/account_token.txt.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
@@ -1336,8 +1750,8 @@ async fn download_live_partial_resume_matches_server() {
     let secrets = std::env::var_os("PLEX_DEV_SECRETS")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev-secrets"));
-    let token = std::fs::read_to_string(secrets.join("account_token.txt"))
-        .expect("dev-secrets/account_token.txt");
+    let token =
+        std::fs::read_to_string(secrets.join("account_token.txt")).expect("account_token.txt");
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("live.db")).unwrap();
     db.kv_set("client_id", "plex-offline-devtest").unwrap();
@@ -1347,31 +1761,62 @@ async fn download_live_partial_resume_matches_server() {
     let server = servers
         .iter()
         .find(|s| s.name == "vm-plex-win10")
-        .expect("owned server");
+        .expect("owned server")
+        .clone();
     let conn = app.plex.connect(&server.id).await.expect("connect");
     let item = conn.details("126433").await.expect("details").item;
     let size = item.part_size.expect("part size") as u64;
     let part_key = item.part_key.clone().expect("part key");
     println!(
-        "live: {} ({} MB) via {}",
+        "live: {} ({} MB); metadata connection: {}",
         item.display_name(),
         size / 1_000_000,
-        if conn.base_url.contains("plex.direct") {
-            "plex.direct"
-        } else {
-            "other"
-        }
+        route::host_of(&conn.base_url)
     );
-    assert!(size > 70 * MIB);
+
+    // Route benchmark (same code path as the manager).
+    let inner = app.downloads.inner.clone();
+    let ep = Endpoint {
+        base_url: conn.base_url.clone(),
+        token: conn.token.clone(),
+        client_id: conn.client_id.clone(),
+    };
+    let headers = vec![
+        ("X-Plex-Token".to_string(), ep.token.clone()),
+        ("X-Plex-Client-Identifier".to_string(), ep.client_id.clone()),
+    ];
+    let cands = route_candidates(&app, &server.id, &ep.base_url);
+    let samples = route::benchmark(
+        &inner.http,
+        &cands,
+        &part_key,
+        &headers,
+        size / 2,
+        &route::BenchConfig::default(),
+    )
+    .await;
+    for smp in &samples {
+        println!(
+            "live: bench {:<45} {}",
+            route::host_of(&smp.base),
+            match smp.bps {
+                Some(b) => format!("{} KiB/s", b / 1024),
+                None => format!("failed: {}", smp.error.clone().unwrap_or_default()),
+            }
+        );
+    }
+    let chosen = choose_route(&app, &inner, &ep, &server.id, &part_key, Some(size)).await;
+    println!(
+        "live: chosen route {} ({} KiB/s benchmark)",
+        route::host_of(&chosen.base),
+        chosen.bps / 1024
+    );
 
     let fin = dir.path().join("live.bin");
     let rec = Rec::default();
     let mk_job = |rec: &Rec| TransferJob {
-        url: part_url(&conn.base_url, &part_key),
-        headers: vec![
-            ("X-Plex-Token".into(), conn.token.clone()),
-            ("X-Plex-Client-Identifier".into(), conn.client_id.clone()),
-        ],
+        url: part_url(&chosen.base, &part_key),
+        headers: headers.clone(),
         part_path: naming::part_path(&fin),
         final_path: fin.clone(),
         expected_size: Some(size),
@@ -1379,16 +1824,21 @@ async fn download_live_partial_resume_matches_server() {
         last_modified: lock(&rec.lm).clone(),
         durable_hint: Some(rec.durable.load(Ordering::Relaxed)),
     };
-    let client = http();
     let cfg = TransferConfig {
-        sync_bytes: 4 * MIB,
+        connections: 4,
         ..TransferConfig::default()
     };
-    for stop_at in [50 * MIB, 60 * MIB] {
+    let mut first_resume_start = 0;
+    for stop_at in [30 * MIB, 60 * MIB] {
+        let before = rec.durable.load(Ordering::Relaxed);
+        if before > 0 {
+            first_resume_start = before;
+        }
         let cancel = CancellationToken::new();
         *lock(&rec.cancel_at) = Some((stop_at, cancel.clone()));
+        let t = Instant::now();
         let r = run_transfer(
-            &client,
+            &inner.http,
             &mk_job(&rec),
             &cfg,
             &RateLimiter::default(),
@@ -1397,33 +1847,42 @@ async fn download_live_partial_resume_matches_server() {
         )
         .await;
         assert_eq!(r, Err(TransferError::Cancelled));
+        let after = rec.durable.load(Ordering::Relaxed);
+        let secs = t.elapsed().as_secs_f64();
         println!(
-            "live: stopped at {} MB, etag present: {}",
-            rec.durable.load(Ordering::Relaxed) / MIB,
-            lock(&rec.etag).is_some()
+            "live: {} -> {} MB in {:.1}s = {:.0} KiB/s with {} connections",
+            before / MIB,
+            after / MIB,
+            secs,
+            (after - before) as f64 / 1024.0 / secs,
+            cfg.connections
         );
     }
     assert_eq!(
         rec.restarts.load(Ordering::Relaxed),
         0,
-        "validators must be stable across requests"
+        "validators must be stable across routes/requests"
     );
     let local = std::fs::read(naming::part_path(&fin)).unwrap();
     assert!(local.len() as u64 >= 60 * MIB);
-    // Compare a region that came from the resumed request with a direct Range fetch.
-    let start = 55 * MIB;
+    // Compare a region written by the resumed run (incl. the resume boundary) with the server.
+    let start = first_resume_start.saturating_sub(MIB);
     let resp = conn.get_stream(&part_key, Some(start)).await.unwrap();
     assert_eq!(resp.status().as_u16(), 206);
     let mut remote = Vec::new();
-    let mut s = resp.bytes_stream();
-    while remote.len() < MIB as usize {
-        remote.extend_from_slice(&s.next().await.unwrap().unwrap());
+    let mut st = resp.bytes_stream();
+    while remote.len() < 4 * MIB as usize {
+        remote.extend_from_slice(&st.next().await.unwrap().unwrap());
     }
     assert!(
-        remote[..MIB as usize] == local[start as usize..(start + MIB) as usize],
+        remote[..4 * MIB as usize] == local[start as usize..(start + 4 * MIB) as usize],
         "resumed bytes differ from server"
     );
-    println!("live: resumed region matches server");
+    println!(
+        "live: bytes {}..{} (across the resume point) match the server",
+        start,
+        start + 4 * MIB
+    );
 }
 
 /// Diagnostic: inspect an item's Media/Part on every server and probe the part with a Range GET.

@@ -79,6 +79,7 @@ pub struct MpvLib {
     set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     set_property_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
+    command_async: unsafe extern "C" fn(Handle, u64, *mut *const c_char) -> c_int,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     observe_property: unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, c_double) -> *mut RawEvent,
@@ -129,6 +130,7 @@ impl MpvLib {
             set_option_string: sym!("mpv_set_option_string"),
             set_property_string: sym!("mpv_set_property_string"),
             command: sym!("mpv_command"),
+            command_async: sym!("mpv_command_async"),
             get_property: sym!("mpv_get_property"),
             observe_property: sym!("mpv_observe_property"),
             wait_event: sym!("mpv_wait_event"),
@@ -329,6 +331,17 @@ impl Mpv {
         ptrs.push(std::ptr::null());
         // SAFETY: NULL-terminated array of valid strings that outlive the call.
         let r = unsafe { (self.lib.command)(self.h, ptrs.as_mut_ptr()) };
+        self.check(&format!("command {args:?}"), r)
+    }
+
+    /// Run a command asynchronously (commands like `sub-add` then load on a worker thread instead
+    /// of blocking playback). The result arrives as an event that we ignore.
+    pub fn command_async(&self, reply_id: u64, args: &[&str]) -> Result<()> {
+        let owned: Vec<CString> = args.iter().map(|a| cstring(a)).collect::<Result<_>>()?;
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        // SAFETY: NULL-terminated array of valid strings; mpv copies the arguments before returning.
+        let r = unsafe { (self.lib.command_async)(self.h, reply_id, ptrs.as_mut_ptr()) };
         self.check(&format!("command {args:?}"), r)
     }
 

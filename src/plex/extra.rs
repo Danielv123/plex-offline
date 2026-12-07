@@ -4,20 +4,29 @@ use reqwest::Method;
 
 /// Request with standard headers + this server's token.
 fn conn_req(c: &ServerConn, method: Method, path: &str) -> reqwest::RequestBuilder {
-    plex_headers(c.http.request(method, c.url(path)), &c.client_id, Some(c.token.as_str())).timeout(META_TIMEOUT)
+    plex_headers(
+        c.http.request(method, c.url(path)),
+        &c.client_id,
+        Some(c.token.as_str()),
+    )
+    .timeout(META_TIMEOUT)
 }
 
 async fn conn_send(c: &ServerConn, rb: reqwest::RequestBuilder, what: String) -> Result<()> {
-    let resp = rb
-        .send()
-        .await
-        .map_err(|e| anyhow!(e.without_url()).context(format!("{what} on {} failed", c.server_name)))?;
+    let resp = rb.send().await.map_err(|e| {
+        anyhow!(e.without_url()).context(format!("{what} on {} failed", c.server_name))
+    })?;
     check_status(resp, &what).await.map(|_| ())
 }
 
 /// `/library/parts/249392/1575855587/file.mkv` -> 249392
 pub fn part_id_from_key(part_key: &str) -> Option<i64> {
-    part_key.strip_prefix("/library/parts/")?.split('/').next()?.parse().ok()
+    part_key
+        .strip_prefix("/library/parts/")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
 }
 
 impl ServerConn {
@@ -35,7 +44,12 @@ impl ServerConn {
     /// Remove an external (sidecar) stream from the server: `DELETE /library/streams/{id}`.
     pub async fn delete_stream(&self, stream_id: i64) -> Result<()> {
         let path = format!("/library/streams/{stream_id}");
-        conn_send(self, conn_req(self, Method::DELETE, &path), format!("DELETE {path}")).await
+        conn_send(
+            self,
+            conn_req(self, Method::DELETE, &path),
+            format!("DELETE {path}"),
+        )
+        .await
     }
 }
 
@@ -45,7 +59,10 @@ mod tests {
 
     #[test]
     fn part_ids() {
-        assert_eq!(part_id_from_key("/library/parts/249392/1575855587/file.mkv"), Some(249392));
+        assert_eq!(
+            part_id_from_key("/library/parts/249392/1575855587/file.mkv"),
+            Some(249392)
+        );
         assert_eq!(part_id_from_key("/library/parts/7/file.mp4"), Some(7));
         assert_eq!(part_id_from_key("/library/streams/7"), None);
     }

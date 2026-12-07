@@ -1,8 +1,8 @@
 //! Application context shared by all services, plus process-level concerns
 //! (paths, logging, single instance, autostart, tray).
 pub mod paths;
-pub mod tray;
 pub mod system;
+pub mod tray;
 
 use crate::db::Db;
 use crate::model::AppEvent;
@@ -50,14 +50,21 @@ impl App {
     }
 
     pub fn notice(&self, level: &str, message: impl Into<String>) {
-        self.emit(AppEvent::Notice { level: level.into(), message: message.into() });
+        self.emit(AppEvent::Notice {
+            level: level.into(),
+            message: message.into(),
+        });
     }
 
     /// Effective settings, with media_dir defaulted.
     pub fn settings(&self) -> crate::model::Settings {
         let mut s = self.db.settings().unwrap_or_default();
         if s.media_dir.trim().is_empty() {
-            s.media_dir = self.paths.default_media_dir().to_string_lossy().into_owned();
+            s.media_dir = self
+                .paths
+                .default_media_dir()
+                .to_string_lossy()
+                .into_owned();
         }
         s
     }

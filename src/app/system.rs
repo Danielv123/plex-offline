@@ -191,6 +191,65 @@ pub fn init_logging(log_dir: &Path) -> Result<tracing_appender::non_blocking::Wo
     Ok(guard)
 }
 
+/// Whether the system should be kept awake right now.
+pub fn should_keep_awake(app: &crate::app::App) -> bool {
+    app.settings().prevent_sleep_while_downloading
+        && app
+            .db
+            .downloads()
+            .map(|d| {
+                d.iter()
+                    .any(|d| d.state == crate::model::DownloadState::Downloading)
+            })
+            .unwrap_or(false)
+}
+
+/// Keep the PC from sleeping while downloads run. Execution state is per thread, so this
+/// owns a dedicated thread that re-evaluates every few seconds and exits on shutdown.
+pub fn spawn_keep_awake(app: std::sync::Arc<crate::app::App>) {
+    let spawned = std::thread::Builder::new()
+        .name("keep-awake".into())
+        .spawn(move || {
+            let mut awake = false;
+            while !app.shutdown.is_cancelled() {
+                let want = should_keep_awake(&app);
+                if want != awake {
+                    set_keep_awake(want);
+                    tracing::info!("keep awake while downloading: {want}");
+                    awake = want;
+                }
+                for _ in 0..10 {
+                    if app.shutdown.is_cancelled() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+            if awake {
+                set_keep_awake(false);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("keep-awake thread: {e}");
+    }
+}
+
+#[cfg(windows)]
+fn set_keep_awake(on: bool) {
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+    };
+    let flags = if on {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: plain flag call affecting only this thread's execution state.
+    unsafe { SetThreadExecutionState(flags) };
+}
+#[cfg(not(windows))]
+fn set_keep_awake(_on: bool) {}
+
 #[cfg(test)]
 mod tests {
     #[test]

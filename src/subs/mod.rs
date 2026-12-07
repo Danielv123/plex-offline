@@ -177,7 +177,10 @@ struct BusyGuard<'a> {
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.r);
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.r);
     }
 }
 
@@ -215,7 +218,11 @@ impl SubtitleService {
         let r = r.clone();
         tokio::spawn(async move {
             if let Err(e) = app.subs.scan_item(&app, &r, None).await {
-                tracing::info!("subtitle scan for {}/{} deferred: {e:#}", r.server_id, r.rating_key);
+                tracing::info!(
+                    "subtitle scan for {}/{} deferred: {e:#}",
+                    r.server_id,
+                    r.rating_key
+                );
             }
             app.subs.kick();
         });
@@ -238,7 +245,10 @@ impl SubtitleService {
     }
 
     fn is_busy(&self, r: &ItemRef) -> bool {
-        self.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(r)
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(r)
     }
 
     /// For every local item: items never scanned get their metadata fetched (sidecars downloaded,
@@ -278,7 +288,10 @@ impl SubtitleService {
                                 c
                             }
                             Err(e) => {
-                                tracing::debug!("subtitle scan: server {} unreachable: {e:#}", r.server_id);
+                                tracing::debug!(
+                                    "subtitle scan: server {} unreachable: {e:#}",
+                                    r.server_id
+                                );
                                 down.insert(r.server_id.clone());
                                 continue;
                             }
@@ -286,7 +299,11 @@ impl SubtitleService {
                     };
                     match self.scan_item(app, &r, Some(conn)).await {
                         Ok(()) => scanned += 1,
-                        Err(e) => tracing::info!("subtitle scan {}/{} failed: {e:#}", r.server_id, r.rating_key),
+                        Err(e) => tracing::info!(
+                            "subtitle scan {}/{} failed: {e:#}",
+                            r.server_id,
+                            r.rating_key
+                        ),
                     }
                 }
             }
@@ -297,7 +314,9 @@ impl SubtitleService {
     /// Fetch metadata for one local item, download its sidecar subtitles (preferred languages,
     /// unknown language, and forced ones), cache embedded tracks and create wants.
     async fn scan_item(&self, app: &Arc<App>, r: &ItemRef, conn: Option<ServerConn>) -> Result<()> {
-        let Some(_guard) = self.try_busy(r) else { return Ok(()) };
+        let Some(_guard) = self.try_busy(r) else {
+            return Ok(());
+        };
         let item = app.db.item(r)?.ok_or_else(|| anyhow!("unknown item"))?;
         if video_path(&item).is_none() {
             return Ok(());
@@ -312,21 +331,33 @@ impl SubtitleService {
         let mut meta = load_meta(&app.db, r).unwrap_or_default();
         apply_details(&mut meta, &details);
         let mut any = false;
-        for s in details.streams.iter().filter(|s| s.stream_type == 3 && s.key.is_some()) {
+        for s in details
+            .streams
+            .iter()
+            .filter(|s| s.stream_type == 3 && s.key.is_some())
+        {
             let language = s.language_code.as_deref().and_then(lang::canonical);
             let wanted = match &language {
                 Some(l) => prefs.contains(l),
                 None => true,
             };
-            if !wanted || !files::is_text_codec(s.codec.as_deref()) || sidecar_present(&meta, s.id) {
+            if !wanted || !files::is_text_codec(s.codec.as_deref()) || sidecar_present(&meta, s.id)
+            {
                 continue;
             }
-            match self.fetch_stream(app, &conn, &item, s, SOURCE_PLEX_EXTERNAL).await {
+            match self
+                .fetch_stream(app, &conn, &item, s, SOURCE_PLEX_EXTERNAL)
+                .await
+            {
                 Ok(sub) => {
                     meta.sidecars.insert(s.id, sub.local_path);
                     any = true;
                 }
-                Err(e) => tracing::warn!("sidecar subtitle {} for {}: {e:#}", s.id, item.display_name()),
+                Err(e) => tracing::warn!(
+                    "sidecar subtitle {} for {}: {e:#}",
+                    s.id,
+                    item.display_name()
+                ),
             }
         }
         save_meta(&app.db, r, &meta)?;
@@ -360,7 +391,11 @@ impl SubtitleService {
                     None => (None, None),
                 };
                 let next_try = if state == "pending" {
-                    Some(next_try(attempts.unwrap_or(0), last_try, last_error.as_deref()))
+                    Some(next_try(
+                        attempts.unwrap_or(0),
+                        last_try,
+                        last_error.as_deref(),
+                    ))
                 } else {
                     None
                 };
@@ -375,8 +410,15 @@ impl SubtitleService {
                 }
             })
             .collect();
-        let embedded = meta.as_ref().map(|m| m.embedded.clone()).unwrap_or_default();
-        let missing = prefs.iter().filter(|l| !satisfied(&subs, meta.as_ref(), l)).cloned().collect();
+        let embedded = meta
+            .as_ref()
+            .map(|m| m.embedded.clone())
+            .unwrap_or_default();
+        let missing = prefs
+            .iter()
+            .filter(|l| !satisfied(&subs, meta.as_ref(), l))
+            .cloned()
+            .collect();
         let local = subs
             .into_iter()
             .map(|s| LocalSubtitle {
@@ -400,8 +442,14 @@ impl SubtitleService {
 
     /// Manual search in one language: Plex sidecars already on the server, Plex server-side
     /// search and OpenSubtitles.com (if an API key is configured), merged best-first.
-    pub async fn search(&self, app: &Arc<App>, r: &ItemRef, language: &str) -> Result<SearchResults> {
-        let code = lang::canonical(language).ok_or_else(|| anyhow!("unknown language {language:?}"))?;
+    pub async fn search(
+        &self,
+        app: &Arc<App>,
+        r: &ItemRef,
+        language: &str,
+    ) -> Result<SearchResults> {
+        let code =
+            lang::canonical(language).ok_or_else(|| anyhow!("unknown language {language:?}"))?;
         let item = app.db.item(r)?.ok_or_else(|| anyhow!("unknown item"))?;
         let settings = app.settings();
         let plex = async {
@@ -415,7 +463,11 @@ impl SubtitleService {
                     d.streams
                         .iter()
                         .filter(|s| s.stream_type == 3 && s.key.is_some())
-                        .filter(|s| s.language_code.as_deref().is_some_and(|l| lang::same(l, &code)))
+                        .filter(|s| {
+                            s.language_code
+                                .as_deref()
+                                .is_some_and(|l| lang::same(l, &code))
+                        })
                         .map(candidate_from_stream),
                 );
             }
@@ -434,7 +486,12 @@ impl SubtitleService {
                 Some(creds) => {
                     let meta = load_meta(&app.db, r).unwrap_or_default();
                     let found = self.os_search(app, &creds, &item, &meta, &code).await?;
-                    anyhow::Ok(found.into_iter().map(|f| candidate_from_os(f, &item)).collect::<Vec<_>>())
+                    anyhow::Ok(
+                        found
+                            .into_iter()
+                            .map(|f| candidate_from_os(f, &item))
+                            .collect::<Vec<_>>(),
+                    )
                 }
                 None => Ok(Vec::new()),
             }
@@ -471,7 +528,10 @@ impl SubtitleService {
                 if cand.source == CAND_PLEX {
                     let sc = SubtitleCandidate {
                         key: cand.id.clone(),
-                        language_code: cand.raw_language.clone().or_else(|| language.as_deref().map(lang::search_code)),
+                        language_code: cand
+                            .raw_language
+                            .clone()
+                            .or_else(|| language.as_deref().map(lang::search_code)),
                         codec: cand.codec.clone(),
                         title: cand.title.clone(),
                         provider: cand.provider.clone(),
@@ -481,9 +541,15 @@ impl SubtitleService {
                         forced: cand.forced,
                     };
                     let d = timed(app, T_META, "metadata", conn.details(&r.rating_key)).await?;
-                    let (stream, bytes, new) = self.plex_select_fetch(app, &conn, &item, &d, &sc).await?;
+                    let (stream, bytes, new) =
+                        self.plex_select_fetch(app, &conn, &item, &d, &sc).await?;
                     let sub = match self
-                        .save(app, &item, &bytes, spec_from_candidate(cand, language.clone(), SOURCE_PLEX_SEARCH))
+                        .save(
+                            app,
+                            &item,
+                            &bytes,
+                            spec_from_candidate(cand, language.clone(), SOURCE_PLEX_SEARCH),
+                        )
                         .await
                     {
                         Ok(s) => s,
@@ -500,7 +566,8 @@ impl SubtitleService {
                     sub
                 } else {
                     let key = cand.id.clone();
-                    let bytes = timed(app, T_FETCH, "subtitle download", conn.get_bytes(&key)).await?;
+                    let bytes =
+                        timed(app, T_FETCH, "subtitle download", conn.get_bytes(&key)).await?;
                     let sub = self
                         .save(
                             app,
@@ -518,9 +585,16 @@ impl SubtitleService {
                 }
             }
             CAND_OPENSUBTITLES => {
-                let creds = os_creds(&app.settings()).ok_or_else(|| anyhow!("no OpenSubtitles API key configured"))?;
+                let creds = os_creds(&app.settings())
+                    .ok_or_else(|| anyhow!("no OpenSubtitles API key configured"))?;
                 let file_id: i64 = cand.id.parse().context("bad OpenSubtitles file id")?;
-                let bytes = timed(app, T_FETCH, "OpenSubtitles download", self.os.download(&creds, file_id)).await?;
+                let bytes = timed(
+                    app,
+                    T_FETCH,
+                    "OpenSubtitles download",
+                    self.os.download(&creds, file_id),
+                )
+                .await?;
                 self.save(
                     app,
                     &item,
@@ -540,7 +614,8 @@ impl SubtitleService {
 
     /// Queue (or re-queue) a wanted language for an item; the worker fetches it when possible.
     pub fn want(&self, app: &Arc<App>, r: &ItemRef, language: &str) -> Result<()> {
-        let code = lang::canonical(language).ok_or_else(|| anyhow!("unknown language {language:?}"))?;
+        let code =
+            lang::canonical(language).ok_or_else(|| anyhow!("unknown language {language:?}"))?;
         app.db.reset_subtitle_want(r, &code)?;
         app.emit(changed(r));
         self.kick();
@@ -585,19 +660,32 @@ impl SubtitleService {
 
     /// Import a user-provided subtitle file (copied next to the video). Language is taken from
     /// `language`, else guessed from the file name (`foo.en.srt`).
-    pub async fn import_file(&self, app: &Arc<App>, r: &ItemRef, path: &Path, language: Option<&str>) -> Result<Subtitle> {
+    pub async fn import_file(
+        &self,
+        app: &Arc<App>,
+        r: &ItemRef,
+        path: &Path,
+        language: Option<&str>,
+    ) -> Result<Subtitle> {
         let item = app.db.item(r)?.ok_or_else(|| anyhow!("unknown item"))?;
         video_path(&item).ok_or_else(|| anyhow!("item is not downloaded"))?;
         let p = path.to_path_buf();
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let len = std::fs::metadata(&p).with_context(|| format!("open {}", p.display()))?.len();
+            let len = std::fs::metadata(&p)
+                .with_context(|| format!("open {}", p.display()))?
+                .len();
             if len > MAX_IMPORT_BYTES {
                 bail!("file too large for a subtitle ({len} bytes)");
             }
             Ok(std::fs::read(&p)?)
         })
         .await??;
-        let tags = files::parse_name_tags(&path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        let tags = files::parse_name_tags(
+            &path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         let language = match language {
             Some(l) => Some(lang::canonical(l).ok_or_else(|| anyhow!("unknown language {l:?}"))?),
             None => tags.language,
@@ -645,8 +733,18 @@ impl SubtitleService {
 
     // ----- internals -----
 
-    async fn fetch_stream(&self, app: &Arc<App>, conn: &ServerConn, item: &Item, s: &StreamInfo, source: &str) -> Result<Subtitle> {
-        let key = s.key.as_deref().ok_or_else(|| anyhow!("stream has no key"))?;
+    async fn fetch_stream(
+        &self,
+        app: &Arc<App>,
+        conn: &ServerConn,
+        item: &Item,
+        s: &StreamInfo,
+        source: &str,
+    ) -> Result<Subtitle> {
+        let key = s
+            .key
+            .as_deref()
+            .ok_or_else(|| anyhow!("stream has no key"))?;
         let bytes = timed(app, T_FETCH, "subtitle download", conn.get_bytes(key)).await?;
         let spec = SaveSpec {
             language: s.language_code.as_deref().and_then(lang::canonical),
@@ -660,7 +758,13 @@ impl SubtitleService {
     }
 
     /// Validate, decode, normalise and atomically write next to the video; register in db.
-    async fn save(&self, app: &Arc<App>, item: &Item, bytes: &[u8], spec: SaveSpec<'_>) -> Result<Subtitle> {
+    async fn save(
+        &self,
+        app: &Arc<App>,
+        item: &Item,
+        bytes: &[u8],
+        spec: SaveSpec<'_>,
+    ) -> Result<Subtitle> {
         let video = video_path(item).ok_or_else(|| anyhow!("item is not downloaded"))?;
         let r = item.item_ref();
         let existing = app.db.subtitles(&r)?;
@@ -669,26 +773,32 @@ impl SubtitleService {
         let (forced, hi) = (spec.forced, spec.hearing_impaired);
         let source = spec.source.to_string();
         let title = spec.title.clone();
-        let duration = if spec.check_duration { item.duration_ms } else { None };
-        let (path, format) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, files::Format)> {
-            let (text, format) = files::prepare(&bytes, lang_c.as_deref())?;
-            if duration.is_some() {
-                matching::check_duration(&text, duration).map_err(|e| anyhow!("content doesn't fit this video: {e}"))?;
-            }
-            let path = choose_path(
-                &video,
-                &existing,
-                lang_c.as_deref(),
-                forced,
-                hi,
-                format.ext(),
-                &source,
-                title.as_deref(),
-            );
-            files::write_atomic(&path, text.as_bytes())?;
-            Ok((path, format))
-        })
-        .await??;
+        let duration = if spec.check_duration {
+            item.duration_ms
+        } else {
+            None
+        };
+        let (path, format) =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, files::Format)> {
+                let (text, format) = files::prepare(&bytes, lang_c.as_deref())?;
+                if duration.is_some() {
+                    matching::check_duration(&text, duration)
+                        .map_err(|e| anyhow!("content doesn't fit this video: {e}"))?;
+                }
+                let path = choose_path(
+                    &video,
+                    &existing,
+                    lang_c.as_deref(),
+                    forced,
+                    hi,
+                    format.ext(),
+                    &source,
+                    title.as_deref(),
+                );
+                files::write_atomic(&path, text.as_bytes())?;
+                Ok((path, format))
+            })
+            .await??;
         let mut sub = Subtitle {
             id: 0,
             server_id: r.server_id.clone(),
@@ -712,7 +822,12 @@ impl SubtitleService {
         let now = now_ms();
         let mut groups: Vec<(ItemRef, Vec<String>)> = Vec::new();
         for (r, l, attempts, last_try) in app.db.pending_subtitle_wants()? {
-            let last_error = app.db.subtitle_wants_for(&r)?.into_iter().find(|w| w.0 == l).and_then(|w| w.2);
+            let last_error = app
+                .db
+                .subtitle_wants_for(&r)?
+                .into_iter()
+                .find(|w| w.0 == l)
+                .and_then(|w| w.2);
             if next_try(attempts, last_try, last_error.as_deref()) > now {
                 continue;
             }
@@ -726,7 +841,9 @@ impl SubtitleService {
             if app.shutdown.is_cancelled() {
                 break;
             }
-            let Some(_guard) = self.try_busy(&r) else { continue };
+            let Some(_guard) = self.try_busy(&r) else {
+                continue;
+            };
             if let Err(e) = self.process_item_wants(app, &r, &langs, &mut down).await {
                 tracing::warn!("subtitle wants for {}/{}: {e:#}", r.server_id, r.rating_key);
             }
@@ -734,10 +851,17 @@ impl SubtitleService {
         Ok(())
     }
 
-    async fn process_item_wants(&self, app: &Arc<App>, r: &ItemRef, langs: &[String], down: &mut HashSet<String>) -> Result<()> {
+    async fn process_item_wants(
+        &self,
+        app: &Arc<App>,
+        r: &ItemRef,
+        langs: &[String],
+        down: &mut HashSet<String>,
+    ) -> Result<()> {
         let Some(item) = app.db.item(r)? else {
             for l in langs {
-                app.db.update_subtitle_want(r, l, "not_found", Some("item no longer known"))?;
+                app.db
+                    .update_subtitle_want(r, l, "not_found", Some("item no longer known"))?;
             }
             return Ok(());
         };
@@ -781,8 +905,12 @@ impl SubtitleService {
             }
             let mut outcomes = Vec::new();
             match (&conn, &details) {
-                (Some(c), Some(d)) => outcomes.push(self.plex_acquire(app, c, &item, d, &mut meta, l).await),
-                (Some(_), None) => outcomes.push(Outcome::Failed(plex_err.clone().unwrap_or_default())),
+                (Some(c), Some(d)) => {
+                    outcomes.push(self.plex_acquire(app, c, &item, d, &mut meta, l).await)
+                }
+                (Some(_), None) => {
+                    outcomes.push(Outcome::Failed(plex_err.clone().unwrap_or_default()))
+                }
                 _ => outcomes.push(Outcome::Unreachable(plex_err.clone().unwrap_or_default())),
             }
             if !matches!(outcomes[0], Outcome::Saved) {
@@ -790,7 +918,12 @@ impl SubtitleService {
                     outcomes.push(self.os_acquire(app, creds, &item, &meta, l).await);
                 }
             }
-            let prev = app.db.subtitle_wants_for(r)?.into_iter().find(|w| &w.0 == l).and_then(|w| w.2);
+            let prev = app
+                .db
+                .subtitle_wants_for(r)?
+                .into_iter()
+                .find(|w| &w.0 == l)
+                .and_then(|w| w.2);
             record(&app.db, r, l, &outcomes, prev.as_deref())?;
         }
         save_meta(&app.db, r, &meta)?;
@@ -800,7 +933,15 @@ impl SubtitleService {
     }
 
     /// Plex: sidecar already on the server in this language, else server-side search + select.
-    async fn plex_acquire(&self, app: &Arc<App>, conn: &ServerConn, item: &Item, d: &ItemDetails, meta: &mut ItemMeta, l: &str) -> Outcome {
+    async fn plex_acquire(
+        &self,
+        app: &Arc<App>,
+        conn: &ServerConn,
+        item: &Item,
+        d: &ItemDetails,
+        meta: &mut ItemMeta,
+        l: &str,
+    ) -> Outcome {
         for s in d.streams.iter().filter(|s| {
             s.stream_type == 3
                 && s.key.is_some()
@@ -809,7 +950,10 @@ impl SubtitleService {
                 && files::is_text_codec(s.codec.as_deref())
                 && !sidecar_present(meta, s.id)
         }) {
-            match self.fetch_stream(app, conn, item, s, SOURCE_PLEX_EXTERNAL).await {
+            match self
+                .fetch_stream(app, conn, item, s, SOURCE_PLEX_EXTERNAL)
+                .await
+            {
                 Ok(sub) => {
                     meta.sidecars.insert(s.id, sub.local_path);
                     return Outcome::Saved;
@@ -843,11 +987,16 @@ impl SubtitleService {
             let m = matching::assess(&item, &[c.title.as_deref().unwrap_or("")]);
             matching::auto_acceptable(m, c.perfect_match)
         });
-        let any_uncertain = rest
-            .iter()
-            .any(|c| matching::assess(&item, &[c.title.as_deref().unwrap_or("")]) != matching::NameMatch::Contradicted);
+        let any_uncertain = rest.iter().any(|c| {
+            matching::assess(&item, &[c.title.as_deref().unwrap_or("")])
+                != matching::NameMatch::Contradicted
+        });
         if ok.is_empty() {
-            return if any_uncertain { Outcome::Uncertain } else { Outcome::NoResults };
+            return if any_uncertain {
+                Outcome::Uncertain
+            } else {
+                Outcome::NoResults
+            };
         }
         for c in ok.into_iter().take(3) {
             let (stream, bytes, new) = match self.plex_select_fetch(app, conn, &item, d, &c).await {
@@ -868,7 +1017,11 @@ impl SubtitleService {
                     return Outcome::Saved;
                 }
                 Err(e) => {
-                    tracing::warn!("Plex subtitle candidate {:?} rejected for {}: {e:#}", c.title, item.display_name());
+                    tracing::warn!(
+                        "Plex subtitle candidate {:?} rejected for {}: {e:#}",
+                        c.title,
+                        item.display_name()
+                    );
                     if new {
                         discard_stream(app, conn, stream.id).await;
                     }
@@ -905,9 +1058,20 @@ impl SubtitleService {
             }
         }
         let before: HashSet<i64> = d.streams.iter().map(|s| s.id).collect();
-        let part_id = d.item.part_key.as_deref().or(item.part_key.as_deref()).and_then(part_id_from_key);
+        let part_id = d
+            .item
+            .part_key
+            .as_deref()
+            .or(item.part_key.as_deref())
+            .and_then(part_id_from_key);
         let result = async {
-            let stream = timed(app, T_SELECT, "select subtitle", conn.select_subtitle(rk, c)).await?;
+            let stream = timed(
+                app,
+                T_SELECT,
+                "select subtitle",
+                conn.select_subtitle(rk, c),
+            )
+            .await?;
             let new = !before.contains(&stream.id);
             let fetched = match stream.key.clone() {
                 Some(key) => timed(app, T_FETCH, "subtitle download", conn.get_bytes(&key)).await,
@@ -934,15 +1098,28 @@ impl SubtitleService {
                 )
                 .await
                 {
-                    tracing::warn!("could not restore subtitle selection of {}: {e:#}", item.display_name());
+                    tracing::warn!(
+                        "could not restore subtitle selection of {}: {e:#}",
+                        item.display_name()
+                    );
                 }
             }
-            None => tracing::warn!("no part id for {}; subtitle selection not restored", item.display_name()),
+            None => tracing::warn!(
+                "no part id for {}; subtitle selection not restored",
+                item.display_name()
+            ),
         }
         result
     }
 
-    async fn os_acquire(&self, app: &Arc<App>, creds: &opensubtitles::Creds, item: &Item, meta: &ItemMeta, l: &str) -> Outcome {
+    async fn os_acquire(
+        &self,
+        app: &Arc<App>,
+        creds: &opensubtitles::Creds,
+        item: &Item,
+        meta: &ItemMeta,
+        l: &str,
+    ) -> Outcome {
         let found = match self.os_search(app, creds, item, meta, l).await {
             Ok(f) => f,
             Err(e) => return Outcome::Failed(format!("OpenSubtitles: {e:#}")),
@@ -952,7 +1129,11 @@ impl SubtitleService {
             return Outcome::NoResults;
         }
         let assess = |f: &opensubtitles::Found| {
-            let names = [f.release.as_deref(), f.file_name.as_deref(), f.feature_name.as_deref()];
+            let names = [
+                f.release.as_deref(),
+                f.file_name.as_deref(),
+                f.feature_name.as_deref(),
+            ];
             let names: Vec<&str> = names.into_iter().flatten().collect();
             matching::assess(item, &names)
         };
@@ -960,11 +1141,24 @@ impl SubtitleService {
             .into_iter()
             .partition(|f| matching::auto_acceptable(assess(f), f.moviehash_match));
         if ok.is_empty() {
-            let any_uncertain = rest.iter().any(|f| assess(f) != matching::NameMatch::Contradicted);
-            return if any_uncertain { Outcome::Uncertain } else { Outcome::NoResults };
+            let any_uncertain = rest
+                .iter()
+                .any(|f| assess(f) != matching::NameMatch::Contradicted);
+            return if any_uncertain {
+                Outcome::Uncertain
+            } else {
+                Outcome::NoResults
+            };
         }
         for f in ok.into_iter().take(2) {
-            let bytes = match timed(app, T_FETCH, "OpenSubtitles download", self.os.download(creds, f.file_id)).await {
+            let bytes = match timed(
+                app,
+                T_FETCH,
+                "OpenSubtitles download",
+                self.os.download(creds, f.file_id),
+            )
+            .await
+            {
                 Ok(b) => b,
                 Err(e) => return Outcome::Failed(format!("OpenSubtitles: {e:#}")),
             };
@@ -996,10 +1190,12 @@ impl SubtitleService {
     ) -> Result<Vec<opensubtitles::Found>> {
         let langs = vec![lang::search_code(l)];
         let moviehash = match video_path(item) {
-            Some(p) => tokio::task::spawn_blocking(move || hash::file_hash(&p).ok().map(|(h, _)| h))
-                .await
-                .ok()
-                .flatten(),
+            Some(p) => {
+                tokio::task::spawn_blocking(move || hash::file_hash(&p).ok().map(|(h, _)| h))
+                    .await
+                    .ok()
+                    .flatten()
+            }
             None => None,
         };
         let (imdb_id, tmdb_id) = opensubtitles::ids_from_guids(&meta.guids);
@@ -1013,7 +1209,13 @@ impl SubtitleService {
                 imdb_id,
                 ..Default::default()
             };
-            results = timed(app, T_SEARCH, "OpenSubtitles search", self.os.search(creds, &q)).await?;
+            results = timed(
+                app,
+                T_SEARCH,
+                "OpenSubtitles search",
+                self.os.search(creds, &q),
+            )
+            .await?;
         }
         if results.is_empty() {
             let title = if is_episode {
@@ -1031,7 +1233,13 @@ impl SubtitleService {
                     kind: Some(if is_episode { "episode" } else { "movie" }),
                     ..Default::default()
                 };
-                let found = timed(app, T_SEARCH, "OpenSubtitles search", self.os.search(creds, &q)).await?;
+                let found = timed(
+                    app,
+                    T_SEARCH,
+                    "OpenSubtitles search",
+                    self.os.search(creds, &q),
+                )
+                .await?;
                 results = found
                     .into_iter()
                     .filter(|f| {
@@ -1101,7 +1309,12 @@ fn changed(r: &ItemRef) -> AppEvent {
 }
 
 /// Run a request with a timeout, aborting on shutdown.
-async fn timed<T>(app: &App, secs: u64, what: &str, fut: impl Future<Output = Result<T>>) -> Result<T> {
+async fn timed<T>(
+    app: &App,
+    secs: u64,
+    what: &str,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::select! {
         _ = app.shutdown.cancelled() => bail!("shutting down"),
         r = tokio::time::timeout(Duration::from_secs(secs), fut) => match r {
@@ -1127,7 +1340,10 @@ fn os_creds(s: &Settings) -> Option<opensubtitles::Creds> {
     }
     Some(opensubtitles::Creds {
         api_key: key.to_string(),
-        username: s.opensubtitles_username.clone().filter(|u| !u.trim().is_empty()),
+        username: s
+            .opensubtitles_username
+            .clone()
+            .filter(|u| !u.trim().is_empty()),
         password: s.opensubtitles_password.clone().filter(|p| !p.is_empty()),
     })
 }
@@ -1137,7 +1353,10 @@ fn meta_key(r: &ItemRef) -> String {
 }
 
 fn load_meta(db: &Db, r: &ItemRef) -> Option<ItemMeta> {
-    db.kv_get(&meta_key(r)).ok().flatten().and_then(|s| serde_json::from_str(&s).ok())
+    db.kv_get(&meta_key(r))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
 }
 
 fn save_meta(db: &Db, r: &ItemRef, m: &ItemMeta) -> Result<()> {
@@ -1166,7 +1385,9 @@ fn apply_details(meta: &mut ItemMeta, d: &ItemDetails) {
 }
 
 fn sidecar_present(meta: &ItemMeta, stream_id: i64) -> bool {
-    meta.sidecars.get(&stream_id).is_some_and(|p| Path::new(p).is_file())
+    meta.sidecars
+        .get(&stream_id)
+        .is_some_and(|p| Path::new(p).is_file())
 }
 
 /// `/library/streams/123` -> 123
@@ -1177,9 +1398,11 @@ fn stream_id_from_key(key: &str) -> Option<i64> {
 /// A preferred language counts as covered by a local (existing, non-forced) file or a
 /// non-forced embedded track.
 fn satisfied(subs: &[Subtitle], meta: Option<&ItemMeta>, l: &str) -> bool {
-    let local = subs
-        .iter()
-        .any(|s| !s.forced && s.language.as_deref().is_some_and(|x| lang::same(x, l)) && Path::new(&s.local_path).is_file());
+    let local = subs.iter().any(|s| {
+        !s.forced
+            && s.language.as_deref().is_some_and(|x| lang::same(x, l))
+            && Path::new(&s.local_path).is_file()
+    });
     let embedded = meta.is_some_and(|m| {
         m.embedded
             .iter()
@@ -1191,7 +1414,13 @@ fn satisfied(subs: &[Subtitle], meta: Option<&ItemMeta>, l: &str) -> bool {
 /// Create wants for missing preferred languages; mark pending wants done if now covered.
 /// Existing wants (done/not_found) are left alone so a user's delete isn't undone.
 /// Returns true if anything changed.
-fn evaluate_wants(db: &Db, r: &ItemRef, meta: &ItemMeta, prefs: &[String], auto: bool) -> Result<bool> {
+fn evaluate_wants(
+    db: &Db,
+    r: &ItemRef,
+    meta: &ItemMeta,
+    prefs: &[String],
+    auto: bool,
+) -> Result<bool> {
     let subs = db.subtitles(r)?;
     let wants = db.subtitle_wants_for(r)?;
     let mut changed = false;
@@ -1220,7 +1449,13 @@ fn mark_want_done(db: &Db, r: &ItemRef, l: &str) -> Result<()> {
 }
 
 /// Persist the result of one attempt. Returns true if a subtitle was saved.
-fn record(db: &Db, r: &ItemRef, l: &str, outcomes: &[Outcome], prev_error: Option<&str>) -> Result<bool> {
+fn record(
+    db: &Db,
+    r: &ItemRef,
+    l: &str,
+    outcomes: &[Outcome],
+    prev_error: Option<&str>,
+) -> Result<bool> {
     if outcomes.iter().any(|o| matches!(o, Outcome::Saved)) {
         db.update_subtitle_want(r, l, "done", None)?;
         return Ok(true);
@@ -1246,10 +1481,17 @@ fn record(db: &Db, r: &ItemRef, l: &str, outcomes: &[Outcome], prev_error: Optio
                 r,
                 l,
                 "needs_manual",
-                Some(&format!("{UNCERTAIN_PREFIX}after {n} searches) — pick one manually")),
+                Some(&format!(
+                    "{UNCERTAIN_PREFIX}after {n} searches) — pick one manually"
+                )),
             )?;
         } else {
-            db.update_subtitle_want(r, l, "not_found", Some(&format!("No subtitles found after {n} searches")))?;
+            db.update_subtitle_want(
+                r,
+                l,
+                "not_found",
+                Some(&format!("No subtitles found after {n} searches")),
+            )?;
         }
     } else if uncertain {
         db.update_subtitle_want(r, l, "pending", Some(&uncertain_message(n)))?;
@@ -1269,15 +1511,27 @@ fn uncertain_message(n: i64) -> String {
 
 /// Number of consecutive "nothing usable" searches recorded in a want's last_error.
 fn no_results_count(err: Option<&str>) -> i64 {
-    err.and_then(|e| e.strip_prefix(NO_RESULTS_PREFIX).or_else(|| e.strip_prefix(UNCERTAIN_PREFIX)))
-        .map(|rest| rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
-        .and_then(|d| d.parse().ok())
-        .unwrap_or(0)
+    err.and_then(|e| {
+        e.strip_prefix(NO_RESULTS_PREFIX)
+            .or_else(|| e.strip_prefix(UNCERTAIN_PREFIX))
+    })
+    .map(|rest| {
+        rest.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+    })
+    .and_then(|d| d.parse().ok())
+    .unwrap_or(0)
 }
 
 /// `/library/parts/249392/1575855587/file.mkv` -> 249392
 fn part_id_from_key(part_key: &str) -> Option<i64> {
-    part_key.strip_prefix("/library/parts/")?.split('/').next()?.parse().ok()
+    part_key
+        .strip_prefix("/library/parts/")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Remove a sidecar stream we attached on the server (best effort). Usually PMS has already
@@ -1285,7 +1539,9 @@ fn part_id_from_key(part_key: &str) -> Option<i64> {
 async fn discard_stream(app: &App, conn: &ServerConn, stream_id: i64) {
     match timed(app, T_META, "delete stream", conn.delete_stream(stream_id)).await {
         Ok(()) => tracing::info!("removed rejected subtitle stream {stream_id} from the server"),
-        Err(e) => tracing::debug!("subtitle stream {stream_id} not deleted (probably already gone): {e:#}"),
+        Err(e) => tracing::debug!(
+            "subtitle stream {stream_id} not deleted (probably already gone): {e:#}"
+        ),
     }
 }
 
@@ -1331,16 +1587,31 @@ fn choose_path(
             None => continue, // a file we don't manage: never clobber it
         }
     }
-    files::build_path(video, language, forced, sdh, ext, 100 + (now_ms() % 1000) as u32)
+    files::build_path(
+        video,
+        language,
+        forced,
+        sdh,
+        ext,
+        100 + (now_ms() % 1000) as u32,
+    )
 }
 
-fn spec_from_candidate<'a>(c: &Candidate, language: Option<String>, source: &'a str) -> SaveSpec<'a> {
+fn spec_from_candidate<'a>(
+    c: &Candidate,
+    language: Option<String>,
+    source: &'a str,
+) -> SaveSpec<'a> {
     SaveSpec {
         language,
         forced: c.forced,
         hearing_impaired: c.hearing_impaired,
         source,
-        title: c.title.clone().or_else(|| c.file_name.clone()).or_else(|| c.provider.clone()),
+        title: c
+            .title
+            .clone()
+            .or_else(|| c.file_name.clone())
+            .or_else(|| c.provider.clone()),
         check_duration: false,
     }
 }
@@ -1349,7 +1620,13 @@ fn spec_from_candidate<'a>(c: &Candidate, language: Option<String>, source: &'a 
 /// first, then non-hearing-impaired, then score.
 fn rank_plex(mut cands: Vec<SubtitleCandidate>, l: &str) -> Vec<SubtitleCandidate> {
     cands.retain(|c| !c.forced && c.language_code.as_deref().is_none_or(|x| lang::same(x, l)));
-    cands.sort_by_key(|c| (!c.perfect_match, c.hearing_impaired, std::cmp::Reverse(c.score.unwrap_or(0))));
+    cands.sort_by_key(|c| {
+        (
+            !c.perfect_match,
+            c.hearing_impaired,
+            std::cmp::Reverse(c.score.unwrap_or(0)),
+        )
+    });
     cands
 }
 
@@ -1397,7 +1674,9 @@ fn rank_candidates(c: &mut [Candidate], l: &str) {
 
 fn candidate_from_plex(c: SubtitleCandidate, item: &Item) -> Candidate {
     let language = c.language_code.as_deref().and_then(lang::canonical);
-    let confidence = matching::assess(item, &[c.title.as_deref().unwrap_or("")]).as_str().to_string();
+    let confidence = matching::assess(item, &[c.title.as_deref().unwrap_or("")])
+        .as_str()
+        .to_string();
     Candidate {
         confidence,
         source: CAND_PLEX.into(),
@@ -1442,10 +1721,14 @@ fn candidate_from_stream(s: &StreamInfo) -> Candidate {
 
 fn candidate_from_os(f: opensubtitles::Found, item: &Item) -> Candidate {
     let language = f.language.as_deref().and_then(lang::canonical);
-    let names: Vec<&str> = [f.release.as_deref(), f.file_name.as_deref(), f.feature_name.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let names: Vec<&str> = [
+        f.release.as_deref(),
+        f.file_name.as_deref(),
+        f.feature_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let confidence = matching::assess(item, &names).as_str().to_string();
     Candidate {
         confidence,

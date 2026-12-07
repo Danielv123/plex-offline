@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 mod extra;
 pub mod json;
-mod ui_meta;
 #[cfg(test)]
 mod live_tests;
 mod server;
+mod ui_meta;
 
 use json::{v_arr, v_bool, v_i32, v_i64, v_str};
 

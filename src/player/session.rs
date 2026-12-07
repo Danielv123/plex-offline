@@ -1,8 +1,9 @@
 //! One mpv playback session: an mpv instance plus the OS thread running its event loop.
 //! The session is decoupled from `App` through the `Reporter` trait so it can be tested alone.
+use super::logic::{self, Source, SubSpec};
 use super::mpv::{EndReason, Event, Format, Mpv, MpvLib, PropValue};
-use super::{logic, PlayerStatus};
-use crate::model::{Item, ItemRef, Subtitle};
+use super::PlayerStatus;
+use crate::model::{Item, ItemRef};
 use anyhow::Result;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -13,16 +14,21 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// Emit UI state events at most this often while playing (changes are emitted immediately).
 const EMIT_EVERY: Duration = Duration::from_secs(2);
 const WAIT_TIMEOUT_S: f64 = 0.25;
+/// Start working out the next episode this long before the end.
+const PREFETCH_BEFORE_END_S: f64 = 60.0;
 
 /// What to play.
 #[derive(Debug, Clone)]
 pub struct PlayRequest {
     pub item: Item,
-    /// Local file path (or an mpv URL such as `av://lavfi:...` in tests).
+    /// Local file path or stream URL (or an mpv URL such as `av://lavfi:...` in tests).
     pub path: String,
+    pub source: Source,
+    /// `http-header-fields` value for streams (carries the server token; never in the URL).
+    pub headers: Option<String>,
     pub start_ms: i64,
-    /// Sidecar subtitles to add once the file is loaded.
-    pub subs: Vec<Subtitle>,
+    /// External subtitles (local files or server URLs) to add once the file is loaded.
+    pub subs: Vec<SubSpec>,
     /// Preferred subtitle languages (from settings), used to select a sidecar subtitle.
     pub sub_prefs: Vec<String>,
     /// OSD message to show once loaded (e.g. "Next: S01E03 - ...").
@@ -36,7 +42,9 @@ pub trait Reporter: Send + Sync + 'static {
     fn state(&self, st: &PlayerStatus);
     fn notice(&self, level: &str, msg: String);
     /// What to play after `finished` ended at EOF (autoplay), if anything.
-    fn next(&self, finished: &Item) -> Option<PlayRequest>;
+    fn next(&self, finished: &PlayRequest) -> Option<PlayRequest>;
+    /// Hint ~1 min before the end: start working out `next` in the background.
+    fn prefetch(&self, _current: &PlayRequest) {}
     fn shutting_down(&self) -> bool;
     /// Called once when the session thread exits (after the last `stopped`).
     fn finished(&self, session_id: u64);
@@ -89,6 +97,7 @@ pub fn start(
     let status = Arc::new(Mutex::new(PlayerStatus {
         active: true,
         backend: Some("mpv".into()),
+        source: Some(req.source.as_str().into()),
         playing: Some(req.item.item_ref()),
         title: Some(req.item.display_name()),
         position_ms: req.start_ms,
@@ -136,6 +145,11 @@ fn load(mpv: &Mpv, req: &PlayRequest) -> Result<()> {
     } else {
         "0".into()
     };
+    for (k, v) in logic::load_props(req.source, req.headers.as_deref()) {
+        if let Err(e) = mpv.set_property(&k, &v) {
+            tracing::warn!("mpv: {e:#}");
+        }
+    }
     mpv.set_property("start", &start)?;
     let title = req.item.display_name();
     let _ = mpv.set_property("force-media-title", &title);
@@ -150,6 +164,7 @@ struct Current {
     pos_s: f64,
     dur_s: f64,
     paused: bool,
+    prefetched: bool,
 }
 
 impl Current {
@@ -163,6 +178,7 @@ impl Current {
             pos_s,
             dur_s,
             paused: false,
+            prefetched: false,
         }
     }
     fn pos_ms(&self) -> i64 {
@@ -236,8 +252,15 @@ impl Session {
     }
 
     fn tick(&mut self) {
-        let Some(c) = &self.cur else { return };
-        if !c.loaded || c.paused {
+        let Some(c) = &mut self.cur else { return };
+        if !c.loaded {
+            return;
+        }
+        if !c.prefetched && c.dur_s > 0.0 && c.dur_s - c.pos_s <= PREFETCH_BEFORE_END_S {
+            c.prefetched = true;
+            self.rep.prefetch(&c.req);
+        }
+        if c.paused {
             return;
         }
         if self.last_report.elapsed() >= REPORT_EVERY {
@@ -299,7 +322,7 @@ impl Session {
 
     /// Add registered sidecar subtitles that mpv didn't already pick up (sub-auto), selecting the
     /// preferred one if mpv selected no subtitle by itself.
-    fn add_subtitles(&self, subs: &[Subtitle], prefs: &[String]) {
+    fn add_subtitles(&self, subs: &[SubSpec], prefs: &[String]) {
         if subs.is_empty() {
             return;
         }
@@ -322,36 +345,27 @@ impl Session {
             None
         };
         for (idx, s) in subs.iter().enumerate() {
-            if !std::path::Path::new(&s.local_path).is_file() {
-                tracing::warn!("player: subtitle file missing: {}", s.local_path);
+            if !s.is_remote() && !std::path::Path::new(&s.url).is_file() {
+                tracing::warn!("player: subtitle file missing: {}", s.url);
                 continue;
             }
-            if loaded.contains(&norm(&s.local_path)) {
+            if loaded.contains(&norm(&s.url)) {
                 continue;
             }
             let lang = s.language.clone().unwrap_or_default();
-            let mut title = s.title.clone().unwrap_or_else(|| {
-                if lang.is_empty() {
-                    "External".into()
-                } else {
-                    lang.clone()
-                }
-            });
-            if s.forced {
-                title.push_str(" (forced)");
-            }
-            if s.hearing_impaired {
-                title.push_str(" (SDH)");
-            }
+            let title = s.display_title();
             let flag = if chosen == Some(idx) {
                 "select"
             } else {
                 "auto"
             };
-            if let Err(e) = self
-                .mpv
-                .command(&["sub-add", &s.local_path, flag, &title, &lang])
-            {
+            let args = ["sub-add", s.url.as_str(), flag, &title, &lang];
+            let res = if s.is_remote() {
+                self.mpv.command_async(100 + idx as u64, &args)
+            } else {
+                self.mpv.command(&args)
+            };
+            if let Err(e) = res {
                 tracing::warn!("player: {e:#}");
             }
         }
@@ -382,7 +396,7 @@ impl Session {
             self.rep.notice("error", msg);
         }
         if reason == EndReason::Eof && !self.quitting {
-            if let Some(mut next) = self.rep.next(&c.req.item) {
+            if let Some(mut next) = self.rep.next(&c.req) {
                 if next.osd.is_none() {
                     next.osd = Some(format!("Next: {}", logic::short_episode_name(&next.item)));
                 }
@@ -392,6 +406,7 @@ impl Session {
                         {
                             let mut st = self.status.lock().unwrap();
                             st.playing = Some(next.item.item_ref());
+                            st.source = Some(next.source.as_str().into());
                             st.title = Some(next.item.display_name());
                             st.position_ms = next.start_ms;
                             st.duration_ms = next.item.duration_ms.unwrap_or(0);

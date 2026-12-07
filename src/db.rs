@@ -143,7 +143,9 @@ impl Db {
             "INSERT OR IGNORE INTO kv(key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
-        Ok(Db { conn: Arc::new(Mutex::new(conn)) })
+        Ok(Db {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     /// Run a closure with the connection. Keep closures short.
@@ -155,7 +157,10 @@ impl Db {
     // ---------- kv / settings / auth ----------
 
     pub fn kv_get(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0)).optional())
+        self.with(|c| {
+            c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0))
+                .optional()
+        })
     }
     pub fn kv_set(&self, key: &str, value: &str) -> Result<()> {
         self.with(|c| {
@@ -216,7 +221,11 @@ impl Db {
     }
     pub fn set_server_best_uri(&self, id: &str, uri: Option<&str>) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE servers SET best_uri=?2, last_seen=?3 WHERE id=?1", params![id, uri, now_ms()]).map(|_| ())
+            c.execute(
+                "UPDATE servers SET best_uri=?2, last_seen=?3 WHERE id=?1",
+                params![id, uri, now_ms()],
+            )
+            .map(|_| ())
         })
     }
     pub fn servers(&self) -> Result<Vec<ServerInfo>> {
@@ -241,7 +250,10 @@ impl Db {
         Ok(self.servers()?.into_iter().find(|s| s.id == id))
     }
     pub fn delete_server(&self, id: &str) -> Result<()> {
-        self.with(|c| c.execute("DELETE FROM servers WHERE id=?1", [id]).map(|_| ()))
+        self.with(|c| {
+            c.execute("DELETE FROM servers WHERE id=?1", [id])
+                .map(|_| ())
+        })
     }
 
     // ---------- items ----------
@@ -299,7 +311,10 @@ impl Db {
     pub fn item(&self, r: &ItemRef) -> Result<Option<Item>> {
         self.with(|c| {
             c.query_row(
-                &format!("SELECT {} FROM items WHERE server_id=?1 AND rating_key=?2", Self::ITEM_COLS),
+                &format!(
+                    "SELECT {} FROM items WHERE server_id=?1 AND rating_key=?2",
+                    Self::ITEM_COLS
+                ),
                 params![r.server_id, r.rating_key],
                 Self::row_item,
             )
@@ -308,14 +323,20 @@ impl Db {
     }
     pub fn set_item_local_path(&self, r: &ItemRef, path: Option<&str>) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE items SET local_path=?3 WHERE server_id=?1 AND rating_key=?2", params![r.server_id, r.rating_key, path])
-                .map(|_| ())
+            c.execute(
+                "UPDATE items SET local_path=?3 WHERE server_id=?1 AND rating_key=?2",
+                params![r.server_id, r.rating_key, path],
+            )
+            .map(|_| ())
         })
     }
     pub fn set_item_local_thumb(&self, r: &ItemRef, path: Option<&str>) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE items SET local_thumb=?3 WHERE server_id=?1 AND rating_key=?2", params![r.server_id, r.rating_key, path])
-                .map(|_| ())
+            c.execute(
+                "UPDATE items SET local_thumb=?3 WHERE server_id=?1 AND rating_key=?2",
+                params![r.server_id, r.rating_key, path],
+            )
+            .map(|_| ())
         })
     }
     /// All items that have a finished local file, ordered show/season/episode then title.
@@ -369,7 +390,12 @@ impl Db {
 
     /// Enqueue a download if not already present. Returns the download id.
     /// If it exists in Failed state it is re-queued; other states are left alone.
-    pub fn enqueue_download(&self, r: &ItemRef, priority: i64, rule_id: Option<i64>) -> Result<i64> {
+    pub fn enqueue_download(
+        &self,
+        r: &ItemRef,
+        priority: i64,
+        rule_id: Option<i64>,
+    ) -> Result<i64> {
         let now = now_ms();
         self.with(|c| {
             c.execute(
@@ -386,12 +412,22 @@ impl Db {
         })
     }
     pub fn download(&self, id: i64) -> Result<Option<Download>> {
-        self.with(|c| c.query_row(&format!("SELECT {} FROM downloads WHERE id=?1", Self::DL_COLS), [id], Self::row_dl).optional())
+        self.with(|c| {
+            c.query_row(
+                &format!("SELECT {} FROM downloads WHERE id=?1", Self::DL_COLS),
+                [id],
+                Self::row_dl,
+            )
+            .optional()
+        })
     }
     pub fn download_for(&self, r: &ItemRef) -> Result<Option<Download>> {
         self.with(|c| {
             c.query_row(
-                &format!("SELECT {} FROM downloads WHERE server_id=?1 AND rating_key=?2", Self::DL_COLS),
+                &format!(
+                    "SELECT {} FROM downloads WHERE server_id=?1 AND rating_key=?2",
+                    Self::DL_COLS
+                ),
                 params![r.server_id, r.rating_key],
                 Self::row_dl,
             )
@@ -401,7 +437,10 @@ impl Db {
     /// All downloads ordered by priority then creation.
     pub fn downloads(&self) -> Result<Vec<Download>> {
         self.with(|c| {
-            let mut st = c.prepare(&format!("SELECT {} FROM downloads ORDER BY priority, created_at, id", Self::DL_COLS))?;
+            let mut st = c.prepare(&format!(
+                "SELECT {} FROM downloads ORDER BY priority, created_at, id",
+                Self::DL_COLS
+            ))?;
             let rows = st.query_map([], Self::row_dl)?;
             rows.collect()
         })
@@ -417,7 +456,12 @@ impl Db {
             rows.collect()
         })
     }
-    pub fn set_download_state(&self, id: i64, state: DownloadState, error: Option<&str>) -> Result<()> {
+    pub fn set_download_state(
+        &self,
+        id: i64,
+        state: DownloadState,
+        error: Option<&str>,
+    ) -> Result<()> {
         let now = now_ms();
         self.with(|c| {
             c.execute(
@@ -429,7 +473,12 @@ impl Db {
             .map(|_| ())
         })
     }
-    pub fn set_download_progress(&self, id: i64, bytes_done: i64, bytes_total: Option<i64>) -> Result<()> {
+    pub fn set_download_progress(
+        &self,
+        id: i64,
+        bytes_done: i64,
+        bytes_total: Option<i64>,
+    ) -> Result<()> {
         self.with(|c| {
             c.execute(
                 "UPDATE downloads SET bytes_done=?2, bytes_total=COALESCE(?3, bytes_total), updated_at=?4 WHERE id=?1",
@@ -438,29 +487,57 @@ impl Db {
             .map(|_| ())
         })
     }
-    pub fn set_download_validators(&self, id: i64, etag: Option<&str>, last_modified: Option<&str>) -> Result<()> {
+    pub fn set_download_validators(
+        &self,
+        id: i64,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE downloads SET etag=?2, last_modified=?3 WHERE id=?1", params![id, etag, last_modified]).map(|_| ())
+            c.execute(
+                "UPDATE downloads SET etag=?2, last_modified=?3 WHERE id=?1",
+                params![id, etag, last_modified],
+            )
+            .map(|_| ())
         })
     }
     pub fn bump_download_attempts(&self, id: i64) -> Result<i64> {
         self.with(|c| {
             c.execute("UPDATE downloads SET attempts=attempts+1 WHERE id=?1", [id])?;
-            c.query_row("SELECT attempts FROM downloads WHERE id=?1", [id], |r| r.get(0))
+            c.query_row("SELECT attempts FROM downloads WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
         })
     }
     pub fn reset_download_attempts(&self, id: i64) -> Result<()> {
-        self.with(|c| c.execute("UPDATE downloads SET attempts=0 WHERE id=?1", [id]).map(|_| ()))
+        self.with(|c| {
+            c.execute("UPDATE downloads SET attempts=0 WHERE id=?1", [id])
+                .map(|_| ())
+        })
     }
     pub fn set_download_priority(&self, id: i64, priority: i64) -> Result<()> {
-        self.with(|c| c.execute("UPDATE downloads SET priority=?2 WHERE id=?1", params![id, priority]).map(|_| ()))
+        self.with(|c| {
+            c.execute(
+                "UPDATE downloads SET priority=?2 WHERE id=?1",
+                params![id, priority],
+            )
+            .map(|_| ())
+        })
     }
     pub fn delete_download(&self, id: i64) -> Result<()> {
-        self.with(|c| c.execute("DELETE FROM downloads WHERE id=?1", [id]).map(|_| ()))
+        self.with(|c| {
+            c.execute("DELETE FROM downloads WHERE id=?1", [id])
+                .map(|_| ())
+        })
     }
     /// On startup: anything left 'downloading' by a crash/power loss goes back to queued.
     pub fn requeue_interrupted(&self) -> Result<usize> {
-        self.with(|c| c.execute("UPDATE downloads SET state='queued' WHERE state='downloading'", []))
+        self.with(|c| {
+            c.execute(
+                "UPDATE downloads SET state='queued' WHERE state='downloading'",
+                [],
+            )
+        })
     }
 
     // ---------- watch state ----------
@@ -482,7 +559,10 @@ impl Db {
     pub fn watch_state(&self, r: &ItemRef) -> Result<Option<WatchState>> {
         self.with(|c| {
             c.query_row(
-                &format!("SELECT {} FROM watch_state WHERE server_id=?1 AND rating_key=?2", Self::WS_COLS),
+                &format!(
+                    "SELECT {} FROM watch_state WHERE server_id=?1 AND rating_key=?2",
+                    Self::WS_COLS
+                ),
                 params![r.server_id, r.rating_key],
                 Self::row_ws,
             )
@@ -509,7 +589,10 @@ impl Db {
     }
     pub fn dirty_watch_states(&self) -> Result<Vec<WatchState>> {
         self.with(|c| {
-            let mut st = c.prepare(&format!("SELECT {} FROM watch_state WHERE dirty=1 ORDER BY local_updated_at", Self::WS_COLS))?;
+            let mut st = c.prepare(&format!(
+                "SELECT {} FROM watch_state WHERE dirty=1 ORDER BY local_updated_at",
+                Self::WS_COLS
+            ))?;
             let rows = st.query_map([], Self::row_ws)?;
             rows.collect()
         })
@@ -554,18 +637,31 @@ impl Db {
         "id,server_id,kind,target_rating_key,title,keep_unwatched,delete_watched,delete_after_hours,include_specials,enabled,created_at";
 
     fn rule_kind_str(k: RuleKind) -> String {
-        serde_json::to_value(k).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+        serde_json::to_value(k)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default()
     }
 
     pub fn rules(&self) -> Result<Vec<Rule>> {
         self.with(|c| {
-            let mut st = c.prepare(&format!("SELECT {} FROM rules ORDER BY id", Self::RULE_COLS))?;
+            let mut st = c.prepare(&format!(
+                "SELECT {} FROM rules ORDER BY id",
+                Self::RULE_COLS
+            ))?;
             let rows = st.query_map([], Self::row_rule)?;
             rows.collect()
         })
     }
     pub fn rule(&self, id: i64) -> Result<Option<Rule>> {
-        self.with(|c| c.query_row(&format!("SELECT {} FROM rules WHERE id=?1", Self::RULE_COLS), [id], Self::row_rule).optional())
+        self.with(|c| {
+            c.query_row(
+                &format!("SELECT {} FROM rules WHERE id=?1", Self::RULE_COLS),
+                [id],
+                Self::row_rule,
+            )
+            .optional()
+        })
     }
     /// Insert (id <= 0) or update a rule. Returns the id.
     pub fn save_rule(&self, r: &Rule) -> Result<i64> {
@@ -697,7 +793,13 @@ impl Db {
         })
     }
     /// state: 'pending' (retry later), 'done', 'not_found'
-    pub fn update_subtitle_want(&self, r: &ItemRef, language: &str, state: &str, error: Option<&str>) -> Result<()> {
+    pub fn update_subtitle_want(
+        &self,
+        r: &ItemRef,
+        language: &str,
+        state: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
         self.with(|c| {
             c.execute(
                 "UPDATE subtitle_wants SET state=?4, attempts=attempts+1, last_try=?5, last_error=?6
@@ -711,11 +813,23 @@ impl Db {
     /// Remove all local records for an item (used when deleting a download).
     pub fn forget_local(&self, r: &ItemRef) -> Result<()> {
         self.with(|c| {
-            c.execute("DELETE FROM subtitles WHERE server_id=?1 AND rating_key=?2", params![r.server_id, r.rating_key])?;
-            c.execute("DELETE FROM subtitle_wants WHERE server_id=?1 AND rating_key=?2", params![r.server_id, r.rating_key])?;
-            c.execute("DELETE FROM downloads WHERE server_id=?1 AND rating_key=?2", params![r.server_id, r.rating_key])?;
-            c.execute("UPDATE items SET local_path=NULL WHERE server_id=?1 AND rating_key=?2", params![r.server_id, r.rating_key])
-                .map(|_| ())
+            c.execute(
+                "DELETE FROM subtitles WHERE server_id=?1 AND rating_key=?2",
+                params![r.server_id, r.rating_key],
+            )?;
+            c.execute(
+                "DELETE FROM subtitle_wants WHERE server_id=?1 AND rating_key=?2",
+                params![r.server_id, r.rating_key],
+            )?;
+            c.execute(
+                "DELETE FROM downloads WHERE server_id=?1 AND rating_key=?2",
+                params![r.server_id, r.rating_key],
+            )?;
+            c.execute(
+                "UPDATE items SET local_path=NULL WHERE server_id=?1 AND rating_key=?2",
+                params![r.server_id, r.rating_key],
+            )
+            .map(|_| ())
         })
     }
 }
@@ -727,12 +841,19 @@ mod tests {
     #[test]
     fn download_enqueue_and_requeue() {
         let db = Db::open_in_memory().unwrap();
-        let r = ItemRef { server_id: "s".into(), rating_key: "1".into() };
+        let r = ItemRef {
+            server_id: "s".into(),
+            rating_key: "1".into(),
+        };
         let id = db.enqueue_download(&r, 5, None).unwrap();
         assert_eq!(db.enqueue_download(&r, 5, None).unwrap(), id);
-        db.set_download_state(id, DownloadState::Downloading, None).unwrap();
+        db.set_download_state(id, DownloadState::Downloading, None)
+            .unwrap();
         assert_eq!(db.requeue_interrupted().unwrap(), 1);
-        assert_eq!(db.download(id).unwrap().unwrap().state, DownloadState::Queued);
+        assert_eq!(
+            db.download(id).unwrap().unwrap().state,
+            DownloadState::Queued
+        );
     }
 
     #[test]
@@ -758,6 +879,9 @@ mod tests {
     }
 
     fn w_ref(w: &WatchState) -> ItemRef {
-        ItemRef { server_id: w.server_id.clone(), rating_key: w.rating_key.clone() }
+        ItemRef {
+            server_id: w.server_id.clone(),
+            rating_key: w.rating_key.clone(),
+        }
     }
 }

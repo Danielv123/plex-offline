@@ -29,6 +29,14 @@ pub struct TransferConfig {
     /// Retry backoff (used by the scheduler).
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
+    /// Parallel Range connections per file (1 = single stream).
+    pub connections: u32,
+    /// Size of one Range segment when `connections > 1`.
+    pub segment_size: u64,
+    /// Abort with `TransferError::Slow` when the average speed over `slow_window` stays below
+    /// this (0 = off). Used to trigger a route re-benchmark.
+    pub min_speed_bps: u64,
+    pub slow_window: Duration,
 }
 
 impl Default for TransferConfig {
@@ -42,6 +50,10 @@ impl Default for TransferConfig {
             min_free_bytes: 0,
             backoff_base: Duration::from_secs(2),
             backoff_cap: Duration::from_secs(60),
+            connections: 1,
+            segment_size: 4 * 1024 * 1024,
+            min_speed_bps: 0,
+            slow_window: Duration::from_secs(60),
         }
     }
 }
@@ -95,6 +107,8 @@ pub enum TransferError {
     DiskFull(String),
     /// Local filesystem error.
     Io(String),
+    /// Sustained speed far below what the route promised: re-pick the route and continue.
+    Slow(String),
 }
 
 impl fmt::Display for TransferError {
@@ -112,6 +126,7 @@ impl fmt::Display for TransferError {
             }
             TransferError::DiskFull(m) => write!(f, "{m}"),
             TransferError::Io(m) => write!(f, "file error: {m}"),
+            TransferError::Slow(m) => write!(f, "{m}"),
         }
     }
 }
@@ -132,7 +147,7 @@ pub trait Observer: Send + Sync {
     fn restarted(&self, _reason: &str) {}
 }
 
-fn io_err(e: std::io::Error) -> TransferError {
+pub(super) fn io_err(e: std::io::Error) -> TransferError {
     if is_disk_full(&e) {
         TransferError::DiskFull(format!("Disk full: {e}"))
     } else {
@@ -149,7 +164,7 @@ pub fn is_disk_full(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(39) | Some(112)) || (cfg!(unix) && e.raw_os_error() == Some(28))
 }
 
-async fn file_len(p: &Path) -> Result<u64, TransferError> {
+pub(super) async fn file_len(p: &Path) -> Result<u64, TransferError> {
     match tokio::fs::metadata(p).await {
         Ok(m) => Ok(m.len()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
@@ -157,7 +172,7 @@ async fn file_len(p: &Path) -> Result<u64, TransferError> {
     }
 }
 
-async fn truncate(p: &Path, len: u64) -> Result<(), TransferError> {
+pub(super) async fn truncate(p: &Path, len: u64) -> Result<(), TransferError> {
     let f = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -180,7 +195,7 @@ pub fn resume_offset(part_len: u64, durable_hint: Option<u64>, window: u64) -> u
 }
 
 /// Parse `bytes a-b/total` (total may be `*`).
-fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+pub(super) fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
     let v = v.trim().strip_prefix("bytes")?.trim();
     let (range, total) = v.split_once('/')?;
     let (a, b) = range.split_once('-')?;
@@ -192,7 +207,10 @@ fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total))
 }
 
-fn header_str(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+pub(super) fn header_str(
+    resp: &reqwest::Response,
+    name: reqwest::header::HeaderName,
+) -> Option<String> {
     resp.headers()
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -200,7 +218,7 @@ fn header_str(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Op
 }
 
 /// True when the remote file is known to differ from the stored validators.
-fn validators_changed(
+pub(super) fn validators_changed(
     stored: &(Option<String>, Option<String>),
     new: &(Option<String>, Option<String>),
 ) -> bool {
@@ -221,7 +239,7 @@ fn validators_changed(
     false
 }
 
-fn check_space(dir: &Path, min_free: u64, need: u64) -> Result<(), TransferError> {
+pub(super) fn check_space(dir: &Path, min_free: u64, need: u64) -> Result<(), TransferError> {
     if min_free == 0 {
         return Ok(());
     }
@@ -239,7 +257,7 @@ fn check_space(dir: &Path, min_free: u64, need: u64) -> Result<(), TransferError
     Ok(())
 }
 
-async fn sync(w: &mut BufWriter<tokio::fs::File>) -> Result<(), TransferError> {
+pub(super) async fn sync(w: &mut BufWriter<tokio::fs::File>) -> Result<(), TransferError> {
     w.flush().await.map_err(io_err)?;
     w.get_ref().sync_data().await.map_err(io_err)?;
     Ok(())
@@ -247,7 +265,83 @@ async fn sync(w: &mut BufWriter<tokio::fs::File>) -> Result<(), TransferError> {
 
 /// Download `job.url` into `job.part_path` (resuming from its length) and rename it to
 /// `job.final_path` once complete and verified. Returns the final size.
+///
+/// With `cfg.connections > 1` and a known size of at least two segments, the file is fetched
+/// with parallel Range requests (see `segmented`); otherwise with one stream.
 pub async fn run_transfer(
+    http: &reqwest::Client,
+    job: &TransferJob,
+    cfg: &TransferConfig,
+    limiter: &RateLimiter,
+    cancel: &CancellationToken,
+    obs: &dyn Observer,
+) -> Result<u64, TransferError> {
+    if cfg.connections > 1 {
+        if let Some(exp) = job.expected_size {
+            let part_len = file_len(&job.part_path).await?;
+            let remaining = exp.saturating_sub(part_len.min(exp));
+            if remaining >= 2 * cfg.segment_size.max(1) {
+                return super::segmented::run_segmented(http, job, cfg, limiter, cancel, obs).await;
+            }
+        }
+    }
+    run_single(http, job, cfg, limiter, cancel, obs).await
+}
+
+/// Tracks the average speed over a sliding window; reports when it stays below a minimum.
+pub(super) struct SpeedGuard {
+    min_bps: u64,
+    window: Duration,
+    started: Instant,
+    samples: std::collections::VecDeque<(Instant, u64)>,
+}
+
+impl SpeedGuard {
+    pub(super) fn new(cfg: &TransferConfig) -> Self {
+        SpeedGuard {
+            min_bps: cfg.min_speed_bps,
+            window: cfg.slow_window,
+            started: Instant::now(),
+            samples: Default::default(),
+        }
+    }
+    /// Feed the running byte counter; returns an error message when too slow.
+    pub(super) fn check(&mut self, received: u64) -> Option<String> {
+        if self.min_bps == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        self.samples.push_back((now, received));
+        while let Some((t, _)) = self.samples.front() {
+            if now.duration_since(*t) > self.window && self.samples.len() > 2 {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if now.duration_since(self.started) < self.window {
+            return None;
+        }
+        let (t0, b0) = *self.samples.front()?;
+        let age = now.duration_since(t0).as_secs_f64();
+        if age < self.window.as_secs_f64() * 0.9 {
+            return None;
+        }
+        let bps = (received - b0) as f64 / age;
+        if bps < self.min_bps as f64 {
+            Some(format!(
+                "route too slow ({} KiB/s, expected at least {} KiB/s)",
+                bps as u64 / 1024,
+                self.min_bps / 1024
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Single-stream transfer (also the fallback when a server ignores Range segments).
+pub(super) async fn run_single(
     http: &reqwest::Client,
     job: &TransferJob,
     cfg: &TransferConfig,
@@ -413,6 +507,7 @@ pub async fn run_transfer(
         let mut last_progress = Instant::now();
         let mut last_progress_bytes = done;
         let mut speed: f64 = 0.0;
+        let mut guard = SpeedGuard::new(cfg);
 
         // Sync what we have and report the durable point; used on every exit path.
         macro_rules! bail_with {
@@ -475,6 +570,9 @@ pub async fn run_transfer(
             }
             let el = last_progress.elapsed();
             if el >= cfg.progress_interval {
+                if let Some(m) = guard.check(done - offset) {
+                    bail_with!(TransferError::Slow(m));
+                }
                 let inst = (done - last_progress_bytes) as f64 / el.as_secs_f64();
                 speed = if speed == 0.0 {
                     inst
@@ -500,7 +598,7 @@ pub async fn run_transfer(
 }
 
 /// Verify the .part size and atomically rename it to the final path.
-async fn finalize(job: &TransferJob, total: u64) -> Result<u64, TransferError> {
+pub(super) async fn finalize(job: &TransferJob, total: u64) -> Result<u64, TransferError> {
     let len = file_len(&job.part_path).await?;
     if len != total {
         if len > total {

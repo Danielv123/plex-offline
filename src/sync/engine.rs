@@ -464,6 +464,8 @@ pub(super) async fn run_once(app: &Arc<App>) -> bool {
             let srefs = refs.get(&server.id).cloned().unwrap_or_default();
             let srules: Vec<&Rule> = rules.iter().filter(|r| r.server_id == server.id).collect();
             if srefs.is_empty() && srules.is_empty() {
+                // Nothing to sync, but still probe so the UI can show online/offline.
+                let _ = connect(app, &server.id).await;
                 continue;
             }
             let conn = match connect(app, &server.id).await {

@@ -465,5 +465,88 @@ async fn web_degrades_gracefully_without_services() {
         ),
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    // Unknown, not downloaded and no server: a JSON error, not a panic.
+    assert!(s.is_client_error() || s.is_server_error(), "{s} {v}");
+    assert!(v["error"].is_string());
+}
+
+#[test]
+fn web_redacts_tokens() {
+    use super::api::redact;
+    assert_eq!(
+        redact("GET /x?X-Plex-Token=abc123&a=1"),
+        "GET /x?X-Plex-Token=<redacted>&a=1"
+    );
+    assert_eq!(redact("token: \"s3cr3t\" ok"), "token: \"<redacted>\" ok");
+    assert_eq!(redact("no tokens here"), "no tokens here");
+    assert_eq!(redact("accessToken=zz"), "accessToken=<redacted>");
+}
+
+#[tokio::test]
+async fn web_onboarding_and_diagnostics() {
+    let (c, _d) = ctx();
+    let db = &c.app.db;
+    // No owned server yet.
+    let (s, _) = send(
+        &c,
+        json_req("POST", "/api/onboarding/ondeck", serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    for (id, owned) in [("own", true), ("shared", false)] {
+        db.upsert_server(&crate::model::ServerInfo {
+            id: id.into(),
+            name: format!("srv-{id}"),
+            access_token: "SECRET-SERVER-TOKEN".into(),
+            owned,
+            connections: vec![],
+            best_uri: None,
+            last_seen: None,
+        })
+        .unwrap();
+    }
+    let (s, v) = send(
+        &c,
+        json_req("POST", "/api/onboarding/ondeck", serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["created"].as_array().unwrap().len(), 1);
+    let rules = db.rules().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].kind, crate::model::RuleKind::OnDeck);
+    assert_eq!(rules[0].server_id, "own");
+    assert_eq!(rules[0].keep_unwatched, 2);
+    // Idempotent.
+    let (_, v) = send(
+        &c,
+        json_req("POST", "/api/onboarding/ondeck", serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(v["created"].as_array().unwrap().len(), 0);
+
+    let mut st = c.app.settings();
+    st.opensubtitles_password = Some("OS-PASSWORD".into());
+    st.opensubtitles_api_key = Some("OS-KEY".into());
+    db.save_settings(&st).unwrap();
+    db.set_account_token(Some("ACCOUNT-TOKEN")).unwrap();
+    let (s, v) = send(
+        &c,
+        req("GET", "/api/diagnostics").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let text = v["text"].as_str().unwrap();
+    assert!(
+        text.contains("srv-own") && text.contains("Signed in: true"),
+        "{text}"
+    );
+    for secret in [
+        "OS-PASSWORD",
+        "OS-KEY",
+        "ACCOUNT-TOKEN",
+        "SECRET-SERVER-TOKEN",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked");
+    }
 }

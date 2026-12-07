@@ -84,6 +84,9 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/status", get(status))
         .route("/api/sync", post(sync_now))
         .route("/api/open-media-folder", post(open_media_folder))
+        .route("/api/open-log-folder", post(open_log_folder))
+        .route("/api/diagnostics", get(diagnostics))
+        .route("/api/onboarding/ondeck", post(onboarding_ondeck))
         .route("/api/events", get(events))
 }
 
@@ -623,6 +626,7 @@ struct LibItem {
     local_path: Option<String>,
     watched: bool,
     view_offset_ms: i64,
+    last_viewed_at: Option<Millis>,
     subtitles: Vec<String>,
     subtitle_wants: Vec<Value>,
     added_at: Millis,
@@ -735,6 +739,7 @@ pub fn build_library(db: &crate::db::Db) -> anyhow::Result<Value> {
             local_path: it.local_path.clone(),
             watched: w.map(|w| w.watched).unwrap_or(false),
             view_offset_ms: w.map(|w| w.view_offset_ms).unwrap_or(0),
+            last_viewed_at: w.and_then(|w| w.last_viewed_at.or(Some(w.local_updated_at))),
             subtitles: sub_map.remove(&key).unwrap_or_default(),
             subtitle_wants: want_map.remove(&key).unwrap_or_default(),
             added_at: completed.get(&key).map(|c| c.1).unwrap_or(it.updated_at),
@@ -1199,17 +1204,13 @@ struct PlayBody {
 }
 
 async fn play(State(ctx): State<Ctx>, Json(b): Json<PlayBody>) -> ApiResult {
+    // Downloaded items play from disk; others are streamed by the player (online only).
     let r = item_ref(b.server_id, b.rating_key);
-    let item = ctx
-        .app
-        .db
-        .item(&r)?
-        .ok_or_else(|| ApiError::not_found("item not downloaded"))?;
-    if item.local_path.is_none() {
-        return Err(ApiError::bad("item is not downloaded yet"));
-    }
     let app = ctx.app.clone();
-    blocking(move || app.player.play(&app, &r, b.from_start)).await?;
+    tokio::task::spawn_blocking(move || app.player.play(&app, &r, b.from_start))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("task failed: {e}")))?
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1403,6 +1404,9 @@ async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> Ap
     if !(1..=10).contains(&s.max_concurrent_downloads) {
         return Err(ApiError::bad("max_concurrent_downloads must be 1..10"));
     }
+    if !(1..=8).contains(&s.download_connections_per_file) {
+        return Err(ApiError::bad("download_connections_per_file must be 1..8"));
+    }
     if !(0.5..=1.0).contains(&s.watched_threshold) {
         return Err(ApiError::bad(
             "watched_threshold must be between 0.5 and 1.0",
@@ -1497,6 +1501,224 @@ async fn sync_now(State(ctx): State<Ctx>) -> ApiResult {
 async fn open_media_folder(State(ctx): State<Ctx>) -> ApiResult {
     adapters::open_media_folder(&ctx.app)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn open_log_folder(State(ctx): State<Ctx>) -> ApiResult {
+    let dir = ctx.app.paths.log_dir();
+    std::fs::create_dir_all(&dir).ok();
+    open::that_detached(&dir)
+        .map_err(|e| ApiError::from(anyhow::anyhow!("opening log folder: {e}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// First-run helper: keep each owned server's Continue Watching downloaded (next 2 per show).
+async fn onboarding_ondeck(State(ctx): State<Ctx>) -> ApiResult {
+    let app = &ctx.app;
+    let rules = app.db.rules()?;
+    let mut created = Vec::new();
+    for s in app.db.servers()?.into_iter().filter(|s| s.owned) {
+        if rules
+            .iter()
+            .any(|r| r.server_id == s.id && r.kind == RuleKind::OnDeck)
+        {
+            continue;
+        }
+        let id = app.db.save_rule(&Rule {
+            id: 0,
+            server_id: s.id.clone(),
+            kind: RuleKind::OnDeck,
+            target_rating_key: None,
+            title: format!("Continue Watching ({})", s.name),
+            keep_unwatched: 2,
+            delete_watched: false,
+            delete_after_hours: 24,
+            include_specials: false,
+            enabled: true,
+            created_at: now_ms(),
+        })?;
+        created.push(id);
+    }
+    if created.is_empty() && !app.db.servers()?.iter().any(|s| s.owned) {
+        return Err(ApiError::bad(
+            "no owned server found (sign in and refresh servers first)",
+        ));
+    }
+    app.sync.trigger();
+    Ok(Json(json!({ "ok": true, "created": created })))
+}
+
+/// Replace token values in a log line (`X-Plex-Token=abc`, `token: abc`, ...).
+pub fn redact(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find("token") {
+        let start = i + pos + "token".len();
+        out.push_str(&line[i..start]);
+        let rest = &line[start..];
+        let sep = rest.len() - rest.trim_start_matches(['=', ':', ' ', '"', '\'']).len();
+        if sep == 0 {
+            i = start;
+            continue;
+        }
+        out.push_str(&rest[..sep]);
+        let val = &rest[sep..];
+        let end = val
+            .find(|c: char| c == '&' || c == '"' || c == '\'' || c == ',' || c.is_whitespace())
+            .unwrap_or(val.len());
+        if end > 0 {
+            out.push_str("<redacted>");
+        }
+        i = start + sep + end;
+    }
+    out.push_str(&line[i..]);
+    out
+}
+
+/// Last WARN/ERROR lines of the newest log file (redacted).
+fn recent_log_problems(dir: &std::path::Path, max: usize) -> Vec<String> {
+    let newest = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("plex-offline"))
+        })
+        .max();
+    let Some(file) = newest else { return vec![] };
+    let Ok(bytes) = std::fs::read(&file) else {
+        return vec![];
+    };
+    let tail = &bytes[bytes.len().saturating_sub(512 * 1024)..];
+    let text = String::from_utf8_lossy(tail);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(" WARN ") || l.contains(" ERROR "))
+        .collect();
+    lines[lines.len().saturating_sub(max)..]
+        .iter()
+        .map(|l| redact(l))
+        .collect()
+}
+
+/// Plain-text diagnostics report (no secrets) for bug reports.
+pub fn diagnostics_text(app: &std::sync::Arc<crate::app::App>) -> anyhow::Result<String> {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let s = app.settings();
+    writeln!(
+        o,
+        "Plex Offline {} diagnostics ({} {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )?;
+    writeln!(o, "Generated: {}", chrono::Utc::now().to_rfc3339())?;
+    writeln!(o, "Data dir: {}", app.paths.data_dir.display())?;
+    writeln!(o, "Media dir: {}", s.media_dir)?;
+    let free = crate::app::system::free_space(std::path::Path::new(&s.media_dir));
+    writeln!(
+        o,
+        "Disk free: {}",
+        free.map(|b| format!("{:.1} GB", b as f64 / 1e9))
+            .unwrap_or_else(|| "?".into())
+    )?;
+    writeln!(o, "Signed in: {}", app.db.account_token()?.is_some())?;
+    let mut sv = serde_json::to_value(&s)?;
+    for k in [
+        "opensubtitles_api_key",
+        "opensubtitles_username",
+        "opensubtitles_password",
+    ] {
+        if let Some(v) = sv.get_mut(k) {
+            *v = json!(if v.is_null() { "<not set>" } else { "<set>" });
+        }
+    }
+    writeln!(o, "\nSettings:\n{}", serde_json::to_string_pretty(&sv)?)?;
+    let st = app.sync.status(app);
+    writeln!(o, "\nServers:")?;
+    for srv in app.db.servers()? {
+        let h = st.servers.iter().find(|h| h.id == srv.id);
+        writeln!(
+            o,
+            "  {} (owned: {}, connections: {}, online: {:?}, last error: {})",
+            srv.name,
+            srv.owned,
+            srv.connections.len(),
+            app.sync.server_online(&srv.id),
+            h.and_then(|h| h.last_error.clone())
+                .unwrap_or_else(|| "-".into())
+        )?;
+    }
+    let mut sync = serde_json::to_value(&st)?;
+    if let Some(m) = sync.as_object_mut() {
+        m.remove("servers");
+    }
+    writeln!(o, "\nSync: {sync}")?;
+    let dls = app.db.downloads()?;
+    let count = |x: DownloadState| dls.iter().filter(|d| d.state == x).count();
+    writeln!(
+        o,
+        "\nDownloads: {} downloading, {} queued, {} paused, {} failed, {} completed",
+        count(DownloadState::Downloading),
+        count(DownloadState::Queued),
+        count(DownloadState::Paused),
+        count(DownloadState::Failed),
+        count(DownloadState::Completed)
+    )?;
+    for d in dls
+        .iter()
+        .filter(|d| d.error.is_some() && d.state != DownloadState::Completed)
+        .take(20)
+    {
+        let name = app
+            .db
+            .item(&ItemRef {
+                server_id: d.server_id.clone(),
+                rating_key: d.rating_key.clone(),
+            })?
+            .map(|i| i.display_name());
+        writeln!(
+            o,
+            "  [{}] {} (attempts {}): {}",
+            d.state.as_str(),
+            name.unwrap_or_else(|| d.rating_key.clone()),
+            d.attempts,
+            redact(d.error.as_deref().unwrap_or(""))
+        )?;
+    }
+    let wants: Vec<(String, String, String, Option<String>)> = app.db.with(|c| {
+        let mut q = c.prepare("SELECT rating_key, language, state, last_error FROM subtitle_wants WHERE state != 'done' LIMIT 20")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect()
+    })?;
+    writeln!(o, "\nSubtitle wants not done: {}", wants.len())?;
+    for (rk, l, state, err) in wants {
+        writeln!(
+            o,
+            "  {rk} {l} {state} {}",
+            redact(err.as_deref().unwrap_or(""))
+        )?;
+    }
+    writeln!(
+        o,
+        "\nPlayer: {}",
+        serde_json::to_string(&app.player.libmpv_status(app))?
+    )?;
+    writeln!(o, "\nRecent warnings/errors:")?;
+    for l in recent_log_problems(&app.paths.log_dir(), 40) {
+        writeln!(o, "  {l}")?;
+    }
+    Ok(o)
+}
+
+async fn diagnostics(State(ctx): State<Ctx>) -> ApiResult {
+    let app = ctx.app.clone();
+    let text = blocking(move || diagnostics_text(&app)).await?;
+    Ok(Json(json!({ "text": text })))
 }
 
 // ======================= events (SSE) =======================

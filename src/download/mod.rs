@@ -11,6 +11,8 @@
 //! state + the last fsync'ed byte count (display, and a power-loss guard, see `TransferJob`).
 pub mod limiter;
 pub mod naming;
+pub mod route;
+mod segmented;
 #[cfg(test)]
 mod tests;
 pub mod transfer;
@@ -215,7 +217,20 @@ struct Running {
     /// Cancelled when the task has fully exited.
     finished: CancellationToken,
     priority: i64,
+    server_id: String,
 }
+
+/// The base URL chosen for byte transfers from one server.
+#[derive(Clone, Debug)]
+struct RouteEntry {
+    base: String,
+    /// Benchmarked single-stream throughput (0 = unknown).
+    bps: u64,
+    at: Instant,
+}
+
+/// How long a benchmark result is trusted.
+const ROUTE_TTL: Duration = Duration::from_secs(20 * 60);
 
 struct Inner {
     notify: Notify,
@@ -227,6 +242,9 @@ struct Inner {
     cfg: Mutex<TransferConfig>,
     backend: Mutex<Arc<dyn Backend>>,
     http: reqwest::Client,
+    routes: Mutex<HashMap<String, RouteEntry>>,
+    bench_lock: tokio::sync::Mutex<()>,
+    bench_cfg: Mutex<route::BenchConfig>,
 }
 
 pub struct DownloadManager {
@@ -252,6 +270,9 @@ impl Default for DownloadManager {
                 cfg: Mutex::new(TransferConfig::default()),
                 backend: Mutex::new(Arc::new(PlexBackend)),
                 http,
+                routes: Mutex::new(HashMap::new()),
+                bench_lock: tokio::sync::Mutex::new(()),
+                bench_cfg: Mutex::new(route::BenchConfig::default()),
             }),
         }
     }
@@ -336,6 +357,19 @@ impl DownloadManager {
     #[allow(dead_code)]
     pub fn set_backend(&self, b: Arc<dyn Backend>) {
         *lock(&self.inner.backend) = b;
+    }
+
+    /// Override route benchmark tuning. Mainly for tests.
+    #[allow(dead_code)]
+    pub fn set_bench_config(&self, cfg: route::BenchConfig) {
+        *lock(&self.inner.bench_cfg) = cfg;
+    }
+
+    /// Base URL currently used for byte transfers from a server, with its benchmark (bytes/s).
+    pub fn route_for(&self, server_id: &str) -> Option<(String, u64)> {
+        lock(&self.inner.routes)
+            .get(server_id)
+            .map(|e| (e.base.clone(), e.bps))
     }
 
     /// Override transfer tuning (timeouts, sync interval, backoff). Mainly for tests.
@@ -878,6 +912,7 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
                 cancel: cancel.clone(),
                 finished: finished.clone(),
                 priority: d.priority,
+                server_id: d.server_id.clone(),
             },
         );
         let (app2, inner2) = (app.clone(), inner.clone());
@@ -1072,14 +1107,167 @@ impl Observer for DbObserver {
     }
 }
 
-fn part_url(base: &str, part_key: &str) -> String {
-    let sep = if part_key.contains('?') { '&' } else { '?' };
-    format!(
-        "{}{}{}download=1",
-        base.trim_end_matches('/'),
-        part_key,
-        sep
-    )
+use route::part_url;
+
+fn route_key(server_id: &str) -> String {
+    format!("download.route.{server_id}")
+}
+
+/// Candidate base URLs for byte transfers: the metadata connection first, then every
+/// connection plex.tv reported for the server (local, public, relay).
+fn route_candidates(app: &App, server_id: &str, metadata_base: &str) -> Vec<String> {
+    let mut v = vec![metadata_base.trim_end_matches('/').to_string()];
+    if let Ok(Some(s)) = app.db.server(server_id) {
+        for c in s.connections {
+            let u = c.uri.trim_end_matches('/').to_string();
+            if !v.contains(&u) {
+                v.push(u);
+            }
+        }
+    }
+    v
+}
+
+/// Benchmark all candidates on a sample of `part_key`, cache + persist the winner.
+async fn benchmark_routes(
+    app: &Arc<App>,
+    inner: &Arc<Inner>,
+    ep: &Endpoint,
+    server_id: &str,
+    part_key: &str,
+    part_size: Option<u64>,
+) -> Option<RouteEntry> {
+    let candidates = route_candidates(app, server_id, &ep.base_url);
+    let headers = vec![
+        ("X-Plex-Token".to_string(), ep.token.clone()),
+        ("X-Plex-Client-Identifier".to_string(), ep.client_id.clone()),
+        (
+            "X-Plex-Product".to_string(),
+            crate::plex::PRODUCT.to_string(),
+        ),
+    ];
+    let bcfg = lock(&inner.bench_cfg).clone();
+    // Sample from the middle of the file (avoids only measuring a cached file start).
+    let offset = part_size
+        .map(|s| {
+            (s / 2)
+                .saturating_sub(bcfg.sample_bytes)
+                .min(s.saturating_sub(bcfg.sample_bytes))
+        })
+        .unwrap_or(0);
+    let samples =
+        route::benchmark(&inner.http, &candidates, part_key, &headers, offset, &bcfg).await;
+    let summary: Vec<String> = samples
+        .iter()
+        .map(|s| match (s.bps, &s.error) {
+            (Some(b), _) => format!("{} {} KiB/s", route::host_of(&s.base), b / 1024),
+            (None, e) => format!(
+                "{} failed ({})",
+                route::host_of(&s.base),
+                e.as_deref().unwrap_or("?")
+            ),
+        })
+        .collect();
+    let best = route::best(&samples)?;
+    let entry = RouteEntry {
+        base: best.base.clone(),
+        bps: best.bps.unwrap_or(0),
+        at: Instant::now(),
+    };
+    tracing::info!(
+        "download route for {server_id}: {} ({} KiB/s); measured: {}",
+        route::host_of(&entry.base),
+        entry.bps / 1024,
+        summary.join(", ")
+    );
+    lock(&inner.routes).insert(server_id.to_string(), entry.clone());
+    let _ = app.db.kv_set(
+        &route_key(server_id),
+        &serde_json::json!({ "uri": entry.base, "bps": entry.bps }).to_string(),
+    );
+    Some(entry)
+}
+
+/// Pick the base URL for transferring bytes from a server (see `route`).
+async fn choose_route(
+    app: &Arc<App>,
+    inner: &Arc<Inner>,
+    ep: &Endpoint,
+    server_id: &str,
+    part_key: &str,
+    part_size: Option<u64>,
+) -> RouteEntry {
+    let fresh = |inner: &Inner| {
+        lock(&inner.routes)
+            .get(server_id)
+            .filter(|e| e.at.elapsed() < ROUTE_TTL)
+            .cloned()
+    };
+    if let Some(e) = fresh(inner) {
+        return e;
+    }
+    let _g = inner.bench_lock.lock().await;
+    if let Some(e) = fresh(inner) {
+        return e;
+    }
+    let candidates = route_candidates(app, server_id, &ep.base_url);
+    let fallback = RouteEntry {
+        base: ep.base_url.clone(),
+        bps: 0,
+        at: Instant::now(),
+    };
+    if candidates.len() <= 1 {
+        lock(&inner.routes).insert(server_id.to_string(), fallback.clone());
+        return fallback;
+    }
+    // After a restart: use the persisted winner right away and re-check in the background.
+    let never_measured = !lock(&inner.routes).contains_key(server_id);
+    if never_measured {
+        let hint = app
+            .db
+            .kv_get(&route_key(server_id))
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+            .and_then(|v| {
+                Some((
+                    v.get("uri")?.as_str()?.to_string(),
+                    v.get("bps")?.as_u64().unwrap_or(0),
+                ))
+            });
+        if let Some((uri, bps)) = hint.filter(|(u, _)| candidates.contains(u)) {
+            // Valid only briefly: the background benchmark replaces it.
+            let e = RouteEntry {
+                base: uri,
+                bps,
+                at: Instant::now() - ROUTE_TTL + Duration::from_secs(120),
+            };
+            lock(&inner.routes).insert(server_id.to_string(), e.clone());
+            let (app2, inner2, ep2) = (app.clone(), inner.clone(), ep.clone());
+            let (sid, pk) = (server_id.to_string(), part_key.to_string());
+            tokio::spawn(async move {
+                let _g = inner2.bench_lock.lock().await;
+                benchmark_routes(&app2, &inner2, &ep2, &sid, &pk, part_size).await;
+            });
+            return e;
+        }
+    }
+    match benchmark_routes(app, inner, ep, server_id, part_key, part_size).await {
+        Some(e) => e,
+        None => {
+            lock(&inner.routes).insert(server_id.to_string(), fallback.clone());
+            fallback
+        }
+    }
+}
+
+/// Mark the server's route stale so the next transfer re-benchmarks.
+fn forget_route(inner: &Inner, server_id: &str) {
+    if let Some(e) = lock(&inner.routes).get_mut(server_id) {
+        e.at = Instant::now()
+            .checked_sub(ROUTE_TTL + Duration::from_secs(1))
+            .unwrap_or(e.at);
+    }
 }
 
 /// Final path for an item: remembered from the first attempt (so metadata or media_dir changes
@@ -1135,6 +1323,7 @@ async fn process(
         rating_key: d.rating_key.clone(),
     };
     let mut refreshed = false;
+    let mut reroutes = 0u32;
 
     let mut item = match app.db.item(&r) {
         Ok(Some(i)) if i.part_key.is_some() => i,
@@ -1194,9 +1383,10 @@ async fn process(
                 };
             }
         };
+        let route = choose_route(app, inner, &ep, &r.server_id, &part_key, expected).await;
         let cur = app.db.download(d.id).ok().flatten().unwrap_or(d.clone());
         let job = TransferJob {
-            url: part_url(&ep.base_url, &part_key),
+            url: part_url(&route.base, &part_key),
             headers: vec![
                 ("X-Plex-Token".into(), ep.token.clone()),
                 ("X-Plex-Client-Identifier".into(), ep.client_id.clone()),
@@ -1211,6 +1401,21 @@ async fn process(
         };
         let mut cfg = lock(&inner.cfg).clone();
         cfg.min_free_bytes = inner.min_free.load(Ordering::Relaxed);
+        cfg.connections = app.settings().download_connections_per_file.clamp(1, 16);
+        // Re-route when the sustained speed falls far below what the route benchmarked
+        // (shared fairly between this server's running files), unless a bandwidth limit
+        // below that is what slows us down.
+        let same_server = lock(&inner.running)
+            .values()
+            .filter(|x| x.server_id == r.server_id)
+            .count()
+            .max(1) as u64;
+        let limit = inner.limiter.rate();
+        cfg.min_speed_bps = if route.bps > 0 && (limit == 0 || limit >= route.bps) {
+            route.bps * 4 / 10 / same_server
+        } else {
+            0
+        };
         let obs = DbObserver {
             app: app.clone(),
             inner: inner.clone(),
@@ -1224,7 +1429,20 @@ async fn process(
         match res {
             Ok(size) => return finish(app, inner, &d, &item, &fin, size).await,
             Err(TransferError::Cancelled) => return Outcome::Cancelled,
+            Err(TransferError::Slow(m)) => {
+                tracing::info!("download {}: {m}; re-checking routes", d.id);
+                forget_route(inner, &r.server_id);
+                reroutes += 1;
+                if reroutes > 3 {
+                    return Outcome::Retry {
+                        server: false,
+                        msg: m,
+                    };
+                }
+                continue;
+            }
             Err(TransferError::Connect(m)) => {
+                forget_route(inner, &r.server_id);
                 backend.invalidate(app, &r.server_id);
                 return Outcome::Retry {
                     server: true,
@@ -1232,6 +1450,7 @@ async fn process(
                 };
             }
             Err(TransferError::Retry(m)) => {
+                forget_route(inner, &r.server_id);
                 backend.invalidate(app, &r.server_id);
                 return Outcome::Retry {
                     server: false,

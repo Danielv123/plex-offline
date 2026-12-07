@@ -3,7 +3,7 @@
 //! `cargo test player -- --ignored --test-threads=1`
 use super::session::{self, PlayRequest, Reporter};
 use super::*;
-use crate::model::{ItemKind, Subtitle};
+use crate::model::ItemKind;
 
 const HEADLESS: &[(&str, &str)] = &[
     ("vo", "null"),
@@ -51,6 +51,8 @@ fn req(it: Item) -> PlayRequest {
     PlayRequest {
         path: it.local_path.clone().unwrap(),
         item: it,
+        source: Source::Local,
+        headers: None,
         start_ms: 0,
         subs: vec![],
         sub_prefs: vec!["en".into()],
@@ -71,6 +73,7 @@ struct Recorder {
     calls: Mutex<Vec<Call>>,
     next: Mutex<Vec<PlayRequest>>,
     states: AtomicU64,
+    prefetches: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -101,8 +104,11 @@ impl Reporter for Recorder {
     fn notice(&self, _level: &str, msg: String) {
         self.calls.lock().unwrap().push(Call::Notice(msg));
     }
-    fn next(&self, _finished: &Item) -> Option<PlayRequest> {
+    fn next(&self, _finished: &PlayRequest) -> Option<PlayRequest> {
         self.next.lock().unwrap().pop()
+    }
+    fn prefetch(&self, _current: &PlayRequest) {
+        self.prefetches.fetch_add(1, Ordering::SeqCst);
     }
     fn shutting_down(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
@@ -204,6 +210,8 @@ fn smoke_session_eof_and_autoplay() {
     assert!(eof_stop("2"));
     assert_eq!(calls.last(), Some(&Call::Finished));
     assert!(rec.states.load(Ordering::SeqCst) >= 3);
+    // Both clips are shorter than the prefetch window: one prefetch hint per item.
+    assert_eq!(rec.prefetches.load(Ordering::SeqCst), 2);
 }
 
 /// Sidecar subtitle is added (and selected) via sub-add; quitting mid-file reports the position.
@@ -219,18 +227,12 @@ fn smoke_session_subtitle_and_quit() {
     )
     .unwrap();
     let mut r = req(item("1", &lavfi(30), 30_000, 1));
-    r.subs.push(Subtitle {
-        id: 1,
-        server_id: "srv".into(),
-        rating_key: "1".into(),
+    r.subs.push(SubSpec {
+        url: srt.to_string_lossy().into_owned(),
+        title: Some("English".into()),
         language: Some("eng".into()),
-        codec: Some("srt".into()),
-        source: "manual".into(),
         forced: false,
         hearing_impaired: false,
-        title: Some("English".into()),
-        local_path: srt.to_string_lossy().into_owned(),
-        created_at: 0,
     });
     r.start_ms = 3000;
     let rec = Arc::new(Recorder::default());
@@ -318,7 +320,7 @@ fn smoke_app_play_replace_shutdown() {
     app.db.upsert_item(&b).unwrap();
 
     app.player
-        .play_with(&app, &a.item_ref(), false, HEADLESS)
+        .play_with(&app, &a.item_ref(), false, Mode::Auto, HEADLESS)
         .unwrap();
     assert!(app.player.available(&app));
     assert!(wait_until(Duration::from_secs(10), || app
@@ -346,7 +348,7 @@ fn smoke_app_play_replace_shutdown() {
 
     // Replace with item 2: item 1 must be stopped first.
     app.player
-        .play_with(&app, &b.item_ref(), false, HEADLESS)
+        .play_with(&app, &b.item_ref(), false, Mode::Auto, HEADLESS)
         .unwrap();
     assert!(wait_until(Duration::from_secs(10), || {
         app.player
@@ -387,8 +389,8 @@ fn smoke_app_play_replace_shutdown() {
     }
 }
 
-/// External fallback is not exercised automatically (it would launch the default program);
-/// this checks that missing files / unknown items are rejected before anything is opened.
+/// A missing local file / unknown item falls back to streaming, which fails cleanly here (no
+/// known server). The external-player fallback isn't exercised (it would launch a program).
 #[test]
 fn play_rejects_missing_file() {
     let (_tmp, app) = test_app();
@@ -397,4 +399,281 @@ fn play_rejects_missing_file() {
     assert!(app.player.play(&app, &a.item_ref(), false).is_err());
     a.rating_key = "unknown".into();
     assert!(app.player.play(&app, &a.item_ref(), false).is_err());
+}
+
+// ---------- streaming ----------
+
+#[test]
+fn next_entry_strict_order() {
+    let e = |rk: &str, s: i32, ep: i32| crate::plex::Entry {
+        server_id: "srv".into(),
+        rating_key: rk.into(),
+        kind: "episode".into(),
+        title: rk.into(),
+        year: None,
+        summary: None,
+        thumb: None,
+        show_title: None,
+        show_rating_key: Some("show1".into()),
+        season_index: Some(s),
+        episode_index: Some(ep),
+        duration_ms: None,
+        view_offset_ms: None,
+        view_count: None,
+        last_viewed_at: None,
+        leaf_count: None,
+        viewed_leaf_count: None,
+        size_bytes: None,
+    };
+    let eps = vec![e("a", 1, 1), e("b", 1, 2), e("c", 2, 1)];
+    let cur = item("a", "x", 1, 1);
+    assert_eq!(logic::next_entry(&eps, &cur).unwrap().rating_key, "b");
+    let cur = item("b", "x", 1, 2);
+    assert_eq!(logic::next_entry(&eps, &cur).unwrap().rating_key, "c");
+    let cur = item("c", "x", 1, 1);
+    let mut cur = cur;
+    cur.season_index = Some(2);
+    assert!(logic::next_entry(&eps, &cur).is_none());
+}
+
+/// A valid 16-bit mono PCM WAV of `secs` seconds (a quiet tone), playable by mpv.
+fn wav(secs: u32) -> Vec<u8> {
+    let rate = 8000u32;
+    let n = rate * secs;
+    let mut v = Vec::with_capacity(44 + n as usize * 2);
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + n * 2).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&1u16.to_le_bytes()); // mono
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.extend_from_slice(&(rate * 2).to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&(n * 2).to_le_bytes());
+    for i in 0..n {
+        let s = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 2000.0) as i16;
+        v.extend_from_slice(&s.to_le_bytes());
+    }
+    v
+}
+
+/// (path+query, X-Plex-Token header) of every request the mock received.
+type Hits = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// Minimal PMS: /identity, /library/metadata/1, the media part (with Range) and a sidecar srt.
+async fn mock_pms() -> (String, Hits) {
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, StatusCode, Uri};
+    use axum::response::Response;
+    let hits: Hits = Arc::default();
+    let media = Arc::new(wav(12));
+    let h2 = hits.clone();
+    let handler = move |uri: Uri, headers: HeaderMap| {
+        let hits = h2.clone();
+        let media = media.clone();
+        async move {
+            let token = headers
+                .get("x-plex-token")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            hits.lock().unwrap().push((uri.to_string(), token));
+            let json = |v: serde_json::Value| {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(v.to_string()))
+                    .unwrap()
+            };
+            match uri.path() {
+                "/identity" => {
+                    json(serde_json::json!({"MediaContainer": {"machineIdentifier": "srv"}}))
+                }
+                "/library/metadata/1" => json(serde_json::json!({"MediaContainer": {"Metadata": [{
+                    "ratingKey": "1", "type": "episode", "title": "Pilot",
+                    "grandparentTitle": "Mock Show", "grandparentRatingKey": "show1",
+                    "parentIndex": 1, "index": 1, "duration": 12000, "viewOffset": 3000,
+                    "Media": [{"duration": 12000, "Part": [{
+                        "key": "/library/parts/1/2/file.wav", "size": media.len(), "container": "wav",
+                        "file": "/data/Mock Show/S01E01.wav",
+                        "Stream": [
+                            {"id": 4, "streamType": 2, "codec": "pcm", "languageCode": "eng"},
+                            {"id": 5, "streamType": 3, "codec": "srt", "languageCode": "eng",
+                             "displayTitle": "English (SRT External)", "key": "/library/streams/5"}
+                        ]}]}]
+                }]}})),
+                "/library/parts/1/2/file.wav" => {
+                    let start = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0)
+                        .min(media.len());
+                    let total = media.len();
+                    let mut b = Response::builder()
+                        .header(header::CONTENT_TYPE, "audio/wav")
+                        .header(header::ACCEPT_RANGES, "bytes");
+                    if headers.contains_key(header::RANGE) {
+                        b = b.status(StatusCode::PARTIAL_CONTENT).header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{}/{total}", total - 1),
+                        );
+                    }
+                    b.body(Body::from(media[start..].to_vec())).unwrap()
+                }
+                "/library/streams/5" => Response::builder()
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from(
+                        "1\n00:00:00,000 --> 00:00:20,000\nStreamed subtitle\n\n",
+                    ))
+                    .unwrap(),
+                _ => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap(),
+            }
+        }
+    };
+    let router = axum::Router::new().fallback(handler);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{addr}"), hits)
+}
+
+/// play() on an item that isn't downloaded streams it from the (mock) server: token sent as a
+/// header (never in the URL), remote resume point used, sidecar subtitle fetched from the server,
+/// progress recorded locally, item metadata upserted without local_path.
+#[test]
+#[ignore]
+fn smoke_stream_from_mock_server() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let (base, hits) = rt.block_on(mock_pms());
+    let (_tmp, app) = test_app();
+    app.db
+        .upsert_server(&crate::model::ServerInfo {
+            id: "srv".into(),
+            name: "Mock".into(),
+            access_token: "secret-token".into(),
+            owned: true,
+            connections: vec![crate::model::ServerConnection {
+                uri: base.clone(),
+                local: true,
+                relay: false,
+            }],
+            best_uri: None,
+            last_seen: None,
+        })
+        .unwrap();
+    let r = ItemRef {
+        server_id: "srv".into(),
+        rating_key: "1".into(),
+    };
+    assert!(app.db.item(&r).unwrap().is_none());
+
+    app.player
+        .play_with(&app, &r, false, Mode::Auto, HEADLESS)
+        .unwrap();
+    let st = app.player.status();
+    assert_eq!(st.source.as_deref(), Some("stream"));
+    assert!(st.active);
+    // Resumed from the server's viewOffset (3 s) and advancing.
+    assert!(wait_until(Duration::from_secs(15), || app
+        .player
+        .status()
+        .position_ms
+        > 4000));
+
+    let mpv = app.player.active().unwrap().mpv.clone();
+    let has_sub = wait_until(Duration::from_secs(10), || {
+        let n = mpv.get_i64("track-list/count").unwrap_or(0);
+        (0..n).any(|i| {
+            mpv.get_string(&format!("track-list/{i}/type")).as_deref() == Some("sub")
+                && mpv.get_flag(&format!("track-list/{i}/selected")) == Some(true)
+        })
+    });
+    assert!(has_sub, "streamed subtitle not added/selected");
+    drop(mpv);
+    assert!(app.player.stop());
+
+    let hits = hits.lock().unwrap().clone();
+    println!("{hits:#?}");
+    let media: Vec<_> = hits
+        .iter()
+        .filter(|(u, _)| u.starts_with("/library/parts/"))
+        .collect();
+    assert!(!media.is_empty(), "media never requested");
+    for (u, t) in &media {
+        assert_eq!(t.as_deref(), Some("secret-token"), "token header on {u}");
+        assert!(
+            !u.contains("secret-token") && u.contains("download=0"),
+            "{u}"
+        );
+    }
+    assert!(hits
+        .iter()
+        .any(|(u, t)| u == "/library/streams/5" && t.as_deref() == Some("secret-token")));
+
+    let item = app.db.item(&r).unwrap().expect("item upserted");
+    assert!(item.local_path.is_none());
+    assert_eq!(item.title, "Pilot");
+    let ws = app.db.watch_state(&r).unwrap().expect("progress recorded");
+    println!("{ws:?}");
+    assert!(ws.view_offset_ms >= 4000 && !ws.watched, "{ws:?}");
+}
+
+/// Live: stream Criminal Minds S04E07 (126433) from vm-plex-win10 headless for ~10 s. Uses a test
+/// Reporter and an in-memory db, so nothing is reported to the real server.
+#[test]
+#[ignore]
+fn live_stream_real_server() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let secrets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev-secrets");
+    let token = std::fs::read_to_string(secrets.join("account_token.txt")).expect("cached token");
+    let db = crate::db::Db::open_in_memory().unwrap();
+    db.kv_set("client_id", "plex-offline-devtest").unwrap();
+    db.set_account_token(Some(token.trim())).unwrap();
+    let plex = crate::plex::Plex::new(db.clone(), db.client_id().unwrap()).unwrap();
+    let (conn, details) = rt.block_on(async {
+        let servers = plex.refresh_servers().await.unwrap();
+        let s = servers
+            .iter()
+            .find(|s| s.name == "vm-plex-win10")
+            .expect("server");
+        let conn = plex.connect(&s.id).await.unwrap();
+        let d = conn.details("126433").await.unwrap();
+        (conn, d)
+    });
+    println!(
+        "streaming {} via {}",
+        details.item.display_name(),
+        conn.base_url
+    );
+    let req = stream_request_parts(&conn, details, None, &[], &["en".into()], true).unwrap();
+    assert!(!req.path.contains(&conn.token));
+    let rec = Arc::new(Recorder::default());
+    let a = session::start(&load_lib(), &headless_opts(), req, rec.clone(), 1, None).unwrap();
+    let mpv = a.mpv.clone();
+    assert!(
+        wait_until(Duration::from_secs(30), || mpv
+            .get_f64("time-pos")
+            .is_some_and(|p| p > 0.5)),
+        "stream did not start"
+    );
+    let t0 = mpv.get_f64("time-pos").unwrap();
+    std::thread::sleep(Duration::from_secs(10));
+    let t1 = mpv.get_f64("time-pos").unwrap();
+    println!(
+        "time-pos {t0:.1} -> {t1:.1}, duration {:?}",
+        mpv.get_f64("duration")
+    );
+    assert!(t1 - t0 > 5.0, "playback did not advance");
+    drop(mpv);
+    a.quit();
+    assert!(a.wait(Duration::from_secs(10)));
+    println!("{:?}", rec.calls());
 }

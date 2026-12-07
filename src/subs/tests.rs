@@ -1,6 +1,13 @@
 use super::*;
 
-fn pc(key: &str, lang: &str, perfect: bool, hi: bool, forced: bool, score: i64) -> SubtitleCandidate {
+fn pc(
+    key: &str,
+    lang: &str,
+    perfect: bool,
+    hi: bool,
+    forced: bool,
+    score: i64,
+) -> SubtitleCandidate {
     SubtitleCandidate {
         key: key.into(),
         language_code: Some(lang.into()),
@@ -84,7 +91,7 @@ fn plex_ranking() {
         pc("a", "eng", false, false, false, 90),
         pc("b", "eng", true, true, false, 50),
         pc("c", "eng", true, false, false, 10),
-        pc("d", "en", true, false, true, 100),   // forced: dropped
+        pc("d", "en", true, false, true, 100), // forced: dropped
         pc("e", "nor", true, false, false, 100), // other language: dropped
         pc("f", "eng", false, false, false, 95),
         pc("g", "eng", false, true, false, 99),
@@ -109,9 +116,15 @@ fn os_ranking() {
         found(4, "no", true, false, 1),
         ai,
     ];
-    let ids: Vec<i64> = rank_os(list.clone(), "eng", true).into_iter().map(|f| f.file_id).collect();
+    let ids: Vec<i64> = rank_os(list.clone(), "eng", true)
+        .into_iter()
+        .map(|f| f.file_id)
+        .collect();
     assert_eq!(ids, vec![3, 2, 1]);
-    let ids: Vec<i64> = rank_os(list, "eng", false).into_iter().map(|f| f.file_id).collect();
+    let ids: Vec<i64> = rank_os(list, "eng", false)
+        .into_iter()
+        .map(|f| f.file_id)
+        .collect();
     assert_eq!(ids, vec![3, 5, 2, 1]);
 }
 
@@ -141,7 +154,10 @@ fn merged_ranking() {
     bad.title = Some("Other.Show.S05E02".into());
     let mut good = pc("good", "eng", false, false, false, 1);
     good.title = Some("Show.S01E02.WEB".into());
-    let mut c = vec![candidate_from_plex(bad, &it), candidate_from_plex(good, &it)];
+    let mut c = vec![
+        candidate_from_plex(bad, &it),
+        candidate_from_plex(good, &it),
+    ];
     assert_eq!(c[0].confidence, "mismatch");
     assert_eq!(c[1].confidence, "confirmed");
     rank_candidates(&mut c, "eng");
@@ -154,10 +170,20 @@ fn uncertain_then_needs_manual() {
     db.want_subtitle(&r(), "nor").unwrap();
     let mut prev: Option<String> = None;
     for i in 1..NOT_FOUND_LIMIT {
-        record(&db, &r(), "nor", &[Outcome::Uncertain, Outcome::NoResults], prev.as_deref()).unwrap();
+        record(
+            &db,
+            &r(),
+            "nor",
+            &[Outcome::Uncertain, Outcome::NoResults],
+            prev.as_deref(),
+        )
+        .unwrap();
         let (state, err) = want_state(&db, "nor").unwrap();
         assert_eq!(state, "pending");
-        assert!(err.as_deref().unwrap().starts_with(UNCERTAIN_PREFIX), "{err:?}");
+        assert!(
+            err.as_deref().unwrap().starts_with(UNCERTAIN_PREFIX),
+            "{err:?}"
+        );
         assert_eq!(no_results_count(err.as_deref()), i);
         // long backoff like "no results"
         assert!(next_try(i, Some(0), err.as_deref()) >= 6 * 3_600_000);
@@ -173,7 +199,10 @@ fn uncertain_then_needs_manual() {
 
 #[test]
 fn part_ids() {
-    assert_eq!(part_id_from_key("/library/parts/249392/1575855587/file.mkv"), Some(249392));
+    assert_eq!(
+        part_id_from_key("/library/parts/249392/1575855587/file.mkv"),
+        Some(249392)
+    );
     assert_eq!(part_id_from_key("/library/streams/1"), None);
 }
 
@@ -189,8 +218,14 @@ fn backoff_schedule() {
     assert_eq!(no_results_count(Some("connection refused")), 0);
     assert_eq!(no_results_count(None), 0);
     assert_eq!(next_try(1, Some(0), Some(&e1)), 6 * 3_600_000);
-    assert_eq!(next_try(2, Some(0), Some(&no_results_message(2))), 12 * 3_600_000);
-    assert_eq!(next_try(9, Some(0), Some(&no_results_message(4))), 48 * 3_600_000);
+    assert_eq!(
+        next_try(2, Some(0), Some(&no_results_message(2))),
+        12 * 3_600_000
+    );
+    assert_eq!(
+        next_try(9, Some(0), Some(&no_results_message(4))),
+        48 * 3_600_000
+    );
 }
 
 fn want_state(db: &Db, l: &str) -> Option<(String, Option<String>)> {
@@ -209,10 +244,27 @@ fn record_transitions() {
     record(&db, &r(), "eng", &[Outcome::Failed("timeout".into())], None).unwrap();
     assert_eq!(want_state(&db, "eng").unwrap().0, "pending");
     // unreachable only: untouched
-    record(&db, &r(), "eng", &[Outcome::Unreachable("down".into())], Some("timeout")).unwrap();
-    assert_eq!(want_state(&db, "eng").unwrap().1.as_deref(), Some("timeout"));
+    record(
+        &db,
+        &r(),
+        "eng",
+        &[Outcome::Unreachable("down".into())],
+        Some("timeout"),
+    )
+    .unwrap();
+    assert_eq!(
+        want_state(&db, "eng").unwrap().1.as_deref(),
+        Some("timeout")
+    );
     // failure + no results from another provider => still a failure (retry)
-    record(&db, &r(), "eng", &[Outcome::NoResults, Outcome::Failed("x".into())], None).unwrap();
+    record(
+        &db,
+        &r(),
+        "eng",
+        &[Outcome::NoResults, Outcome::Failed("x".into())],
+        None,
+    )
+    .unwrap();
     assert_eq!(want_state(&db, "eng").unwrap().1.as_deref(), Some("x"));
     // N times no results => not_found
     let mut prev = want_state(&db, "eng").unwrap().1;
@@ -234,7 +286,14 @@ fn record_transitions() {
     assert_eq!(want_state(&db, "eng").unwrap().0, "not_found");
     // saved => done
     db.want_subtitle(&r(), "nor").unwrap();
-    assert!(record(&db, &r(), "nor", &[Outcome::NoResults, Outcome::Saved], None).unwrap());
+    assert!(record(
+        &db,
+        &r(),
+        "nor",
+        &[Outcome::NoResults, Outcome::Saved],
+        None
+    )
+    .unwrap());
     assert_eq!(want_state(&db, "nor").unwrap().0, "done");
 }
 
@@ -265,13 +324,19 @@ fn wants_follow_local_and_embedded() {
         ..Default::default()
     };
     assert!(evaluate_wants(&db, &r(), &meta, &prefs, true).unwrap());
-    let mut langs: Vec<String> = db.subtitle_wants_for(&r()).unwrap().into_iter().map(|w| w.0).collect();
+    let mut langs: Vec<String> = db
+        .subtitle_wants_for(&r())
+        .unwrap()
+        .into_iter()
+        .map(|w| w.0)
+        .collect();
     langs.sort();
     assert_eq!(langs, vec!["eng", "nor"]); // German is embedded; forced Norwegian doesn't count
                                            // a local English file appears -> want done
     let p = dir.path().join("v.en.srt");
     std::fs::write(&p, "x").unwrap();
-    db.add_subtitle(&sub(&p, "eng", SOURCE_MANUAL, false)).unwrap();
+    db.add_subtitle(&sub(&p, "eng", SOURCE_MANUAL, false))
+        .unwrap();
     assert!(evaluate_wants(&db, &r(), &meta, &prefs, true).unwrap());
     assert_eq!(want_state(&db, "eng").unwrap().0, "done");
     // user deletes the file: done want is not resurrected automatically
@@ -289,11 +354,29 @@ fn path_choice_never_clobbers() {
     let dir = tempfile::tempdir().unwrap();
     let video = dir.path().join("Movie (2001).mkv");
     std::fs::write(&video, "v").unwrap();
-    let p0 = choose_path(&video, &[], Some("eng"), false, false, "srt", SOURCE_OPENSUBTITLES, Some("rel"));
+    let p0 = choose_path(
+        &video,
+        &[],
+        Some("eng"),
+        false,
+        false,
+        "srt",
+        SOURCE_OPENSUBTITLES,
+        Some("rel"),
+    );
     assert_eq!(p0, dir.path().join("Movie (2001).en.srt"));
     std::fs::write(&p0, "x").unwrap();
     // unmanaged file in the way -> variant
-    let p1 = choose_path(&video, &[], Some("eng"), false, false, "srt", SOURCE_OPENSUBTITLES, Some("rel"));
+    let p1 = choose_path(
+        &video,
+        &[],
+        Some("eng"),
+        false,
+        false,
+        "srt",
+        SOURCE_OPENSUBTITLES,
+        Some("rel"),
+    );
     assert_eq!(p1, dir.path().join("Movie (2001).2.en.srt"));
     // same source + title registered -> overwrite in place
     let mut s = sub(&p0, "eng", SOURCE_OPENSUBTITLES, false);
@@ -310,7 +393,16 @@ fn path_choice_never_clobbers() {
     );
     assert_eq!(p2, p0);
     // different release -> variant
-    let p3 = choose_path(&video, &[s], Some("eng"), false, false, "srt", SOURCE_OPENSUBTITLES, Some("other"));
+    let p3 = choose_path(
+        &video,
+        &[s],
+        Some("eng"),
+        false,
+        false,
+        "srt",
+        SOURCE_OPENSUBTITLES,
+        Some("other"),
+    );
     assert_eq!(p3, p1);
 }
 
@@ -340,11 +432,13 @@ async fn live_plex_search_select_fetch() {
     let root = std::env::var_os("PLEX_OFFLINE_DEV_SECRETS")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("dev-secrets"));
-    let token = std::fs::read_to_string(root.join("account_token.txt")).expect("dev-secrets/account_token.txt");
+    let token = std::fs::read_to_string(root.join("account_token.txt"))
+        .expect("dev-secrets/account_token.txt");
     let data = tempfile::tempdir().unwrap();
     let db = Db::open_in_memory().unwrap();
     db.set_account_token(Some(token.trim())).unwrap();
-    let app = crate::app::App::new(db, crate::app::Paths::for_dir(data.path().to_path_buf())).unwrap();
+    let app =
+        crate::app::App::new(db, crate::app::Paths::for_dir(data.path().to_path_buf())).unwrap();
     let servers = app.plex.refresh_servers().await.expect("refresh servers");
     let owned = servers
         .iter()
@@ -353,10 +447,21 @@ async fn live_plex_search_select_fetch() {
     let conn = app.plex.connect(&owned.id).await.expect("connect");
     let rk = "126433";
     let d = conn.details(rk).await.expect("details");
-    let selected = |d: &ItemDetails| d.streams.iter().find(|s| s.stream_type == 3 && s.selected).map(|s| s.id);
+    let selected = |d: &ItemDetails| {
+        d.streams
+            .iter()
+            .find(|s| s.stream_type == 3 && s.selected)
+            .map(|s| s.id)
+    };
     let before = selected(&d);
-    println!("{}: selected subtitle stream before = {before:?}", d.item.display_name());
-    let cands = conn.search_subtitles(rk, &lang::search_code("eng")).await.expect("search");
+    println!(
+        "{}: selected subtitle stream before = {before:?}",
+        d.item.display_name()
+    );
+    let cands = conn
+        .search_subtitles(rk, &lang::search_code("eng"))
+        .await
+        .expect("search");
     println!("candidates: {}", cands.len());
     for c in &cands {
         println!(
@@ -368,16 +473,29 @@ async fn live_plex_search_select_fetch() {
     }
     let ok: Vec<_> = rank_plex(cands, "eng")
         .into_iter()
-        .filter(|c| matching::auto_acceptable(matching::assess(&d.item, &[c.title.as_deref().unwrap_or("")]), c.perfect_match))
+        .filter(|c| {
+            matching::auto_acceptable(
+                matching::assess(&d.item, &[c.title.as_deref().unwrap_or("")]),
+                c.perfect_match,
+            )
+        })
         .collect();
     assert!(!ok.is_empty(), "no auto-acceptable English candidate");
     let c = &ok[0];
     println!("selecting: {:?}", c.title);
-    let (stream, bytes, new) = app.subs.plex_select_fetch(&app, &conn, &d.item, &d, c).await.expect("select+fetch");
+    let (stream, bytes, new) = app
+        .subs
+        .plex_select_fetch(&app, &conn, &d.item, &d, c)
+        .await
+        .expect("select+fetch");
     println!("stream {} new={new} ({} bytes)", stream.id, bytes.len());
     let (text, format) = files::prepare(&bytes, Some("eng")).expect("valid subtitle");
     assert_eq!(format, files::Format::Srt);
-    println!("duration {:?}, last cue {:?}", d.item.duration_ms, matching::last_cue_end_ms(&text));
+    println!(
+        "duration {:?}, last cue {:?}",
+        d.item.duration_ms,
+        matching::last_cue_end_ms(&text)
+    );
     matching::check_duration(&text, d.item.duration_ms).expect("duration check");
     let p = files::build_path(
         &data.path().join("Criminal Minds - S04E07.mkv"),
