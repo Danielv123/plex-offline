@@ -636,3 +636,124 @@ fn web_image_cache_is_pruned_lru() {
     left.sort();
     assert_eq!(left, ["6.img", "7.img", "8.img", "9.img"]);
 }
+
+#[test]
+fn web_maps_plex_errors_to_statuses() {
+    let mk = |status: u16| {
+        anyhow::Error::new(crate::plex::HttpStatusError {
+            status,
+            what: "GET /library/metadata/1".into(),
+            message: None,
+        })
+    };
+    assert_eq!(
+        super::api::upstream_for_test(mk(404)).status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        super::api::upstream_for_test(mk(400)).status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        super::api::upstream_for_test(mk(401)).status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        super::api::upstream_for_test(mk(500)).status,
+        StatusCode::BAD_GATEWAY
+    );
+    let e = super::api::upstream_for_test(mk(404));
+    assert!(!e.message.is_empty());
+}
+
+#[tokio::test]
+async fn web_check_dir_status_port_and_languages() {
+    let (c, d) = ctx();
+    let good = d.path().join("media ok");
+    let (s, v) = send(
+        &c,
+        json_req(
+            "POST",
+            "/api/check-dir",
+            serde_json::json!({ "path": good.to_string_lossy() }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(good.is_dir());
+    let (_, v) = send(
+        &c,
+        json_req(
+            "POST",
+            "/api/check-dir",
+            serde_json::json!({ "path": "relative/dir" }),
+        ),
+    )
+    .await;
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("full path"));
+    // A file where a folder is expected cannot be used.
+    let file = d.path().join("afile");
+    std::fs::write(&file, b"x").unwrap();
+    let (_, v) = send(
+        &c,
+        json_req(
+            "POST",
+            "/api/check-dir",
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        ),
+    )
+    .await;
+    assert_eq!(v["ok"], false, "{v}");
+
+    let (_, st) = send(&c, req("GET", "/api/status").body(Body::empty()).unwrap()).await;
+    assert_eq!(st["port"], PORT);
+    assert!(st["configured_port"].is_number());
+
+    let (s, langs) = send(
+        &c,
+        req("GET", "/api/languages").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let langs = langs.as_array().unwrap();
+    assert!(
+        langs
+            .iter()
+            .any(|l| l["code"] == "eng" && l["code1"] == "en" && l["name"] == "English"),
+        "{langs:?}"
+    );
+}
+
+#[tokio::test]
+async fn web_details_include_queue_position() {
+    let (c, _d) = ctx();
+    let db = &c.app.db;
+    for (rk, prio) in [("a", 10), ("b", 20), ("c", 30)] {
+        db.upsert_item(&item(rk, ItemKind::Movie, None, None))
+            .unwrap();
+        let id = db
+            .enqueue_download(
+                &ItemRef {
+                    server_id: "srv".into(),
+                    rating_key: rk.into(),
+                },
+                prio,
+                None,
+            )
+            .unwrap();
+        let _ = id;
+    }
+    let all = db.downloads().unwrap();
+    let pos = super::api::queue_positions_for_test(&all);
+    let id_of = |rk: &str| all.iter().find(|d| d.rating_key == rk).unwrap().id;
+    assert_eq!(pos[&id_of("a")], 1);
+    assert_eq!(pos[&id_of("c")], 3);
+    let (_, list) = send(
+        &c,
+        req("GET", "/api/downloads").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert!(list[0]["bytes_received"].is_number(), "{list}");
+}

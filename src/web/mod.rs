@@ -266,6 +266,13 @@ async fn guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
             }
         }
     }
+    // Let downloads yield bandwidth while the user browses (cheap; not for the event stream).
+    {
+        let path = req.uri().path();
+        if path.starts_with("/api/") && path != "/api/events" {
+            ctx.app.downloads.ui_activity();
+        }
+    }
     if !safe {
         let marker = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
         if marker != Some(CSRF_VALUE) {

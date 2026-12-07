@@ -8,20 +8,21 @@
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 <header class="topbar">
   <a class="brand" href="#/library"><img src="/icon.svg" alt=""><span>Plex Offline</span></a>
-  <nav class="tabs" id="tabs">
+  <nav class="tabs" id="tabs" aria-label="Main">
     <a href="#/library" data-tab="library">Library</a>
     <a href="#/browse" data-tab="browse">Browse</a>
-    <a href="#/downloads" data-tab="downloads">Downloads <span class="count" id="dl-count"></span></a>
+    <a href="#/downloads" data-tab="downloads">Downloads <span class="count" id="dl-count"></span><span class="count err" id="dl-failed"></span></a>
     <a href="#/settings" data-tab="settings">Settings</a>
   </nav>
   <div class="account" id="account"></div>
 </header>
-<main id="main" class="main"></main>
+<main id="main" class="main" tabindex="-1"></main>
 <footer class="statusbar" id="statusbar"></footer>
 <div id="modal-root"></div>
-<div id="toasts" class="toasts"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body>
 </html>

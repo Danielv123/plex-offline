@@ -260,8 +260,8 @@ pub fn pick_folder(initial: Option<&str>, title: &str) -> anyhow::Result<Option<
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
-        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
     const ERROR_CANCELLED_HR: u32 = 0x8007_04C7;
     struct ComGuard(bool);
@@ -275,13 +275,17 @@ pub fn pick_folder(initial: Option<&str>, title: &str) -> anyhow::Result<Option<
     }
     // SAFETY: standard COM usage on this thread; every interface is released by Drop.
     unsafe {
-        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok());
+        let _com = ComGuard(
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok(),
+        );
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let opts = dlg.GetOptions()?;
         dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
         dlg.SetTitle(&HSTRING::from(title))?;
         if let Some(init) = initial.filter(|p| std::path::Path::new(p).is_dir()) {
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(init), None) {
+            if let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(init), None)
+            {
                 let _ = dlg.SetFolder(&item);
             }
         }

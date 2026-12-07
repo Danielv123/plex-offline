@@ -159,7 +159,10 @@ async fn auth_signin(State(ctx): State<Ctx>, Json(b): Json<SignIn>) -> ApiResult
                     "Wrong email/username or password (add the 2FA code if your account uses one)"
                 },
             ),
-            Some(429) => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts; wait a minute and try again"),
+            Some(429) => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many sign-in attempts; wait a minute and try again",
+            ),
             _ => upstream(e),
         })?;
     adapters::after_sign_in(&ctx.app);
@@ -305,7 +308,14 @@ fn decorate(ctx: &Ctx, sid: &str, entries: Vec<Entry>) -> Vec<Value> {
             let mut v = serde_json::to_value(&e).unwrap_or(Value::Null);
             if let Some(o) = v.as_object_mut() {
                 if let Some(d) = dls.get(&rk) {
-                    o.insert("download".into(), download_brief(d, positions.get(&d.id).copied()));
+                    o.insert(
+                        "download".into(),
+                        download_brief(
+                            d,
+                            positions.get(&d.id).copied(),
+                            ctx.app.downloads.live_progress(d.id),
+                        ),
+                    );
                 }
                 o.insert("downloaded".into(), json!(local.contains(&rk)));
                 if let Some(r) = rules.get(&rk) {
@@ -324,14 +334,25 @@ fn queue_positions(all: &[Download]) -> HashMap<i64, usize> {
         .filter(|d| matches!(d.state, DownloadState::Queued | DownloadState::Downloading))
         .collect();
     active.sort_by_key(|d| (d.state != DownloadState::Downloading, d.priority, d.id));
-    active.iter().enumerate().map(|(i, d)| (d.id, i + 1)).collect()
+    active
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.id, i + 1))
+        .collect()
 }
 
 /// Download fields for browse entries. Uses the model's own serialisation, so new fields
 /// (e.g. live `bytes_received`) show up without changes here.
-fn download_brief(d: &Download, queue_pos: Option<usize>) -> Value {
+fn download_brief(d: &Download, queue_pos: Option<usize>, live: Option<(u64, u64)>) -> Value {
     let mut v = serde_json::to_value(d).unwrap_or_else(|_| json!({}));
     if let Some(o) = v.as_object_mut() {
+        if let Some((received, speed)) = live {
+            o.insert(
+                "bytes_received".into(),
+                json!((received as i64).max(d.bytes_done)),
+            );
+            o.insert("speed_bps".into(), json!(speed));
+        }
         for k in ["etag", "last_modified"] {
             o.remove(k);
         }
@@ -435,7 +456,14 @@ async fn browse_details(
         let dl = ctx.app.db.download_for(&r)?;
         o.insert(
             "download".into(),
-            dl.map(|d| download_brief(&d, positions.get(&d.id).copied())).unwrap_or(Value::Null),
+            dl.map(|d| {
+                download_brief(
+                    &d,
+                    positions.get(&d.id).copied(),
+                    ctx.app.downloads.live_progress(d.id),
+                )
+            })
+            .unwrap_or(Value::Null),
         );
         o.insert(
             "local".into(),
@@ -687,8 +715,32 @@ async fn image_proxy(State(ctx): State<Ctx>, Query(q): Query<ImgQ>) -> Result<Re
         q.w.unwrap_or(300),
         q.h.unwrap_or(450),
     )
-    .await?;
-    Ok(image_response(b))
+    .await;
+    image_or_placeholder(b)
+}
+
+/// 1x1 transparent GIF: missing artwork answers 200 with this (the UI shows its title
+/// placeholder for 1px images) instead of a 404 that browsers log as a console error.
+const PLACEHOLDER_GIF: &[u8] = &[
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+];
+
+fn image_or_placeholder(r: Result<Vec<u8>, ApiError>) -> Result<Response, ApiError> {
+    match r {
+        Ok(b) => Ok(image_response(b)),
+        Err(e) if e.status == StatusCode::BAD_REQUEST => Err(e),
+        Err(_) => Ok((
+            [
+                (header::CONTENT_TYPE, "image/gif"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::HeaderName::from_static("x-placeholder"), "1"),
+            ],
+            Body::from(PLACEHOLDER_GIF),
+        )
+            .into_response()),
+    }
 }
 
 async fn local_thumb(
@@ -720,8 +772,7 @@ async fn local_thumb(
         ),
         None => (format!("/library/metadata/{rk}/thumb"), 300, 450),
     };
-    let b = cached_image(&ctx, &sid, &path, w, h).await?;
-    Ok(image_response(b))
+    image_or_placeholder(cached_image(&ctx, &sid, &path, w, h).await)
 }
 
 /// Warm the image cache for an item (and its show) so the offline library has artwork.
@@ -957,19 +1008,26 @@ async fn library(State(ctx): State<Ctx>) -> ApiResult {
 async fn downloads_list(State(ctx): State<Ctx>) -> ApiResult {
     let db = ctx.app.db.clone();
     let live = ctx.live.clone();
+    let app = ctx.app.clone();
     let v = blocking(move || {
         let dls = db.downloads()?;
         let mut out = Vec::with_capacity(dls.len());
         for d in dls {
             let item = db.item(&ItemRef { server_id: d.server_id.clone(), rating_key: d.rating_key.clone() })?;
-            let speed = if d.state == DownloadState::Downloading { live.speed(d.id) } else { 0 };
+            let lp = if d.state == DownloadState::Downloading { app.downloads.live_progress(d.id) } else { None };
+            let speed = match lp {
+                Some((_, s)) if s > 0 => s,
+                _ if d.state == DownloadState::Downloading => live.speed(d.id),
+                _ => 0,
+            };
+            let received = lp.map(|(r, _)| r as i64).unwrap_or(d.bytes_done).max(d.bytes_done);
             let total = d.bytes_total.or(item.as_ref().and_then(|i| i.part_size));
             let eta = match (total, speed) {
-                (Some(t), s) if s > 0 && t > d.bytes_done => Some((t - d.bytes_done) as u64 / s),
+                (Some(t), s) if s > 0 && t > received => Some((t - received) as u64 / s),
                 _ => None,
             };
             let progress = match total {
-                Some(t) if t > 0 => (d.bytes_done as f64 / t as f64).min(1.0),
+                Some(t) if t > 0 => (received as f64 / t as f64).min(1.0),
                 _ => 0.0,
             };
             out.push(json!({
@@ -979,6 +1037,7 @@ async fn downloads_list(State(ctx): State<Ctx>) -> ApiResult {
                 "state": d.state,
                 "priority": d.priority,
                 "bytes_done": d.bytes_done,
+                "bytes_received": received,
                 "bytes_total": total,
                 "progress": progress,
                 "speed_bps": speed,
@@ -1424,7 +1483,11 @@ async fn subs_get(State(ctx): State<Ctx>, Path((sid, rk)): Path<(String, String)
     // Items not on disk: ask the server (cached for a while) so the dialog can show what
     // exists there; falls back to offline data with `online_error`.
     let local = app.db.item(&r)?.is_some_and(|i| i.local_path.is_some());
-    let online = if local { None } else { Some(app.subs.status_online(&app, &r).await?) };
+    let online = if local {
+        None
+    } else {
+        Some(app.subs.status_online(&app, &r).await?)
+    };
     let v = blocking(move || {
         let st = match online {
             Some(st) => st,
@@ -1690,14 +1753,19 @@ async fn onboarding_ondeck(State(ctx): State<Ctx>) -> ApiResult {
     let rules = app.db.rules()?;
     let mut created = Vec::new();
     for s in app.db.servers()?.into_iter().filter(|s| s.owned) {
-        if rules.iter().any(|r| r.server_id == s.id && r.kind == RuleKind::OnDeck) {
+        if rules
+            .iter()
+            .any(|r| r.server_id == s.id && r.kind == RuleKind::OnDeck)
+        {
             continue;
         }
         let id = app.db.save_rule(&ondeck_rule(&s))?;
         created.push(id);
     }
     if created.is_empty() && !app.db.servers()?.iter().any(|s| s.owned) {
-        return Err(ApiError::bad("no owned server found (sign in and refresh servers first)"));
+        return Err(ApiError::bad(
+            "no owned server found (sign in and refresh servers first)",
+        ));
     }
     app.sync.trigger();
     Ok(Json(json!({ "ok": true, "created": created })))
@@ -1739,14 +1807,20 @@ async fn onboarding_preview(State(ctx): State<Ctx>) -> ApiResult {
 }
 
 /// Items a rule would add to the queue now (not yet downloaded or queued).
-async fn preview_items(app: &std::sync::Arc<crate::app::App>, rule: &Rule) -> anyhow::Result<Vec<Value>> {
+async fn preview_items(
+    app: &std::sync::Arc<crate::app::App>,
+    rule: &Rule,
+) -> anyhow::Result<Vec<Value>> {
     let planned = tokio::time::timeout(Duration::from_secs(40), app.sync.preview_rule(app, rule))
         .await
         .map_err(|_| anyhow::anyhow!("timed out"))??;
     let dls = app.db.downloads()?;
     let mut out = Vec::new();
     for p in planned {
-        let local = app.db.item(&p.item_ref)?.is_some_and(|i| i.local_path.is_some());
+        let local = app
+            .db
+            .item(&p.item_ref)?
+            .is_some_and(|i| i.local_path.is_some());
         let queued = dls.iter().any(|d| {
             d.server_id == p.item_ref.server_id
                 && d.rating_key == p.item_ref.rating_key
@@ -2047,4 +2121,14 @@ async fn events(State(ctx): State<Ctx>) -> impl IntoResponse {
         }
     };
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+#[cfg(test)]
+pub fn upstream_for_test(e: anyhow::Error) -> ApiError {
+    upstream(e)
+}
+
+#[cfg(test)]
+pub fn queue_positions_for_test(all: &[Download]) -> HashMap<i64, usize> {
+    queue_positions(all)
 }
