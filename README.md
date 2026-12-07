@@ -23,6 +23,8 @@ It's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothin
   - Changes made on other Plex apps are pulled in.
   - Conflicts are settled by whichever change is newer.
 - **Built-in player (mpv).** Hardware decoding, all subtitle formats, your preferred audio and subtitle languages, resume where you left off, and auto-play of the next episode. It can also stream anything that isn't downloaded.
+- **Safe with your files and your server.** The app never overwrites a file it didn't create. It never deletes another item's file. It never attaches a wrong subtitle to your Plex server. It tracks any change it makes on the server and undoes it, retrying until the undo is confirmed.
+- **Works offline and on flaky links.** If the media drive (a NAS or USB disk) isn't connected yet at startup, the app waits for it instead of treating your files as deleted. Temporary server errors are retried with backoff. While you browse the UI, downloads briefly give it some bandwidth.
 - **Tray app with a web UI.** You can:
   - browse your servers;
   - manage the download queue (reorder, pause, retry);
@@ -78,5 +80,7 @@ cargo test                                                         # unit + mock
 ```
 
 Live tests against a real Plex account are marked `#[ignore]`. They read credentials from `dev-secrets/plex.env`, which git ignores.
+
+`tools\chaos\` holds an end-to-end reliability harness: a fake Plex server that injects faults, plus repeated hard kills of the real exe. See its README.
 
 See `ARCHITECTURE.md` for the design.
