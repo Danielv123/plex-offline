@@ -70,6 +70,7 @@ impl Plex {
     }
 
     /// Fetch the watchlist now, bypassing the list cache (guid resolutions stay cached).
+    #[allow(dead_code)]
     pub async fn watchlist_refresh(&self, conn: &ServerConn) -> Result<Vec<Entry>> {
         self.watchlist_fetcher(conn)?.run().await
     }

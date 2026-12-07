@@ -92,11 +92,13 @@ impl Player {
     /// Stream an item from its Plex server (original file, no transcoding), even if downloaded.
     /// Upserts the item's metadata into the db (without local_path) so progress sync works.
     /// Resumes from the newer of local / remote watch state. Blocking like `play`.
+    #[allow(dead_code)]
     pub fn stream(&self, app: &Arc<App>, r: &ItemRef, from_start: bool) -> Result<()> {
         self.play_with(app, r, from_start, Mode::Stream, &[])
     }
 
     /// True if libmpv can be loaded.
+    #[allow(dead_code)]
     pub fn available(&self, app: &App) -> bool {
         self.lib(&app.paths).is_ok()
     }
@@ -127,10 +129,12 @@ impl Player {
         self.stop();
     }
 
+    #[allow(dead_code)]
     pub fn toggle_pause(&self) -> Result<()> {
         self.active()?.mpv.command(&["cycle", "pause"])
     }
 
+    #[allow(dead_code)]
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         self.active()?
             .mpv
@@ -138,12 +142,14 @@ impl Player {
     }
 
     /// Seek to an absolute position.
+    #[allow(dead_code)]
     pub fn seek_to(&self, position_ms: i64) -> Result<()> {
         let secs = format!("{:.3}", position_ms.max(0) as f64 / 1000.0);
         self.active()?.mpv.command(&["seek", &secs, "absolute"])
     }
 
     /// Seek relative to the current position (negative = back).
+    #[allow(dead_code)]
     pub fn seek_by(&self, delta_ms: i64) -> Result<()> {
         let secs = format!("{:.3}", delta_ms as f64 / 1000.0);
         self.active()?.mpv.command(&["seek", &secs, "relative"])
@@ -324,6 +330,7 @@ impl Player {
 enum Mode {
     /// Local file if downloaded, else stream.
     Auto,
+    #[allow(dead_code)]
     Stream,
 }
 
@@ -453,6 +460,7 @@ fn stream_request_parts(
 }
 
 /// Download libmpv into `paths.lib_dir()` (see `Player::install_libmpv`).
+#[allow(dead_code)]
 pub async fn install_libmpv(app: &Arc<App>) -> Result<PathBuf> {
     app.player.install_libmpv(app).await
 }

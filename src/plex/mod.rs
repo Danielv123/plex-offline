@@ -178,7 +178,9 @@ pub struct SubtitleCandidate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
+    #[allow(dead_code)]
     Playing,
+    #[allow(dead_code)]
     Paused,
     Stopped,
 }

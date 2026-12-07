@@ -397,6 +397,7 @@ impl Found {
     }
 }
 
+#[allow(dead_code)]
 pub fn parse_search(json: &str) -> Result<Vec<Found>> {
     let body: SearchResp = serde_json::from_str(json)?;
     Ok(body

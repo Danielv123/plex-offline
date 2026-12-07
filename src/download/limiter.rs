@@ -77,6 +77,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl RateLimiter {
+    #[allow(dead_code)]
     pub fn new(rate_bps: u64) -> Self {
         let l = Self::default();
         l.set_rate(rate_bps);
@@ -123,6 +124,7 @@ impl RateLimiter {
     }
 
     /// Duty cycle for yielding: at most `max` per `period`.
+    #[allow(dead_code)]
     pub fn set_yield_budget(&self, max: Duration, period: Duration) {
         let mut y = lock(&self.yld);
         y.max = max;

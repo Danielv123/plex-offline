@@ -427,6 +427,7 @@ impl DownloadManager {
     }
 
     /// Base URL currently used for byte transfers from a server, with its benchmark (bytes/s).
+    #[allow(dead_code)]
     pub fn route_for(&self, server_id: &str) -> Option<(String, u64)> {
         lock(&self.inner.routes)
             .get(server_id)
@@ -503,6 +504,7 @@ impl DownloadManager {
     }
 
     /// Set a raw priority (lower = earlier).
+    #[allow(dead_code)]
     pub fn set_priority(&self, app: &Arc<App>, id: i64, priority: i64) -> Result<()> {
         app.db.set_download_priority(id, priority)?;
         emit_state_id(app, id);
@@ -745,6 +747,7 @@ impl DownloadManager {
     }
 
     /// Ids of downloads with a transfer in flight.
+    #[allow(dead_code)]
     pub fn active_ids(&self) -> Vec<i64> {
         lock(&self.inner.running).keys().copied().collect()
     }

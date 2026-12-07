@@ -809,6 +809,7 @@ pub fn is_transient_lock(e: &std::io::Error) -> bool {
 
 /// Atomic rename (std::fs::rename replaces the target via MoveFileEx REPLACE_EXISTING),
 /// retried a few times while another process briefly holds the file.
+#[allow(dead_code)]
 pub async fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut attempt = 0u32;
     loop {

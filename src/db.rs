@@ -128,6 +128,7 @@ impl Db {
         Self::init(conn)
     }
 
+    #[allow(dead_code)]
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -249,6 +250,7 @@ impl Db {
     pub fn server(&self, id: &str) -> Result<Option<ServerInfo>> {
         Ok(self.servers()?.into_iter().find(|s| s.id == id))
     }
+    #[allow(dead_code)]
     pub fn delete_server(&self, id: &str) -> Result<()> {
         self.with(|c| {
             c.execute("DELETE FROM servers WHERE id=?1", [id])

@@ -305,6 +305,7 @@ impl ServerConn {
 
     /// GET a server path with optional Range header (start byte). Returns the raw response
     /// (status 200 or 206) so the caller can stream it.
+    #[allow(dead_code)]
     pub async fn get_stream(
         &self,
         path: &str,
@@ -419,6 +420,7 @@ impl ServerConn {
 
     /// Select a search result so the server downloads it, then return the new external
     /// stream (with `key`) so it can be downloaded with `get_bytes`.
+    #[allow(dead_code)]
     pub async fn select_subtitle(
         &self,
         rating_key: &str,

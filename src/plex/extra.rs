@@ -20,6 +20,7 @@ async fn conn_send(c: &ServerConn, rb: reqwest::RequestBuilder, what: String) ->
 }
 
 /// `/library/parts/249392/1575855587/file.mkv` -> 249392
+#[allow(dead_code)]
 pub fn part_id_from_key(part_key: &str) -> Option<i64> {
     part_key
         .strip_prefix("/library/parts/")?

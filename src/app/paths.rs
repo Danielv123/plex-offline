@@ -30,6 +30,7 @@ impl Paths {
         Paths { data_dir, exe_dir }
     }
 
+    #[allow(dead_code)]
     pub fn for_dir(data_dir: PathBuf) -> Paths {
         Paths {
             exe_dir: data_dir.clone(),

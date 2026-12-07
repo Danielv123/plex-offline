@@ -850,6 +850,7 @@ impl SubtitleService {
     }
 
     /// Retry all unfinished wants (pending and not_found) of all local items. Returns how many.
+    #[allow(dead_code)]
     pub fn retry_all(&self, app: &Arc<App>) -> Result<usize> {
         let mut n = 0;
         for item in app.db.local_items()? {

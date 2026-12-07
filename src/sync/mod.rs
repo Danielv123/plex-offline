@@ -320,6 +320,7 @@ impl SyncService {
     }
 
     /// Effective watch state for display: local merged with the last known remote state.
+    #[allow(dead_code)]
     pub fn effective_watch(&self, app: &App, r: &ItemRef) -> Option<WatchState> {
         let local = app.db.watch_state(r).ok().flatten();
         let remote = self.remote_watch(r);

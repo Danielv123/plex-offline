@@ -187,8 +187,10 @@ fn cstring(s: &str) -> Result<CString> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
+    #[allow(dead_code)]
     String,
     Flag,
+    #[allow(dead_code)]
     Int64,
     Double,
 }
@@ -375,6 +377,7 @@ impl Mpv {
         (r >= 0).then_some(v)
     }
 
+    #[allow(dead_code)]
     pub fn get_flag(&self, name: &str) -> Option<bool> {
         let n = cstring(name).ok()?;
         let mut v: c_int = 0;
