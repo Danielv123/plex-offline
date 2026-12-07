@@ -149,6 +149,13 @@ pub fn run(app: Arc<App>, rt: tokio::runtime::Handle, ui_url: String) -> anyhow:
                         if with_guid {
                             set_notify_target(t.window_handle() as isize, guid);
                         }
+                        // Set the real tooltip right away (Windows records the first one).
+                        let speed = crate::web::live().map(|l| l.total_speed()).unwrap_or(0);
+                        let tip = adapters::tray_status(&app, speed);
+                        if !set_tip(&t, &tip) {
+                            tracing::warn!("setting the tray tooltip failed");
+                        }
+                        last_tip = tip;
                         tray = Some(t);
                     }
                     Err(e) => {
@@ -161,7 +168,7 @@ pub fn run(app: Arc<App>, rt: tokio::runtime::Handle, ui_url: String) -> anyhow:
                     let speed = crate::web::live().map(|l| l.total_speed()).unwrap_or(0);
                     let tip = adapters::tray_status(&app, speed);
                     if tip != last_tip {
-                        let _ = t.set_tooltip(Some(&tip));
+                        set_tip(t, &tip);
                         last_tip = tip;
                     }
                 }
@@ -255,6 +262,31 @@ fn to_wide_fixed<const N: usize>(s: &str) -> [u16; N] {
         out[i] = c;
     }
     out
+}
+
+/// Update the tray tooltip. tray-icon's `set_tooltip` addresses the icon by hWnd+uID, which
+/// Windows rejects for icons registered with a GUID, so do it by GUID when we have one.
+fn set_tip(t: &tray_icon::TrayIcon, tip: &str) -> bool {
+    #[cfg(windows)]
+    if let Some((hwnd, guid)) = *NOTIFY_TARGET.lock().unwrap() {
+        use windows_sys::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_GUID, NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW,
+        };
+        // SAFETY: zero-initialised POD struct with valid values; hwnd belongs to the live icon.
+        let ok = unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd as _;
+            nid.uFlags = NIF_TIP | NIF_GUID;
+            nid.guidItem = windows_sys::core::GUID::from_u128(guid);
+            nid.szTip = to_wide_fixed::<128>(tip);
+            Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+        };
+        // Keep tray-icon's own copy in sync too (ignore its NIM_MODIFY result).
+        let _ = t.set_tooltip(Some(tip));
+        return ok;
+    }
+    t.set_tooltip(Some(tip)).is_ok()
 }
 
 /// Show a notification balloon on the tray icon. Returns false when there is no tray icon.

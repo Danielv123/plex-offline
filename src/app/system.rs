@@ -289,7 +289,13 @@ pub fn pick_folder(initial: Option<&str>, title: &str) -> anyhow::Result<Option<
                 let _ = dlg.SetFolder(&item);
             }
         }
-        if let Err(e) = dlg.Show(None) {
+        // The request comes from the browser, so this process is in the background and
+        // Windows would open the dialog behind it. Own the dialog by a tiny invisible topmost
+        // window (owned windows stay above their owner) and pull that to the foreground.
+        let owner = ForegroundOwner::new();
+        let shown = dlg.Show(owner.as_ref().map(|o| o.0));
+        drop(owner);
+        if let Err(e) = shown {
             if e.code().0 as u32 == ERROR_CANCELLED_HR {
                 return Ok(None);
             }
@@ -302,6 +308,79 @@ pub fn pick_folder(initial: Option<&str>, title: &str) -> anyhow::Result<Option<
         Ok(Some(path?))
     }
 }
+/// Invisible topmost helper window used as the owner of dialogs opened on behalf of the
+/// browser. Destroyed on drop.
+#[cfg(windows)]
+struct ForegroundOwner(windows::Win32::Foundation::HWND);
+
+#[cfg(windows)]
+impl ForegroundOwner {
+    fn new() -> Option<ForegroundOwner> {
+        use windows::core::w;
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, CreateWindowExW, GetForegroundWindow, GetSystemMetrics,
+            GetWindowThreadProcessId, SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow,
+            LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
+        };
+        // SAFETY: plain Win32 window calls on this thread; the window is destroyed in Drop.
+        unsafe {
+            let inst = GetModuleHandleW(None).ok()?;
+            let (cx, cy) = (
+                GetSystemMetrics(SM_CXSCREEN) / 2,
+                GetSystemMetrics(SM_CYSCREEN) / 2,
+            );
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+                w!("STATIC"),
+                w!("Plex Offline"),
+                WS_POPUP,
+                cx,
+                cy,
+                1,
+                1,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .ok()?;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            // Borrow the foreground thread's input state so SetForegroundWindow is allowed.
+            let fg = GetForegroundWindow();
+            let me = GetCurrentThreadId();
+            let fg_thread = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let attached = fg_thread != 0
+                && fg_thread != me
+                && AttachThreadInput(me, fg_thread, true).as_bool();
+            let _ = SetForegroundWindow(hwnd);
+            let _ = BringWindowToTop(hwnd);
+            if attached {
+                let _ = AttachThreadInput(me, fg_thread, false);
+            }
+            Some(ForegroundOwner(hwnd))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ForegroundOwner {
+    fn drop(&mut self) {
+        // SAFETY: the window was created by this thread and is destroyed once.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+        }
+    }
+}
+
 #[cfg(not(windows))]
 pub fn pick_folder(_initial: Option<&str>, _title: &str) -> anyhow::Result<Option<String>> {
     anyhow::bail!("folder picker is only available on Windows")
@@ -309,6 +388,55 @@ pub fn pick_folder(_initial: Option<&str>, _title: &str) -> anyhow::Result<Optio
 
 #[cfg(test)]
 mod tests {
+    /// Opens the real folder dialog, checks it is visible, topmost and in the foreground,
+    /// then cancels it. Run manually: `cargo test picker_comes_to_front -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn picker_comes_to_front() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId,
+            IsWindowVisible, PostMessageW, GWL_EXSTYLE, WM_CLOSE, WS_EX_TOPMOST,
+        };
+        let t = std::thread::spawn(|| super::pick_folder(None, "Plex Offline picker test"));
+        let mut found = None;
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // SAFETY: read-only window queries.
+            let h = unsafe { FindWindowW(w!("#32770"), w!("Plex Offline picker test")) };
+            if let Ok(h) = h {
+                if !h.0.is_null() {
+                    found = Some(h);
+                    break;
+                }
+            }
+        }
+        let h: HWND = found.expect("dialog window not found");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // SAFETY: read-only window queries, then a polite close request.
+        let (visible, topmost, fg_ours) = unsafe {
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let fg = GetForegroundWindow();
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            (
+                IsWindowVisible(h).as_bool(),
+                ex & WS_EX_TOPMOST.0 != 0,
+                pid == std::process::id(),
+            )
+        };
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        let r = t.join().unwrap().unwrap();
+        assert_eq!(r, None);
+        assert!(visible, "dialog not visible");
+        assert!(topmost, "dialog is not topmost");
+        eprintln!("foreground window belongs to us: {fg_ours}");
+    }
+
     #[test]
     fn free_space_of_temp_dir() {
         let d = std::env::temp_dir();

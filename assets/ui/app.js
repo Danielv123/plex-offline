@@ -91,6 +91,12 @@ function act(fn, okMsg) {
   };
 }
 
+/** Poster for shows/seasons: server-side fallbacks (art, first episode) when there is no thumb. */
+function posterUrl(sid, e, w, hgt) {
+  if (e.thumb || !(e.kind === 'show' || e.kind === 'season')) return imgUrl(sid, e.thumb, w, hgt);
+  return '/api/poster/' + enc(sid) + '/' + enc(e.rating_key) + '?w=' + w + '&h=' + hgt;
+}
+
 function imgUrl(sid, path, w, hgt) {
   if (!path) return null;
   return '/api/img?sid=' + enc(sid) + '&path=' + enc(path) + '&w=' + w + '&h=' + hgt;
@@ -168,8 +174,9 @@ async function render(soft = false) {
   S.view = view;
   renderAccount();
   for (const a of document.querySelectorAll('#tabs a')) {
-    a.classList.toggle('active', a.dataset.tab === view);
-    if (a.dataset.tab === view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    const tab = view === 'help' ? 'settings' : view;
+    a.classList.toggle('active', a.dataset.tab === tab);
+    if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
   const main = $('#main');
   if (!soft) clear(main).appendChild(loading());
@@ -181,6 +188,7 @@ async function render(soft = false) {
       case 'browse': await viewBrowse(target, parts.slice(1), params, isCurrent); break;
       case 'downloads': await viewDownloads(target); break;
       case 'settings': await viewSettings(target); break;
+      case 'help': await viewHelp(target); break;
       case 'signin': await viewSignin(target, isCurrent); break;
       default: target.appendChild(h('div', { class: 'empty' }, h('h2', null, 'Not found')));
     }
@@ -565,10 +573,10 @@ function entryTile(sid, e) {
   let badge = null, badgeTitle = null;
   if (e.downloaded) { badge = '↓ offline'; badgeTitle = 'Downloaded to this PC'; }
   else if (e.download) { badge = dlLabel(e.download); badgeTitle = e.download.error || badge; }
-  else if (unwatched) { badge = String(unwatched); badgeTitle = unwatched + ' unwatched'; }
+  else if (unwatched) { badge = unwatched + ' unwatched'; badgeTitle = plural(unwatched, 'unwatched episode'); }
   const title = e.kind === 'episode' ? (e.show_title || e.title) : e.title;
   const subtitle = e.kind === 'episode' ? epCode(e) + ' · ' + e.title : [e.year, e.kind === 'show' && e.leaf_count ? plural(e.leaf_count, 'episode') : null].filter(Boolean).join(' · ');
-  const pst = poster(imgUrl(sid, e.thumb, wide ? 400 : 300, wide ? 225 : 450), title, { wide, badge, badgeTitle, watched, progress: prog });
+  const pst = poster(posterUrl(sid, e, wide ? 400 : 300, wide ? 225 : 450), title, { wide, badge, badgeTitle, watched, progress: prog });
   if (e.download) pst.querySelector('.badge').setAttribute('data-dl-tag', e.download.id);
   const link = h('a', { class: 'tile-link', href: entryHref(sid, e) }, pst,
     h('div', { class: 't', title }, title),
@@ -706,7 +714,7 @@ async function browseShow(body, sid, showRk, focusSeasonRk) {
   const nInput = h('input', { type: 'number', min: 1, max: 100, value: rule ? rule.keep_unwatched : 3 });
   const n = () => Math.min(100, Math.max(1, parseInt(nInput.value, 10) || 3));
   const nextNew = () => unwatched.slice(0, n()).filter(pendingDl);
-  const showThumb = head.thumb || '/library/metadata/' + showRk + '/thumb';
+  const showPoster = head.thumb ? imgUrl(sid, head.thumb, 300, 450) : '/api/poster/' + enc(sid) + '/' + enc(showRk) + '?w=300&h=450';
 
   const dlOnce = h('button', { class: 'btn primary', onclick: act(async () => {
     const list = nextNew();
@@ -737,7 +745,7 @@ async function browseShow(body, sid, showRk, focusSeasonRk) {
   const totalSize = sumSize(episodes);
 
   body.appendChild(h('div', { class: 'hero' },
-    poster(imgUrl(sid, showThumb, 300, 450), title),
+    poster(showPoster, title),
     h('div', { class: 'info' },
       h('h1', null, title),
       h('div', { class: 'meta' }, [head.year, plural(seasons.length, 'season'), plural(episodes.length, 'episode'), unwatched.length + ' unwatched', totalSize ? fmtBytes(totalSize) + ' in total' : null]
@@ -1295,6 +1303,10 @@ async function viewSettings(root) {
   root.appendChild(h('h1', null, 'Settings'));
   root.appendChild(h('div', { class: 'card' }, form));
   root.appendChild(saveBar);
+  root.appendChild(h('h2', null, 'Help'));
+  root.appendChild(h('div', { class: 'card row spread' },
+    h('div', null, 'How rules, resume and the player work, keyboard shortcuts, and where files are stored.'),
+    h('a', { class: 'btn', href: '#/help' }, 'Help & about')));
   root.appendChild(h('h2', null, 'Account'));
   root.appendChild(h('div', { class: 'card row spread' },
     h('div', null, S.auth && S.auth.signed_in ? 'Signed in' + (S.auth.account ? ' as ' + S.auth.account.username : '') : 'Not signed in',
@@ -1602,6 +1614,15 @@ async function viewLibrary(root, parts, isCurrent) {
     root.appendChild(h('div', { class: 'grid wide' }, upNext.slice(0, 12).map((i) => playTile(i, 'Play'))));
   }
 
+  // Recently downloaded (not already shown above).
+  const shown = new Set(inProgress.slice(0, 12).concat(upNext.slice(0, 12)).map((i) => i.server_id + ':' + i.rating_key));
+  const recent = all.filter((i) => i.file_exists && !shown.has(i.server_id + ':' + i.rating_key))
+    .sort((a, b) => (b.added_at || 0) - (a.added_at || 0)).slice(0, 12);
+  if (recent.length) {
+    root.appendChild(h('h2', null, 'Recently downloaded'));
+    root.appendChild(h('div', { class: 'grid wide' }, recent.map((i) => playTile(i, i.view_offset_ms > 10000 && !i.watched ? 'Resume ' + fmtClock(i.view_offset_ms) : (i.watched ? 'Play again' : 'Play')))));
+  }
+
   // Filter + sort for the full library.
   const prefs = JSON.parse(localStorage.getItem('libView') || '{}');
   const q = h('input', { type: 'search', placeholder: 'Filter library', 'aria-label': 'Filter library', value: prefs.q || '' });
@@ -1629,7 +1650,7 @@ async function viewLibrary(root, parts, isCurrent) {
     if (shows.length) {
       grids.appendChild(h('h2', null, 'TV shows'));
       grids.appendChild(h('div', { class: 'grid' }, shows.map(({ s }) => h('a', { class: 'tile', href: '#/library/show/' + enc(s.server_id) + '/' + enc(s.show_rating_key) },
-        poster(localThumb(s.server_id, s.show_rating_key), s.title, { badge: s.unwatched_count ? String(s.unwatched_count) : null, badgeTitle: s.unwatched_count + ' unwatched', watched: !s.unwatched_count }),
+        poster(localThumb(s.server_id, s.show_rating_key), s.title, { badge: s.unwatched_count ? s.unwatched_count + ' unwatched' : null, badgeTitle: plural(s.unwatched_count, 'unwatched episode') + ' on this PC', watched: !s.unwatched_count }),
         h('div', { class: 't', title: s.title }, s.title),
         h('div', { class: 's' }, plural(s.episode_count, 'episode') + ' · ' + fmtBytes(s.size_bytes))))));
     }
@@ -1704,6 +1725,50 @@ async function onHashChange() {
   clearTimeout(pinTimer);
   render();
   window.scrollTo(0, 0);
+}
+
+/** Help & about (Settings → Help). */
+async function viewHelp(root) {
+  const st = S.status || await api('/api/status').catch(() => ({}));
+  const sep = (st.data_dir || '').includes('/') ? '/' : '\\';
+  const code = (t) => h('code', null, t);
+  const keys = [
+    ['Space', 'Pause / play'], ['← / →', 'Seek 5 seconds back / forward'], ['↓ / ↑', 'Seek 1 minute back / forward'],
+    ['j', 'Next subtitle track'], ['#', 'Next audio track'], ['f', 'Fullscreen on/off'], ['m', 'Mute'],
+    ['9 / 0', 'Volume down / up'], ['q', 'Quit and remember the position'],
+  ];
+  const section = (title, ...body) => h('section', { class: 'card help-card' }, h('h2', null, title), ...body);
+  root.append(
+    h('a', { class: 'back', href: '#/settings' }, '← Settings'),
+    h('h1', null, 'Help & about'),
+    h('p', { class: 'muted' }, 'Plex Offline ' + (st.version ? 'v' + st.version : '') + ' keeps movies and episodes from your Plex servers on this PC so you can watch them without a connection.'),
+    section('Downloading',
+      h('ul', null,
+        h('li', null, h('b', null, 'Download once: '), 'pick a movie, an episode, a season or the next N episodes of a show under Browse.'),
+        h('li', null, h('b', null, 'Rules (“Keep updated”): '), 'a show rule always keeps the next N unwatched episodes downloaded, strictly in episode order. When you watch one, the next is fetched. A Continue Watching rule does this for every show in your Plex Continue Watching list; a Watchlist rule for your Plex watchlist.'),
+        h('li', null, h('b', null, 'Cleanup: '), 'a rule can also delete the episodes it downloaded once they are watched, after a number of hours (off by default; set it per rule on the Downloads page).'),
+        h('li', null, h('b', null, 'Interrupted downloads '), 'resume where they stopped, also after a restart or a lost connection. Downloads pause when the disk gets too full (see Settings).'))),
+    section('Watching and resume',
+      h('ul', null,
+        h('li', null, 'Press ▶ Play or Resume in the Library. The built-in player remembers where you stopped; quitting with ', code('q'), ' saves the position.'),
+        h('li', null, 'Watch progress and “watched” marks sync both ways with Plex. Offline changes are uploaded when the server is reachable again.'),
+        h('li', null, 'An item counts as watched when you pass the watched threshold (Settings, default 90%).'),
+        h('li', null, 'Items that are not downloaded can be streamed from Browse while the server is online.'))),
+    section('Player keyboard shortcuts',
+      h('table', { class: 'keys' }, h('tbody', null, keys.map(([k, d]) => h('tr', null, h('td', null, h('kbd', null, k)), h('td', null, d)))))),
+    section('Subtitles',
+      h('p', null, 'Subtitles in your preferred languages are fetched automatically (from your Plex server, optionally OpenSubtitles) when a download finishes. Use “Subtitles…” on any item to choose languages ahead of time, search manually or import a file. In the player, ', code('j'), ' switches subtitle tracks.')),
+    section('Files and folders',
+      h('ul', null,
+        h('li', null, h('b', null, 'Media: '), code(st.media_dir || '?'), ' ', h('button', { class: 'btn small', onclick: act(() => post('/api/open-media-folder')) }, 'Open')),
+        h('li', null, h('b', null, 'App data (database, settings, artwork cache): '), code(st.data_dir || '?')),
+        h('li', null, h('b', null, 'Logs: '), code((st.data_dir || '?') + sep + 'logs'), ' ', h('button', { class: 'btn small', onclick: act(() => post('/api/open-log-folder')) }, 'Open'), ' (kept for 7 days)'),
+        h('li', null, h('b', null, 'Portable mode: '), 'put a folder named ', code('data'), ' (or an empty file ', code('portable.txt'), ') next to plex-offline.exe and everything is stored there, so the app runs from a USB drive. Otherwise data lives in ', code('%LOCALAPPDATA%\\PlexOffline'), '.'))),
+    section('Troubleshooting',
+      h('ul', null,
+        h('li', null, 'The status bar at the bottom shows server connectivity, sync and downloads. Failed downloads retry automatically; use Retry on the Downloads page to try immediately.'),
+        h('li', null, 'For bug reports use Settings → Copy diagnostics (no passwords or tokens are included).'),
+        h('li', null, 'This page is served only to this PC (127.0.0.1). The tray icon has the same main actions.'))));
 }
 
 // ---------------- boot ----------------

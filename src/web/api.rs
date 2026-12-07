@@ -46,6 +46,7 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/servers/{sid}/watchlist", get(browse_watchlist))
         // images
         .route("/api/img", get(image_proxy))
+        .route("/api/poster/{sid}/{rk}", get(poster))
         .route("/api/local-thumb/{sid}/{rk}", get(local_thumb))
         // offline library
         .route("/api/library", get(library))
@@ -754,25 +755,106 @@ async fn local_thumb(
             return Ok(image_response(b));
         }
     }
-    // Fall back to the (cached) transcoded thumb. Unknown items are assumed to be shows/seasons.
-    let (path, w, h) = match &item {
-        Some(i) if i.kind == ItemKind::Episode => (
-            i.thumb
+    match &item {
+        Some(i) => {
+            let (w, h) = if i.kind == ItemKind::Episode {
+                (400, 225)
+            } else {
+                (300, 450)
+            };
+            let path = i
+                .thumb
                 .clone()
-                .unwrap_or_else(|| format!("/library/metadata/{rk}/thumb")),
-            400,
-            225,
-        ),
-        Some(i) => (
-            i.thumb
-                .clone()
-                .unwrap_or_else(|| format!("/library/metadata/{rk}/thumb")),
-            300,
-            450,
-        ),
-        None => (format!("/library/metadata/{rk}/thumb"), 300, 450),
+                .unwrap_or_else(|| format!("/library/metadata/{rk}/thumb"));
+            image_or_placeholder(cached_image(&ctx, &sid, &path, w, h).await)
+        }
+        // Not an item of its own: a show (or season). Use its poster with fallbacks, else
+        // the first downloaded episode's thumbnail (works offline).
+        None => {
+            if let Ok(b) = poster_image(&ctx, &sid, &rk, 300, 450).await {
+                return Ok(image_response(b));
+            }
+            let thumb: Option<String> = ctx
+                .app
+                .db
+                .with(|c| {
+                    use rusqlite::OptionalExtension;
+                    c.query_row(
+                        "SELECT local_thumb FROM items WHERE server_id=?1 AND show_rating_key=?2 \
+                         AND local_thumb IS NOT NULL ORDER BY season_index, episode_index LIMIT 1",
+                        [&sid, &rk],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                })
+                .unwrap_or(None);
+            if let Some(p) = thumb {
+                if let Ok(b) = tokio::fs::read(&p).await {
+                    return Ok(image_response(b));
+                }
+            }
+            image_or_placeholder(Err(ApiError::not_found("no artwork")))
+        }
+    }
+}
+
+/// Poster for any item with fallbacks (own thumb, art, parent thumbs, first episode).
+/// The working path is remembered (kv) so it is found again offline from the cache.
+pub async fn poster_image(
+    ctx: &Ctx,
+    sid: &str,
+    rk: &str,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, ApiError> {
+    let key = format!("poster.{sid}.{rk}");
+    let known = ctx.app.db.kv_get(&key).ok().flatten();
+    if let Some(p) = &known {
+        if let Ok(b) = cached_image(ctx, sid, p, w, h).await {
+            return Ok(b);
+        }
+    }
+    let candidates = {
+        let resolved = async {
+            let c = connect(&ctx.app, sid, Duration::from_secs(6)).await?;
+            c.poster_candidates(rk).await
+        };
+        match tokio::time::timeout(Duration::from_secs(10), resolved).await {
+            Ok(Ok(v)) => v,
+            _ => vec![format!("/library/metadata/{rk}/thumb")],
+        }
     };
-    image_or_placeholder(cached_image(&ctx, &sid, &path, w, h).await)
+    for p in candidates.iter().filter(|p| Some(*p) != known.as_ref()) {
+        if !image_path_allowed(p) {
+            continue;
+        }
+        if let Ok(b) = cached_image(ctx, sid, p, w, h).await {
+            let _ = ctx.app.db.kv_set(&key, p);
+            return Ok(b);
+        }
+    }
+    Err(ApiError::not_found("no artwork"))
+}
+
+#[derive(Deserialize)]
+struct SizeQ {
+    #[serde(default)]
+    w: Option<u32>,
+    #[serde(default)]
+    h: Option<u32>,
+}
+
+async fn poster(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+    Query(q): Query<SizeQ>,
+) -> Result<Response, ApiError> {
+    if rk.is_empty() || rk.len() > 32 || !rk.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ApiError::bad("invalid rating key"));
+    }
+    image_or_placeholder(
+        poster_image(&ctx, &sid, &rk, q.w.unwrap_or(300), q.h.unwrap_or(450)).await,
+    )
 }
 
 /// Warm the image cache for an item (and its show) so the offline library has artwork.
@@ -801,7 +883,11 @@ fn prefetch_art(ctx: &Ctx, sid: &str, rks: Vec<String>) {
                     300,
                     450,
                 ),
-                None => (format!("/library/metadata/{rk}/thumb"), 300, 450),
+                None => {
+                    // Shows/seasons: resolve a poster with fallbacks and cache it.
+                    let _ = poster_image(&ctx, &sid, &rk, 300, 450).await;
+                    continue;
+                }
             };
             let _ = cached_image(&ctx, &sid, &path, w, h).await;
         }

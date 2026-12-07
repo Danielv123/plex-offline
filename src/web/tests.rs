@@ -757,3 +757,50 @@ async fn web_details_include_queue_position() {
     .await;
     assert!(list[0]["bytes_received"].is_number(), "{list}");
 }
+
+#[tokio::test]
+async fn web_show_poster_falls_back_to_local_episode_thumb() {
+    let (c, d) = ctx();
+    let thumb = d.path().join("ep-thumb.jpg");
+    std::fs::write(&thumb, b"\xff\xd8\xff\xe0fakejpeg").unwrap();
+    let mut ep = item(
+        "e1",
+        ItemKind::Episode,
+        Some(("show1", 1, 1)),
+        Some("C:/x.mkv"),
+    );
+    ep.local_thumb = Some(thumb.to_string_lossy().into_owned());
+    c.app.db.upsert_item(&ep).unwrap();
+    let resp = router(c.clone())
+        .oneshot(
+            req("GET", "/api/local-thumb/srv/show1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"\xff\xd8\xff\xe0fakejpeg");
+    // No artwork at all: a 1x1 placeholder (200), not a 404.
+    let resp = router(c.clone())
+        .oneshot(
+            req("GET", "/api/local-thumb/srv/unknown")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("x-placeholder").unwrap(), "1");
+    let (s, _) = send(
+        &c,
+        req("GET", "/api/poster/srv/..%2Fx")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
