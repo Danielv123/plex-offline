@@ -244,12 +244,16 @@ function renderStatus() {
   if (!st) { bar.appendChild(h('span', { class: 'item err-text' }, 'Not connected to Plex Offline')); return; }
   for (const s of st.servers || []) {
     const cls = s.online === true ? 'on' : s.online === false ? 'off' : '';
-    bar.appendChild(h('span', { class: 'item', title: s.online === true ? 'Online' : s.online === false ? 'Offline' : 'Unknown' }, h('i', { class: 'dot ' + cls }), s.name));
+    const tip = (s.online === true ? 'Online' : s.online === false ? 'Offline' : 'Not checked yet') + (s.last_error ? ': ' + s.last_error : '');
+    bar.appendChild(h('span', { class: 'item', title: tip }, h('i', { class: 'dot ' + cls }), s.name));
   }
   if (!(st.servers || []).length) bar.appendChild(h('span', { class: 'item' }, st.signed_in ? 'No servers' : 'Not signed in'));
-  const sync = st.sync;
-  bar.appendChild(h('span', { class: 'item hide-sm', title: sync && sync.message ? sync.message : '' },
-    'Sync: ', sync ? (sync.ok ? fmtAgo(sync.at) : 'failed ' + fmtAgo(sync.at)) : 'pending'));
+  const sync = st.sync || {};
+  let syncTxt = 'pending';
+  if (sync.running) syncTxt = 'syncing…';
+  else if (sync.last_sync_at) syncTxt = (sync.last_ok === false ? 'failed ' : '') + fmtAgo(sync.last_sync_at);
+  if (sync.pending_pushes) syncTxt += ' · ' + sync.pending_pushes + ' to upload';
+  bar.appendChild(h('span', { class: 'item hide-sm' + (sync.last_ok === false ? ' err-text' : ''), title: sync.last_error || sync.last_push_error || '' }, 'Sync: ', syncTxt));
   const d = st.downloads || {};
   const dlTxt = d.downloading ? d.downloading + ' downloading' + (d.speed_bps ? ' \u00b7 ' + fmtBytes(d.speed_bps) + '/s' : '') : (d.queued ? d.queued + ' queued' : 'Idle');
   bar.appendChild(h('span', { class: 'item' }, dlTxt));
@@ -262,7 +266,7 @@ function renderStatus() {
   bar.appendChild(h('span', { class: 'sep' }));
   const p = st.player;
   if (p && p.playing) {
-    bar.appendChild(h('span', { class: 'item playing' }, (p.paused ? '\u23f8 ' : '\u25b6 ') + (p.title || 'Playing') + ' \u00b7 ' + fmtClock(p.position_ms),
+    bar.appendChild(h('span', { class: 'item playing' }, (p.paused ? '\u23f8 ' : '\u25b6 ') + (p.title || 'Playing') + ' \u00b7 ' + fmtClock(p.position_ms) + (p.duration_ms ? ' / ' + fmtClock(p.duration_ms) : ''),
       h('button', { class: 'btn small', onclick: act(() => post('/api/player/stop')) }, 'Stop')));
   }
   bar.appendChild(h('span', { class: 'item muted hide-sm' }, 'v' + st.version));
@@ -278,17 +282,17 @@ async function viewSignin(root, isCurrent) {
     return;
   }
   const pinBox = h('div', { class: 'stack' },
-    h('p', { class: 'muted' }, 'Sign in safely through plex.tv: you get a short code to enter at plex.tv/link on any device.'));
+    h('p', { class: 'muted' }, 'Sign in safely on plex.tv: approve Plex Offline in your browser. Your password never passes through this app.'));
   const startPin = act(async () => {
     clearTimeout(pinTimer);
     const pin = await post('/api/auth/pin');
     clear(pinBox).append(
-      h('p', null, 'Go to ', h('b', null, 'plex.tv/link'), ' and enter this code:'),
-      h('div', { class: 'pin-code' }, pin.code),
+      h('p', null, 'Approve the sign-in on plex.tv (log in to Plex there if asked), then come back here.'),
       h('div', { class: 'row' },
-        h('a', { class: 'btn primary', href: pin.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open plex.tv/link'),
-        h('button', { class: 'btn', onclick: startPin }, 'New code')),
-      h('p', { class: 'muted small', id: 'pin-status' }, 'Waiting for you to enter the code\u2026'));
+        h('a', { class: 'btn primary', href: pin.url, target: '_blank', rel: 'noopener noreferrer' }, 'Approve on plex.tv'),
+        h('button', { class: 'btn', onclick: startPin }, 'Start over')),
+      h('p', { class: 'muted small' }, 'Request code: ', h('b', null, pin.code)),
+      h('p', { class: 'muted small', id: 'pin-status' }, 'Waiting for approval…'));
     const started = Date.now();
     const poll = async () => {
       if (!document.body.contains(pinBox)) return;
@@ -301,7 +305,7 @@ async function viewSignin(root, isCurrent) {
     };
     pinTimer = setTimeout(poll, 2000);
   });
-  pinBox.appendChild(h('button', { class: 'btn primary', onclick: startPin }, 'Get a link code'));
+  pinBox.appendChild(h('button', { class: 'btn primary', onclick: startPin }, 'Sign in with Plex'));
 
   const login = h('input', { type: 'text', autocomplete: 'username', placeholder: 'Email or username' });
   const pass = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Password' });
@@ -323,7 +327,7 @@ async function viewSignin(root, isCurrent) {
   root.append(h('h1', null, 'Sign in to Plex'),
     h('p', { class: 'muted' }, 'Plex Offline needs your Plex account to find your servers. Your password is sent only to plex.tv.'),
     h('div', { class: 'cards2', style: { marginTop: '18px' } },
-      h('div', { class: 'card' }, h('h2', { style: { marginTop: 0 } }, 'Link with a code'), pinBox),
+      h('div', { class: 'card' }, h('h2', { style: { marginTop: 0 } }, 'Sign in with Plex'), pinBox),
       h('div', { class: 'card' }, h('h2', { style: { marginTop: 0 } }, 'Username and password'), form)));
   if (!isCurrent()) clearTimeout(pinTimer);
 }
@@ -626,7 +630,10 @@ async function enqueue(body, msg) {
 }
 
 async function browseShow(body, sid, showRk, focusSeasonRk) {
-  const head = S.entries[sid + ':' + showRk] || {};
+  let head = S.entries[sid + ':' + showRk];
+  if (!head || head.summary === undefined) {
+    try { head = await api('/api/servers/' + enc(sid) + '/items/' + enc(showRk) + '/meta'); remember(sid, [head]); } catch (e) { head = head || {}; }
+  }
   const [seasons, episodes] = await Promise.all([
     api('/api/servers/' + enc(sid) + '/items/' + enc(showRk) + '/children'),
     api('/api/servers/' + enc(sid) + '/items/' + enc(showRk) + '/episodes'),
@@ -731,9 +738,11 @@ async function viewDownloads(root) {
   root.appendChild(h('div', { class: 'row spread' }, h('h1', null, 'Downloads'),
     h('div', { class: 'row' },
       h('button', { class: 'btn', onclick: act(async () => { await post('/api/downloads/pause-all'); softRefresh(200); }) }, '\u23f8 Pause all'),
-      h('button', { class: 'btn', onclick: act(async () => { await post('/api/downloads/resume-all'); softRefresh(200); }) }, '\u25b6 Resume all'),
+      h('button', { class: 'btn', onclick: act(async () => { await post('/api/downloads/resume-all'); softRefresh(200); }) }, '▶ Resume all'),
+      h('button', { class: 'btn', title: 'Retry failed and waiting downloads immediately', onclick: act(async () => { await post('/api/downloads/retry-now'); softRefresh(300); }, 'Retrying') }, 'Retry now'),
       h('button', { class: 'btn', onclick: act(() => post('/api/sync'), 'Sync started') }, '\u21bb Sync now'))));
   root.appendChild(h('h2', null, 'Queue (' + active.length + ')'));
+  if (active.length) root.appendChild(h('p', { class: 'muted small' }, 'Downloads run top to bottom. Episodes of a show stay in episode order; moving one moves its show.'));
   if (!active.length) root.appendChild(h('div', { class: 'muted' }, 'The queue is empty.'));
   else root.appendChild(h('div', null, active.map(downloadRow)));
 
@@ -763,7 +772,11 @@ function downloadRow(d) {
   const actions = [];
   if (d.state === 'downloading' || d.state === 'queued') actions.push(h('button', { class: 'btn small icon', title: 'Pause', onclick: act(async () => { await post('/api/downloads/' + d.id + '/pause'); softRefresh(200); }) }, '\u23f8'));
   if (d.state === 'paused' || d.state === 'failed') actions.push(h('button', { class: 'btn small icon', title: d.state === 'failed' ? 'Retry' : 'Resume', onclick: act(async () => { await post('/api/downloads/' + d.id + '/resume'); softRefresh(200); }) }, d.state === 'failed' ? '\u21bb' : '\u25b6'));
-  if (d.state !== 'completed') actions.push(h('button', { class: 'btn small icon', title: 'Move to top', onclick: act(async () => { await post('/api/downloads/' + d.id + '/top'); softRefresh(200); }) }, '\u2912'));
+  if (d.state === 'failed' || (d.state === 'queued' && d.error)) actions.push(h('button', { class: 'btn small', title: 'Retry now', onclick: act(async () => { await post('/api/downloads/' + d.id + '/retry'); softRefresh(200); }) }, 'Retry now'));
+  if (d.state !== 'completed') {
+    const mv = (action, title, icon) => h('button', { class: 'btn small icon', title, onclick: act(async () => { await post('/api/downloads/' + d.id + '/' + action); softRefresh(150); }) }, icon);
+    actions.push(mv('top', 'Move to top (whole show)', '⤒'), mv('up', 'Move up', '↑'), mv('down', 'Move down', '↓'), mv('bottom', 'Move to bottom', '⤓'));
+  }
   if (d.state === 'completed') actions.push(h('button', { class: 'btn small', onclick: act(() => post('/api/play', { server_id: d.server_id, rating_key: d.rating_key, from_start: false })) }, '\u25b6 Play'));
   actions.push(h('button', { class: 'btn small icon danger', title: 'Remove', onclick: act(async () => {
     const cb = h('input', { type: 'checkbox', checked: true });
@@ -838,6 +851,14 @@ function onProgress(ev) {
 }
 
 // ---------------- subtitles dialog ----------------
+function langLabel(code, name) { return name ? name + ' (' + code + ')' : (code || 'und'); }
+function fmtWhen(ms) {
+  if (!ms) return '';
+  const s = Math.round((ms - Date.now()) / 1000);
+  if (s <= 0) return 'soon';
+  return 'in ' + fmtEta(s);
+}
+
 async function openSubtitles(sid, rk, title) {
   const close = () => { bg.remove(); S.subsDialog = null; };
   const body = h('div', null, loading());
@@ -849,70 +870,134 @@ async function openSubtitles(sid, rk, title) {
   $('#modal-root').appendChild(bg);
   const base = '/api/items/' + enc(sid) + '/' + enc(rk) + '/subtitles';
   let lastLang = null;
+  let lastResults = null; // keep search results across refreshes
+  const results = h('div');
   const refresh = async () => {
     let d;
     try { d = await api(base); } catch (e) { clear(body).appendChild(errorBox(e)); return; }
     clear(body);
-    lastLang = lastLang || (d.languages && d.languages[0]) || 'en';
-    body.appendChild(h('h3', null, 'On this PC'));
+    lastLang = lastLang || (d.preferred && d.preferred[0]) || 'eng';
+    if (d.busy) body.appendChild(h('div', { class: 'tag want', style: { marginBottom: '8px' } }, 'Fetching subtitles…'));
+
+    body.appendChild(h('h3', null, 'Subtitle files on this PC'));
     body.appendChild(d.local.length ? h('div', { class: 'list' }, d.local.map((s) => h('div', null,
       h('span', { class: 'tag sub' }, s.language || 'und'),
-      h('span', { class: 'grow', title: s.local_path }, s.title || s.local_path.split(/[\\/]/).pop()),
-      h('span', { class: 'small muted' }, s.source + (s.forced ? ' \u00b7 forced' : '') + (s.hearing_impaired ? ' \u00b7 SDH' : '')),
+      h('span', { class: 'grow', title: s.local_path }, (s.language_name ? s.language_name + ' · ' : '') + (s.title || s.local_path.split(/[\\/]/).pop())),
+      s.exists === false ? h('span', { class: 'tag err' }, 'file missing') : null,
+      h('span', { class: 'small muted' }, s.source + (s.forced ? ' · forced' : '') + (s.hearing_impaired ? ' · SDH' : '')),
       h('button', { class: 'btn small danger', onclick: act(async () => { await del('/api/subtitles/' + s.id); refresh(); }) }, 'Delete')))) : h('div', { class: 'muted' }, 'No subtitle files downloaded.'));
 
-    body.appendChild(h('h3', null, 'On the server'));
-    if (d.remote) {
-      body.appendChild(d.remote.length ? h('div', { class: 'list' }, d.remote.map((s) => h('div', null,
-        h('span', { class: 'tag' }, s.language_code || 'und'),
-        h('span', { class: 'grow' }, s.display_title || s.title || ''),
-        h('span', { class: 'small muted' }, s.key ? 'sidecar' : 'embedded in the video file')))) : h('div', { class: 'muted' }, 'The server has no subtitles for this item.'));
-    } else body.appendChild(h('div', { class: 'muted small' }, 'Server not reachable (' + (d.remote_error || 'offline') + '). Embedded subtitles in the downloaded file still work.'));
+    body.appendChild(h('h3', null, 'Inside the video file'));
+    if (!d.embedded_known) body.appendChild(h('div', { class: 'muted small' }, 'Not known yet (checked when the server is reachable).'));
+    else body.appendChild(d.embedded.length ? h('div', { class: 'list' }, d.embedded.map((t) => h('div', null,
+      h('span', { class: 'tag' }, t.language || 'und'),
+      h('span', { class: 'grow' }, [t.language_name, t.title].filter(Boolean).join(' · ') || 'Track'),
+      h('span', { class: 'small muted' }, [t.codec, t.forced ? 'forced' : null, t.hearing_impaired ? 'SDH' : null].filter(Boolean).join(' · '))))) : h('div', { class: 'muted' }, 'No embedded subtitle tracks.'));
 
     body.appendChild(h('h3', null, 'Wanted languages'));
     body.appendChild(h('p', { class: 'small muted' }, 'Wanted subtitles are fetched automatically whenever a connection is available, even on weak networks.'));
-    if (d.wants.length) body.appendChild(h('div', { class: 'list' }, d.wants.map((w) => h('div', null,
-      h('span', { class: 'tag ' + (w.state === 'done' ? 'ok' : w.state === 'not_found' ? 'err' : 'want') }, w.language),
-      h('span', { class: 'grow' }, w.state === 'done' ? 'Downloaded' : w.state === 'not_found' ? 'Not found' : 'Pending'),
-      w.error ? h('span', { class: 'small err-text' }, w.error) : null,
-      w.state !== 'pending' ? h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/want', { language: w.language }); refresh(); }) }, 'Retry') : null))));
+    if (d.wants.length) {
+      body.appendChild(h('div', { class: 'list' }, d.wants.map((w) => h('div', null,
+        h('span', { class: 'tag ' + (w.state === 'done' ? 'ok' : w.state === 'not_found' ? 'err' : 'want') }, w.language),
+        h('span', { class: 'grow' }, langLabel(w.language, w.language_name) + ': ' +
+          (w.state === 'done' ? 'downloaded' : w.state === 'not_found' ? 'not found' : 'pending' + (w.next_try ? ', next try ' + fmtWhen(w.next_try) : '')) +
+          (w.attempts ? ' · ' + w.attempts + ' attempt' + (w.attempts === 1 ? '' : 's') : '')),
+        w.last_error ? h('span', { class: 'small err-text', title: w.last_error }, w.last_error.length > 60 ? w.last_error.slice(0, 60) + '…' : w.last_error) : null))));
+      if (d.wants.some((w) => w.state !== 'done')) {
+        body.appendChild(h('div', { class: 'row', style: { marginTop: '8px' } },
+          h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/retry'); refresh(); }, 'Retrying') }, 'Retry now')));
+      }
+    } else body.appendChild(h('div', { class: 'muted' }, 'None.'));
+    if (d.missing && d.missing.length) {
+      body.appendChild(h('div', { class: 'row', style: { marginTop: '8px' } },
+        h('span', { class: 'muted small' }, 'Missing preferred languages:'),
+        d.missing.filter((m) => !d.wants.some((w) => w.language === m && w.state === 'pending')).map((m) =>
+          h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/want', { language: m }); refresh(); }, 'Queued') }, 'Want ' + m))));
+    }
     const wantLang = h('input', { type: 'text', placeholder: 'language, e.g. en', value: lastLang, style: { width: '140px' } });
     body.appendChild(h('div', { class: 'row', style: { marginTop: '8px' } }, wantLang,
       h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/want', { language: wantLang.value }); refresh(); }, 'Queued') }, 'Want this language')));
 
     body.appendChild(h('h3', null, 'Search now'));
     const lang = h('input', { type: 'text', value: lastLang, style: { width: '140px' } });
-    const results = h('div');
-    body.appendChild(h('form', { class: 'row', onsubmit: (e) => { e.preventDefault(); doSearch(); } }, lang, h('button', { class: 'btn small primary', type: 'submit' }, 'Search')));
+    body.appendChild(h('form', { class: 'row', onsubmit: (e) => { e.preventDefault(); doSearch(lang.value); } }, lang, h('button', { class: 'btn small primary', type: 'submit' }, 'Search')));
     body.appendChild(results);
-    const doSearch = async () => {
-      lastLang = lang.value;
-      clear(results).appendChild(loading());
-      try {
-        const cands = await post(base + '/search', { language: lang.value });
-        clear(results);
-        if (!cands.length) { results.appendChild(h('div', { class: 'muted', style: { marginTop: '8px' } }, 'No results.')); return; }
-        results.appendChild(h('div', { class: 'list', style: { marginTop: '8px' } }, cands.map((c) => h('div', null,
-          h('span', { class: 'tag' }, c.language_code || '?'),
-          h('span', { class: 'grow', title: c.title || '' }, c.title || '(untitled)'),
-          h('span', { class: 'small muted' }, [c.provider, c.score !== null && c.score !== undefined ? 'score ' + c.score : null, c.perfect_match ? 'perfect match' : null, c.hearing_impaired ? 'SDH' : null, c.forced ? 'forced' : null].filter(Boolean).join(' \u00b7 ')),
-          h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/fetch', { candidate: c }); refresh(); }, 'Subtitle downloaded') }, 'Get')))));
-      } catch (e) { clear(results).appendChild(errorBox(e)); }
-    };
+    if (lastResults) renderResults(lastResults);
 
     body.appendChild(h('h3', null, 'Import a file'));
     const path = h('input', { type: 'text', placeholder: 'C:\\path\\to\\subtitle.srt', style: { flex: '1' } });
     const ilang = h('input', { type: 'text', placeholder: 'language', value: lastLang, style: { width: '110px' } });
     body.appendChild(h('div', { class: 'row' }, path, ilang,
-      h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/import', { path: path.value, language: ilang.value }); refresh(); }, 'Imported') }, 'Import')));
+      h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/import', { path: path.value, language: ilang.value || null }); refresh(); }, 'Imported') }, 'Import')));
+  };
+  const renderResults = (res) => {
+    clear(results);
+    for (const err of res.errors || []) results.appendChild(h('div', { class: 'small err-text', style: { marginTop: '6px' } }, err));
+    if (!res.candidates.length) { results.appendChild(h('div', { class: 'muted', style: { marginTop: '8px' } }, 'No results.')); return; }
+    results.appendChild(h('div', { class: 'list', style: { marginTop: '8px' } }, res.candidates.map((c) => h('div', null,
+      h('span', { class: 'tag' }, c.language || c.raw_language || '?'),
+      h('span', { class: 'grow', title: c.file_name || c.title || '' }, c.title || c.file_name || '(untitled)'),
+      h('span', { class: 'small muted' }, [c.provider || c.source, c.score !== null && c.score !== undefined ? 'score ' + c.score : null,
+        c.downloads ? c.downloads + ' downloads' : null, c.perfect_match ? 'exact match' : null, c.hearing_impaired ? 'SDH' : null,
+        c.forced ? 'forced' : null, c.ai_translated ? 'AI translated' : null].filter(Boolean).join(' · ')),
+      h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/fetch', { candidate: c }); refresh(); }, 'Subtitle downloaded') }, 'Get')))));
+  };
+  const doSearch = async (l) => {
+    lastLang = l;
+    clear(results).appendChild(loading());
+    try { lastResults = await post(base + '/search', { language: l }); renderResults(lastResults); }
+    catch (e) { clear(results).appendChild(errorBox(e)); }
   };
   S.subsDialog = { sid, rk, refresh };
   await refresh();
 }
 
 // ---------------- settings ----------------
+/** libmpv status with install button and live progress (polls while installing). */
+function playerComponent(lib) {
+  const box = h('div', { class: 'stack' });
+  let timer = null;
+  const render = (lib) => {
+    clear(box);
+    if (!lib) { box.appendChild(h('span', { class: 'muted' }, 'unknown')); return; }
+    const inst = lib.install || {};
+    const busy = inst.state === 'downloading' || inst.state === 'extracting';
+    if (lib.available) {
+      box.appendChild(h('div', null, 'Built-in player ready', h('div', { class: 'small muted' }, lib.path || '')));
+    } else {
+      box.appendChild(h('div', { class: 'err-text' }, 'Built-in player not installed: videos open in your default player (no resume tracking).'));
+      if (lib.error) box.appendChild(h('div', { class: 'small muted' }, lib.error));
+    }
+    if (busy) {
+      const pct = inst.bytes_total ? Math.min(100, 100 * inst.bytes_done / inst.bytes_total) : 0;
+      box.appendChild(h('div', null,
+        h('div', { class: 'small' }, (inst.state === 'extracting' ? 'Extracting ' : 'Downloading ') + (inst.asset || 'libmpv') + (inst.bytes_total ? ' · ' + fmtBytes(inst.bytes_done) + ' of ' + fmtBytes(inst.bytes_total) : '')),
+        h('div', { class: 'bar', style: { maxWidth: '420px', marginTop: '4px' } }, h('i', { style: { width: pct.toFixed(1) + '%' } }))));
+    } else if (inst.state === 'failed') {
+      box.appendChild(h('div', { class: 'small err-text' }, 'Install failed: ' + (inst.error || 'unknown error')));
+    } else if (inst.state === 'done') {
+      box.appendChild(h('div', { class: 'small', style: { color: 'var(--ok)' } }, 'Installed' + (inst.path ? ': ' + inst.path : '')));
+    }
+    if (!lib.available && !busy) {
+      box.appendChild(h('div', null, h('button', { class: 'btn small', type: 'button', onclick: act(async () => { await post('/api/player/install'); poll(); }) },
+        inst.state === 'failed' ? 'Retry install' : 'Install player component')));
+      box.appendChild(h('div', { class: 'small muted' }, 'Downloads libmpv (about 30 MB) into ' + (lib.install_dir || 'the app folder') + '.'));
+    }
+    if (busy) poll();
+  };
+  const poll = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (!box.isConnected) return;
+      try { const p = await api('/api/player'); render(p.libmpv); } catch (e) { /* retry on next poll */ timer = setTimeout(poll, 2000); }
+    }, 1000);
+  };
+  render(lib);
+  return box;
+}
+
 async function viewSettings(root) {
-  const [s, st] = await Promise.all([api('/api/settings'), api('/api/status').catch(() => null)]);
+  const [s, st, pl] = await Promise.all([api('/api/settings'), api('/api/status').catch(() => null), api('/api/player').catch(() => null)]);
   const f = {};
   const text = (k, ph) => (f[k] = h('input', { type: 'text', value: s[k] ?? '', placeholder: ph || '' }));
   const pw = (k) => (f[k] = h('input', { type: 'password', value: s[k] ?? '', autocomplete: 'new-password' }));
@@ -920,7 +1005,7 @@ async function viewSettings(root) {
   const chk = (k) => (f[k] = h('input', { type: 'checkbox', checked: s[k] }));
   const list = (k, ph) => (f[k] = h('input', { type: 'text', value: (s[k] || []).join(', '), placeholder: ph }));
   const row = (label, input, help) => [h('label', null, label), input, help ? h('div', { class: 'help' }, help) : null];
-  const player = st && st.player && st.player.player;
+  const playerBox = playerComponent(pl && pl.libmpv);
 
   const form = h('form', { class: 'form', onsubmit: async (e) => {
     e.preventDefault();
@@ -944,9 +1029,7 @@ async function viewSettings(root) {
     row('Audio languages', list('audio_languages', 'e.g. en, ja')),
     row('Watched threshold (%)', (f.watched_threshold = h('input', { type: 'number', min: 50, max: 100, value: Math.round((s.watched_threshold || 0.9) * 100) }))),
     row('Autoplay next episode', chk('autoplay_next')),
-    row('Player component', h('div', { class: 'row' },
-      h('span', { class: player && player.available ? '' : 'err-text' }, player ? (player.available ? 'Built-in player ready (libmpv found)' : 'libmpv not found: using your default video player') : 'unknown'),
-      player && !player.available ? h('button', { class: 'btn small', type: 'button', onclick: act(() => post('/api/player/install'), 'Player component installed') }, 'Install player component') : null)),
+    row('Player component', playerBox),
     h('h2', { class: 'full' }, 'Subtitles'),
     row('Subtitle languages', list('subtitle_languages', 'e.g. en, no'), 'In order of preference (ISO codes).'),
     row('Fetch subtitles automatically', chk('auto_subtitles')),
@@ -985,6 +1068,14 @@ function connectEvents() {
       case 'hello': break;
       case 'download_progress': onProgress(ev); statusSoon(); break;
       case 'download_state_changed':
+        if (ev.state === 'failed' && ev.error === 'removed') {
+          S.downloads = S.downloads.filter((d) => d.id !== ev.id);
+          const row = document.querySelector('.dl[data-dl="' + ev.id + '"]');
+          if (row) row.remove();
+          statusSoon();
+          if (S.view === 'library') softRefresh(800);
+          break;
+        }
         if (ev.state === 'failed' && ev.error) toast('Download failed: ' + ev.error, 'error');
         statusSoon();
         if (S.view === 'downloads' || S.view === 'library' || S.view === 'browse') softRefresh(800);
@@ -998,7 +1089,7 @@ function connectEvents() {
         break;
       case 'connectivity_changed': case 'sync_finished': statusSoon(100); break;
       case 'player_state_changed':
-        if (S.status) { S.status.player = { ...(S.status.player || {}), playing: ev.playing, position_ms: ev.position_ms, paused: ev.paused }; renderStatus(); }
+        if (S.status) { S.status.player = { ...(S.status.player || {}), active: !!ev.playing, playing: ev.playing, position_ms: ev.position_ms, paused: ev.paused }; renderStatus(); }
         if (!ev.playing) statusSoon(300);
         else if (!S.status || !S.status.player || !S.status.player.title) statusSoon(300);
         break;

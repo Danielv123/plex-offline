@@ -146,7 +146,9 @@ pub fn push_plan(local: &WatchState, remote: Option<&RemoteWatch>) -> PushPlan {
             p.progress_ms = Some(local.view_offset_ms);
         }
     } else {
-        // Unscrobble also clears a remote resume point when the local one was reset.
+        // Plex /:/unscrobble clears viewCount, the resume point and lastViewedAt. It is used
+        // for "unwatched" and to clear a remote resume point; a local resume point is then
+        // set again afterwards (the caller runs unscrobble before progress).
         p.unscrobble = remote_watched || (local.view_offset_ms == 0 && r_offset > 0);
         if local.view_offset_ms > 0 && (p.unscrobble || local.view_offset_ms != r_offset) {
             p.progress_ms = Some(local.view_offset_ms);
@@ -398,6 +400,17 @@ mod tests {
         // Offset reset locally clears the remote resume point.
         let l = local(0, false, 0, None, 1, true);
         assert!(push_plan(&l, Some(&remote(1000, 0, Some(1)))).unscrobble);
+        // Unwatched with a resume point while the remote is watched: unscrobble (which also
+        // clears the remote resume point and lastViewedAt) first, then set the progress.
+        let l2 = local(60_000, false, 0, None, 1, true);
+        assert_eq!(
+            push_plan(&l2, Some(&remote(0, 2, Some(1)))),
+            PushPlan {
+                scrobble: false,
+                unscrobble: true,
+                progress_ms: Some(60_000)
+            }
+        );
         // Nothing to do.
         assert_eq!(
             push_plan(&l, Some(&remote(0, 0, None))),

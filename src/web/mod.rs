@@ -11,7 +11,7 @@ mod api;
 mod tests;
 
 use crate::app::App;
-use crate::model::{now_ms, AppEvent, ItemRef, Millis};
+use crate::model::{now_ms, AppEvent, Millis};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -35,29 +35,23 @@ pub struct Ctx {
     pub live: Arc<Live>,
 }
 
-/// Live, in-memory status derived from the event bus (speeds, connectivity, player, sync).
+/// Live download speeds derived from progress events (the only state the services do not
+/// already expose).
 #[derive(Default)]
 pub struct Live {
-    pub online: Mutex<HashMap<String, bool>>,
     /// download id -> (speed bytes/s, when)
     pub speeds: Mutex<HashMap<i64, (u64, Millis)>>,
-    pub player: Mutex<PlayerSnapshot>,
-    pub last_sync: Mutex<Option<SyncSnapshot>>,
+    /// server id -> limits concurrent image fetches through that server's photo transcoder.
+    img_limits: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// image cache key -> when fetching it last failed.
+    img_failures: Mutex<HashMap<String, Millis>>,
 }
 
-#[derive(Default, Clone, serde::Serialize)]
-pub struct PlayerSnapshot {
-    pub playing: Option<ItemRef>,
-    pub position_ms: i64,
-    pub paused: bool,
-}
+/// Don't retry a failed image fetch for this long.
+const IMG_FAIL_TTL_MS: i64 = 5 * 60 * 1000;
 
-#[derive(Clone, serde::Serialize)]
-pub struct SyncSnapshot {
-    pub ok: bool,
-    pub message: Option<String>,
-    pub at: Millis,
-}
+/// Concurrent upstream image fetches per server.
+const IMG_CONCURRENCY: usize = 4;
 
 impl Live {
     /// Current speed of a download (0 if no recent progress event).
@@ -77,16 +71,26 @@ impl Live {
             .map(|(s, _)| s)
             .sum()
     }
-    pub fn is_online(&self, server_id: &str) -> Option<bool> {
-        self.online.lock().unwrap().get(server_id).copied()
-    }
-    /// Record an observed connectivity state; returns true if it changed.
-    pub fn set_online(&self, server_id: &str, online: bool) -> bool {
-        self.online
+    pub fn img_limit(&self, server_id: &str) -> Arc<tokio::sync::Semaphore> {
+        self.img_limits
             .lock()
             .unwrap()
-            .insert(server_id.to_string(), online)
-            != Some(online)
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(IMG_CONCURRENCY)))
+            .clone()
+    }
+    pub fn img_failed(&self, key: &str) {
+        let mut m = self.img_failures.lock().unwrap();
+        let now = now_ms();
+        m.retain(|_, t| now - *t < IMG_FAIL_TTL_MS);
+        m.insert(key.to_string(), now);
+    }
+    pub fn img_recently_failed(&self, key: &str) -> bool {
+        self.img_failures
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|t| now_ms() - t < IMG_FAIL_TTL_MS)
     }
     fn apply(&self, ev: &AppEvent) {
         match ev {
@@ -98,27 +102,6 @@ impl Live {
             }
             AppEvent::DownloadStateChanged { id, .. } => {
                 self.speeds.lock().unwrap().remove(id);
-            }
-            AppEvent::ConnectivityChanged { server_id, online } => {
-                self.set_online(server_id, *online);
-            }
-            AppEvent::PlayerStateChanged {
-                playing,
-                position_ms,
-                paused,
-            } => {
-                *self.player.lock().unwrap() = PlayerSnapshot {
-                    playing: playing.clone(),
-                    position_ms: *position_ms,
-                    paused: *paused,
-                };
-            }
-            AppEvent::SyncFinished { ok, message } => {
-                *self.last_sync.lock().unwrap() = Some(SyncSnapshot {
-                    ok: *ok,
-                    message: message.clone(),
-                    at: now_ms(),
-                });
             }
             _ => {}
         }
@@ -134,35 +117,6 @@ pub fn live() -> Option<Arc<Live>> {
 
 /// Follow the event bus and keep `live` up to date until shutdown.
 fn spawn_tracker(app: Arc<App>, live: Arc<Live>) {
-    // ADAPTER: initial connectivity probe so the status bar is not "unknown" after start.
-    // Could be replaced by `SyncService::server_online` once the sync module tracks it.
-    {
-        let (app, live) = (app.clone(), live.clone());
-        tokio::spawn(async move {
-            let servers = app.db.servers().unwrap_or_default();
-            let probes = servers.iter().map(|s| {
-                let app = app.clone();
-                let id = s.id.clone();
-                async move {
-                    (
-                        adapters::connect(&app, &id, std::time::Duration::from_secs(15))
-                            .await
-                            .is_ok(),
-                        id,
-                    )
-                }
-            });
-            for (ok, id) in futures::future::join_all(probes).await {
-                if live.is_online(&id).is_none() {
-                    live.set_online(&id, ok);
-                    app.emit(AppEvent::ConnectivityChanged {
-                        server_id: id,
-                        online: ok,
-                    });
-                }
-            }
-        });
-    }
     let mut rx = app.events.subscribe();
     tokio::spawn(async move {
         loop {

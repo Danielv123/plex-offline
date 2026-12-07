@@ -45,6 +45,8 @@ pub struct Found {
     pub from_trusted: bool,
     pub season: Option<i32>,
     pub episode: Option<i32>,
+    /// Provider metadata as a name (`Show S01E02` / `Movie 1999`), for plausibility checks.
+    pub feature_name: Option<String>,
 }
 
 struct Session {
@@ -307,6 +309,26 @@ struct Attrs {
 struct Feature {
     season_number: Option<i32>,
     episode_number: Option<i32>,
+    feature_type: Option<String>,
+    title: Option<String>,
+    parent_title: Option<String>,
+    year: Option<i32>,
+}
+
+impl Feature {
+    fn name(&self) -> Option<String> {
+        let episode = self.feature_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("episode")) || self.parent_title.is_some();
+        if episode {
+            let show = self.parent_title.as_deref().filter(|s| !s.trim().is_empty())?;
+            Some(format!("{show} S{:02}E{:02}", self.season_number?, self.episode_number?))
+        } else {
+            let t = self.title.as_deref().filter(|s| !s.trim().is_empty())?;
+            Some(match self.year {
+                Some(y) => format!("{t} {y}"),
+                None => t.to_string(),
+            })
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -337,6 +359,7 @@ impl Found {
             from_trusted: a.from_trusted.unwrap_or(false),
             season: a.feature_details.as_ref().and_then(|f| f.season_number),
             episode: a.feature_details.as_ref().and_then(|f| f.episode_number),
+            feature_name: a.feature_details.as_ref().and_then(Feature::name),
         })
     }
 }

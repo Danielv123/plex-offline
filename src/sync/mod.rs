@@ -52,6 +52,9 @@ pub struct SyncStatus {
     pub last_error: Option<String>,
     pub last_push_at: Option<Millis>,
     pub last_push_error: Option<String>,
+    /// Unpushed local changes dropped because the item no longer exists on its server
+    /// (since app start).
+    pub dropped_missing: usize,
     /// Local watch-state changes not yet pushed to Plex.
     pub pending_pushes: usize,
     pub servers: Vec<ServerStatus>,

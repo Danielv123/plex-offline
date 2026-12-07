@@ -2,7 +2,7 @@
 use super::adapters::{self, connect};
 use super::{ApiError, ApiResult, Ctx};
 use crate::model::*;
-use crate::plex::{Entry, ServerConn, SubtitleCandidate};
+use crate::plex::{Entry, ServerConn};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -40,6 +40,7 @@ pub fn routes() -> Router<Ctx> {
             "/api/servers/{sid}/items/{rk}/episodes",
             get(browse_show_episodes),
         )
+        .route("/api/servers/{sid}/items/{rk}/meta", get(browse_meta))
         .route("/api/servers/{sid}/items/{rk}", get(browse_details))
         .route("/api/servers/{sid}/ondeck", get(browse_ondeck))
         .route("/api/servers/{sid}/watchlist", get(browse_watchlist))
@@ -52,6 +53,7 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/downloads", get(downloads_list).post(downloads_add))
         .route("/api/downloads/pause-all", post(downloads_pause_all))
         .route("/api/downloads/resume-all", post(downloads_resume_all))
+        .route("/api/downloads/retry-now", post(downloads_retry_now))
         .route("/api/downloads/{id}/{action}", post(download_action))
         .route("/api/downloads/{id}", delete(download_delete))
         // rules
@@ -65,12 +67,16 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/play", post(play))
         .route("/api/player", get(player_get))
         .route("/api/player/stop", post(player_stop))
-        .route("/api/player/install", post(player_install))
+        .route(
+            "/api/player/install",
+            get(player_install_status).post(player_install),
+        )
         // subtitles
         .route("/api/items/{sid}/{rk}/subtitles", get(subs_get))
         .route("/api/items/{sid}/{rk}/subtitles/search", post(subs_search))
         .route("/api/items/{sid}/{rk}/subtitles/fetch", post(subs_fetch))
         .route("/api/items/{sid}/{rk}/subtitles/want", post(subs_want))
+        .route("/api/items/{sid}/{rk}/subtitles/retry", post(subs_retry))
         .route("/api/items/{sid}/{rk}/subtitles/import", post(subs_import))
         .route("/api/subtitles/{id}", delete(subs_delete))
         // settings + status
@@ -148,9 +154,8 @@ async fn auth_pin_start(State(ctx): State<Ctx>) -> ApiResult {
         .pin_start()
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-    Ok(Json(
-        json!({ "id": pin.id, "code": pin.code, "url": "https://plex.tv/link" }),
-    ))
+    let url = ctx.app.plex.pin_auth_url(&pin);
+    Ok(Json(json!({ "id": pin.id, "code": pin.code, "url": url })))
 }
 
 async fn auth_pin_check(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
@@ -173,16 +178,19 @@ async fn auth_signout(State(ctx): State<Ctx>) -> ApiResult {
 // ======================= servers =======================
 
 fn server_views(ctx: &Ctx, list: &[ServerInfo]) -> Vec<Value> {
+    let st = ctx.app.sync.status(&ctx.app);
     list.iter()
         .map(|s| {
+            let health = st.servers.iter().find(|h| h.id == s.id);
             json!({
                 "id": s.id,
                 "name": s.name,
                 "owned": s.owned,
                 "last_seen": s.last_seen,
-                "online": ctx.live.is_online(&s.id),
+                "online": ctx.app.sync.server_online(&s.id),
+                "last_checked": health.map(|h| h.last_checked),
+                "last_error": health.and_then(|h| h.last_error.clone()),
                 "connections": s.connections.len(),
-                "best_uri": s.best_uri,
             })
         })
         .collect()
@@ -193,41 +201,18 @@ async fn servers_list(State(ctx): State<Ctx>) -> ApiResult {
     Ok(Json(json!(server_views(&ctx, &list))))
 }
 
-fn note_online(ctx: &Ctx, server_id: &str, online: bool) {
-    if ctx.live.set_online(server_id, online) {
-        ctx.app.emit(AppEvent::ConnectivityChanged {
-            server_id: server_id.to_string(),
-            online,
-        });
-    }
-}
-
 async fn servers_refresh(State(ctx): State<Ctx>) -> ApiResult {
-    let mut error = None;
-    let list =
+    let (list, error) =
         match tokio::time::timeout(Duration::from_secs(20), ctx.app.plex.refresh_servers()).await {
-            Ok(Ok(l)) => l,
-            Ok(Err(e)) => {
-                error = Some(format!("{e:#}"));
-                ctx.app.db.servers()?
-            }
-            Err(_) => {
-                error = Some("plex.tv timeout".into());
-                ctx.app.db.servers()?
-            }
+            Ok(Ok(l)) => (l, None),
+            Ok(Err(e)) => (ctx.app.db.servers()?, Some(format!("{e:#}"))),
+            Err(_) => (ctx.app.db.servers()?, Some("plex.tv timeout".to_string())),
         };
-    let probes = list.iter().map(|s| {
-        let app = ctx.app.clone();
-        let id = s.id.clone();
-        async move {
-            app.plex.invalidate(&id);
-            let ok = connect(&app, &id, CONNECT_TIMEOUT).await.is_ok();
-            (id, ok)
-        }
-    });
-    for (id, ok) in futures::future::join_all(probes).await {
-        note_online(&ctx, &id, ok);
+    for s in &list {
+        ctx.app.plex.invalidate(&s.id);
     }
+    // The sync service probes the servers and reports connectivity (ConnectivityChanged).
+    ctx.app.sync.trigger();
     Ok(Json(
         json!({ "servers": server_views(&ctx, &list), "error": error }),
     ))
@@ -236,16 +221,9 @@ async fn servers_refresh(State(ctx): State<Ctx>) -> ApiResult {
 // ======================= browse =======================
 
 async fn conn(ctx: &Ctx, sid: &str) -> Result<ServerConn, ApiError> {
-    match connect(&ctx.app, sid, CONNECT_TIMEOUT).await {
-        Ok(c) => {
-            note_online(ctx, sid, true);
-            Ok(c)
-        }
-        Err(e) => {
-            note_online(ctx, sid, false);
-            Err(ApiError::offline(format!("server unavailable: {e:#}")))
-        }
-    }
+    connect(&ctx.app, sid, CONNECT_TIMEOUT)
+        .await
+        .map_err(|e| ApiError::offline(format!("server unavailable: {e:#}")))
 }
 
 fn upstream(e: anyhow::Error) -> ApiError {
@@ -412,6 +390,14 @@ async fn browse_ondeck(State(ctx): State<Ctx>, Path(sid): Path<String>) -> ApiRe
     Ok(Json(json!(decorate(&ctx, &sid, items))))
 }
 
+/// Header data (title, summary, poster) for any item incl. shows and seasons.
+async fn browse_meta(State(ctx): State<Ctx>, Path((sid, rk)): Path<(String, String)>) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let e = c.metadata_entry(&rk).await.map_err(upstream)?;
+    let v = decorate(&ctx, &sid, vec![e]).pop().unwrap_or(Value::Null);
+    Ok(Json(v))
+}
+
 async fn browse_watchlist(State(ctx): State<Ctx>, Path(sid): Path<String>) -> ApiResult {
     let c = conn(&ctx, &sid).await?;
     let items = ctx.app.plex.watchlist(&c).await.map_err(upstream)?;
@@ -466,7 +452,8 @@ fn image_response(bytes: Vec<u8>) -> Response {
 }
 
 /// Fetch a (resized) image through the server's photo transcoder, cached on disk so
-/// artwork keeps working offline.
+/// artwork keeps working offline. At most a few fetches per server run at once; recent
+/// failures are remembered briefly so a grid of missing posters does not pile up.
 pub async fn cached_image(
     ctx: &Ctx,
     sid: &str,
@@ -484,29 +471,54 @@ pub async fn cached_image(
     );
     let dir = ctx.app.paths.cache_dir().join("img").join(&key[..2]);
     let file = dir.join(format!("{key}.img"));
-    if let Ok(b) = tokio::fs::read(&file).await {
-        if !b.is_empty() {
-            return Ok(b);
+    let read_cached = || async {
+        match tokio::fs::read(&file).await {
+            Ok(b) if !b.is_empty() => Some(b),
+            _ => None,
         }
+    };
+    if let Some(b) = read_cached().await {
+        return Ok(b);
     }
-    let c = connect(&ctx.app, sid, Duration::from_secs(8))
-        .await
-        .map_err(|e| ApiError::not_found(format!("image not cached and server offline: {e:#}")))?;
-    let url = format!(
-        "/photo/:/transcode?width={w}&height={h}&minSize=1&upscale=1&url={}",
-        urlencoding::encode(path)
-    );
-    let bytes = tokio::time::timeout(Duration::from_secs(20), c.get_bytes(&url))
-        .await
-        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "image timeout"))?
-        .map_err(|e| ApiError::not_found(format!("image unavailable: {e:#}")))?;
-    if bytes.is_empty() {
-        return Err(ApiError::not_found("empty image"));
+    if ctx.live.img_recently_failed(&key) {
+        return Err(ApiError::not_found("image unavailable (recently failed)"));
     }
+    let _permit = ctx
+        .live
+        .img_limit(sid)
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::not_found("shutting down"))?;
+    // Another request may have fetched it while we waited.
+    if let Some(b) = read_cached().await {
+        return Ok(b);
+    }
+    let fetch = async {
+        let c = connect(&ctx.app, sid, Duration::from_secs(6)).await?;
+        let url = format!(
+            "/photo/:/transcode?width={w}&height={h}&minSize=1&upscale=1&url={}",
+            urlencoding::encode(path)
+        );
+        c.get_bytes(&url).await
+    };
+    let bytes = match tokio::time::timeout(Duration::from_secs(10), fetch).await {
+        Ok(Ok(b)) if !b.is_empty() => b,
+        Ok(Ok(_)) => {
+            ctx.live.img_failed(&key);
+            return Err(ApiError::not_found("empty image"));
+        }
+        Ok(Err(e)) => {
+            ctx.live.img_failed(&key);
+            return Err(ApiError::not_found(format!("image unavailable: {e:#}")));
+        }
+        Err(_) => {
+            ctx.live.img_failed(&key);
+            return Err(ApiError::not_found("image timeout"));
+        }
+    };
     let tmp = dir.join(format!("{key}.tmp"));
-    let b2 = bytes.clone();
     let _ = tokio::fs::create_dir_all(&dir).await;
-    if tokio::fs::write(&tmp, &b2).await.is_ok() {
+    if tokio::fs::write(&tmp, &bytes).await.is_ok() {
         let _ = tokio::fs::rename(&tmp, &file).await;
     }
     Ok(bytes)
@@ -934,6 +946,11 @@ async fn downloads_resume_all(State(ctx): State<Ctx>) -> ApiResult {
     Ok(Json(json!({ "ok": true, "count": n })))
 }
 
+async fn downloads_retry_now(State(ctx): State<Ctx>) -> ApiResult {
+    ctx.app.downloads.retry_now();
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn download_action(
     State(ctx): State<Ctx>,
     Path((id, action)): Path<(i64, String)>,
@@ -942,13 +959,19 @@ async fn download_action(
     if app.db.download(id)?.is_none() {
         return Err(ApiError::not_found("no such download"));
     }
+    let dm = &app.downloads;
     match action.as_str() {
-        "pause" => app.downloads.pause(app, id)?,
-        "resume" => {
-            app.downloads.resume(app, id)?;
-            app.downloads.kick();
+        "pause" => dm.pause(app, id)?,
+        "resume" => dm.resume(app, id)?,
+        // Resume clears this item's backoff; retry_now also clears server backoffs.
+        "retry" => {
+            dm.resume(app, id)?;
+            dm.retry_now();
         }
-        "top" => adapters::move_to_top(app, id)?,
+        "top" => dm.move_to_top(app, id)?,
+        "up" => dm.move_up(app, id)?,
+        "down" => dm.move_down(app, id)?,
+        "bottom" => dm.move_to_bottom(app, id)?,
         _ => return Err(ApiError::not_found("unknown action")),
     }
     Ok(Json(json!({ "ok": true })))
@@ -1185,70 +1208,66 @@ async fn play(State(ctx): State<Ctx>, Json(b): Json<PlayBody>) -> ApiResult {
     if item.local_path.is_none() {
         return Err(ApiError::bad("item is not downloaded yet"));
     }
-    ctx.app.player.play(&ctx.app, &r, b.from_start)?;
+    let app = ctx.app.clone();
+    blocking(move || app.player.play(&app, &r, b.from_start)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-fn player_json(ctx: &Ctx) -> Value {
-    let p = ctx.live.player.lock().unwrap().clone();
-    let title = p
-        .playing
-        .as_ref()
-        .and_then(|r| ctx.app.db.item(r).ok().flatten())
-        .map(|i| i.display_name());
-    json!({
-        "playing": p.playing,
-        "title": title,
-        "position_ms": p.position_ms,
-        "paused": p.paused,
-        "player": adapters::player_info(&ctx.app),
-    })
+fn player_json(ctx: &Ctx, with_lib: bool) -> Value {
+    let mut v = json!(ctx.app.player.status());
+    if with_lib {
+        v["libmpv"] = json!(ctx.app.player.libmpv_status(&ctx.app));
+    }
+    v
 }
 
 async fn player_get(State(ctx): State<Ctx>) -> ApiResult {
-    Ok(Json(player_json(&ctx)))
+    let c = ctx.clone();
+    Ok(Json(blocking(move || Ok(player_json(&c, true))).await?))
 }
 
 async fn player_stop(State(ctx): State<Ctx>) -> ApiResult {
-    adapters::player_stop(&ctx.app)
-        .map_err(|e| ApiError::new(StatusCode::NOT_IMPLEMENTED, format!("{e:#}")))?;
-    Ok(Json(json!({ "ok": true })))
+    let app = ctx.app.clone();
+    let stopped = blocking(move || Ok(app.player.stop())).await?;
+    Ok(Json(json!({ "ok": true, "stopped": stopped })))
 }
 
+/// Start downloading libmpv in the background; poll `GET /api/player/install` for progress.
 async fn player_install(State(ctx): State<Ctx>) -> ApiResult {
-    adapters::player_install(&ctx.app)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::NOT_IMPLEMENTED, format!("{e:#}")))?;
+    let app = ctx.app.clone();
+    tokio::spawn(async move {
+        match app.player.install_libmpv(&app).await {
+            Ok(p) => app.notice(
+                "info",
+                format!("Player component installed ({})", p.display()),
+            ),
+            Err(e) => app.notice("error", format!("Player component install failed: {e:#}")),
+        }
+    });
     Ok(Json(
-        json!({ "ok": true, "player": adapters::player_info(&ctx.app) }),
+        json!({ "ok": true, "install": ctx.app.player.install_status() }),
     ))
+}
+
+async fn player_install_status(State(ctx): State<Ctx>) -> ApiResult {
+    Ok(Json(json!(ctx.app.player.install_status())))
 }
 
 // ======================= subtitles =======================
 
 async fn subs_get(State(ctx): State<Ctx>, Path((sid, rk)): Path<(String, String)>) -> ApiResult {
     let r = item_ref(sid, rk);
-    let item = ctx.app.db.item(&r)?;
-    let local = ctx.app.db.subtitles(&r)?;
-    let wants: Vec<Value> = ctx
-        .app
-        .db
-        .subtitle_wants_for(&r)?
-        .into_iter()
-        .map(|(language, state, error)| json!({ "language": language, "state": state, "error": error }))
-        .collect();
-    let (remote, remote_error) = match adapters::remote_subtitle_streams(&ctx.app, &r).await {
-        Ok(s) => (Some(s), None),
-        Err(e) => (None, Some(format!("{e:#}"))),
-    };
-    Ok(Json(json!({
-        "item": item.as_ref().map(|i| json!({ "title": i.display_name(), "local_path": i.local_path })),
-        "local": local,
-        "wants": wants,
-        "remote": remote,
-        "remote_error": remote_error,
-        "languages": ctx.app.settings().subtitle_languages,
-    })))
+    let app = ctx.app.clone();
+    let v = blocking(move || {
+        let st = app.subs.status(&app, &r)?;
+        let item = app.db.item(&r)?;
+        let mut v = serde_json::to_value(&st)?;
+        v["item"] =
+            json!(item.map(|i| json!({ "title": i.display_name(), "local_path": i.local_path })));
+        Ok(v)
+    })
+    .await?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -1265,19 +1284,19 @@ async fn subs_search(
     if lang.is_empty() {
         return Err(ApiError::bad("language required"));
     }
-    let r = item_ref(sid.clone(), rk.clone());
-    let c = conn(&ctx, &sid).await?;
-    let mut cands = c.search_subtitles(&rk, &lang).await.map_err(upstream)?;
-    match adapters::opensubtitles_search(&ctx.app, &r, &lang).await {
-        Ok(mut more) => cands.append(&mut more),
-        Err(e) => tracing::debug!("opensubtitles search: {e:#}"),
-    }
-    Ok(Json(json!(cands)))
+    let r = item_ref(sid, rk);
+    let res = ctx
+        .app
+        .subs
+        .search(&ctx.app, &r, &lang)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(json!(res)))
 }
 
 #[derive(Deserialize)]
 struct FetchBody {
-    candidate: SubtitleCandidate,
+    candidate: crate::subs::Candidate,
 }
 
 async fn subs_fetch(
@@ -1286,10 +1305,13 @@ async fn subs_fetch(
     Json(b): Json<FetchBody>,
 ) -> ApiResult {
     let r = item_ref(sid, rk);
-    let id = adapters::fetch_subtitle_candidate(&ctx.app, &r, &b.candidate)
+    let sub = ctx
+        .app
+        .subs
+        .fetch(&ctx.app, &r, &b.candidate)
         .await
         .map_err(upstream)?;
-    Ok(Json(json!({ "ok": true, "id": id })))
+    Ok(Json(json!({ "ok": true, "subtitle": sub })))
 }
 
 async fn subs_want(
@@ -1302,12 +1324,16 @@ async fn subs_want(
         return Err(ApiError::bad("invalid language"));
     }
     let r = item_ref(sid, rk);
-    ctx.app.db.reset_subtitle_want(&r, &lang)?;
-    ctx.app.subs.kick();
-    ctx.app.emit(AppEvent::SubtitlesChanged {
-        server_id: r.server_id.clone(),
-        rating_key: r.rating_key.clone(),
-    });
+    ctx.app
+        .subs
+        .want(&ctx.app, &r, &lang)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn subs_retry(State(ctx): State<Ctx>, Path((sid, rk)): Path<(String, String)>) -> ApiResult {
+    let r = item_ref(sid, rk);
+    ctx.app.subs.retry(&ctx.app, &r)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1316,8 +1342,6 @@ struct ImportBody {
     path: String,
     #[serde(default)]
     language: Option<String>,
-    #[serde(default)]
-    forced: bool,
 }
 
 async fn subs_import(
@@ -1326,75 +1350,23 @@ async fn subs_import(
     Json(b): Json<ImportBody>,
 ) -> ApiResult {
     let r = item_ref(sid, rk);
-    let item = ctx
+    let path = std::path::PathBuf::from(b.path.trim().trim_matches('"'));
+    let lang = b
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let sub = ctx
         .app
-        .db
-        .item(&r)?
-        .ok_or_else(|| ApiError::not_found("item not known"))?;
-    let media = item
-        .local_path
-        .clone()
-        .ok_or_else(|| ApiError::bad("item is not downloaded"))?;
-    let src = std::path::PathBuf::from(b.path.trim().trim_matches('"'));
-    let ext = src
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !adapters::SUB_EXTS.contains(&ext.as_str()) {
-        return Err(ApiError::bad(format!("not a subtitle file (.{ext})")));
-    }
-    if !src.is_file() {
-        return Err(ApiError::bad("file not found"));
-    }
-    let lang = b.language.clone().filter(|l| !l.trim().is_empty());
-    let target = adapters::subtitle_target(
-        std::path::Path::new(&media),
-        lang.as_deref(),
-        &ext,
-        b.forced,
-        false,
-    )?;
-    std::fs::copy(&src, &target).map_err(|e| ApiError::bad(format!("copy failed: {e}")))?;
-    let id = ctx.app.db.add_subtitle(&Subtitle {
-        id: 0,
-        server_id: r.server_id.clone(),
-        rating_key: r.rating_key.clone(),
-        language: lang,
-        codec: Some(ext),
-        source: "manual".into(),
-        forced: b.forced,
-        hearing_impaired: false,
-        title: src.file_name().map(|n| n.to_string_lossy().into_owned()),
-        local_path: target.to_string_lossy().into_owned(),
-        created_at: now_ms(),
-    })?;
-    ctx.app.emit(AppEvent::SubtitlesChanged {
-        server_id: r.server_id.clone(),
-        rating_key: r.rating_key.clone(),
-    });
-    Ok(Json(json!({ "ok": true, "id": id })))
+        .subs
+        .import_file(&ctx.app, &r, &path, lang)
+        .await
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "subtitle": sub })))
 }
 
 async fn subs_delete(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
-    let s = ctx
-        .app
-        .db
-        .delete_subtitle(id)?
-        .ok_or_else(|| ApiError::not_found("no such subtitle"))?;
-    let p = std::path::Path::new(&s.local_path);
-    let ext = p
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if adapters::SUB_EXTS.contains(&ext.as_str()) && p.is_file() {
-        if let Err(e) = std::fs::remove_file(p) {
-            tracing::warn!("delete subtitle file {}: {e}", p.display());
-        }
-    }
-    ctx.app.emit(AppEvent::SubtitlesChanged {
-        server_id: s.server_id,
-        rating_key: s.rating_key,
-    });
+    ctx.app.subs.delete(&ctx.app, id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1488,13 +1460,17 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult {
     let servers = app.db.servers()?;
     let online_any = servers
         .iter()
-        .any(|s| ctx.live.is_online(&s.id) == Some(true));
+        .any(|s| app.sync.server_online(&s.id) == Some(true));
+    let mut sync = json!(app.sync.status(app));
+    if let Some(o) = sync.as_object_mut() {
+        o.remove("servers"); // reported per server below
+    }
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "signed_in": app.db.account_token()?.is_some(),
         "online": online_any,
         "servers": server_views(&ctx, &servers),
-        "sync": *ctx.live.last_sync.lock().unwrap(),
+        "sync": sync,
         "disk_free_bytes": free,
         "min_free_bytes": settings.min_free_space_mb * 1024 * 1024,
         "media_dir": settings.media_dir,
@@ -1507,7 +1483,7 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult {
             "completed": count(DownloadState::Completed),
             "speed_bps": ctx.live.total_speed(),
         },
-        "player": player_json(&ctx),
+        "player": player_json(&ctx, false),
     })))
 }
 

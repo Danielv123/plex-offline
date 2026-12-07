@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod extra;
 pub mod json;
+mod ui_meta;
 #[cfg(test)]
 mod live_tests;
 mod server;

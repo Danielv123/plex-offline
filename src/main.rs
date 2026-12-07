@@ -108,6 +108,8 @@ fn main() -> anyhow::Result<()> {
 
     tracing::info!("shutting down");
     app.shutdown.cancel();
+    // Close the player window and record the final position (blocking, bounded wait).
+    app.player.shutdown();
     rt.shutdown_timeout(std::time::Duration::from_secs(5));
     drop(instance);
     Ok(())

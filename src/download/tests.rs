@@ -599,6 +599,7 @@ struct TestBackend {
     items: Mutex<HashMap<String, Item>>,
     dead: HashSet<String>,
     invalidations: AtomicUsize,
+    mock_files: Option<Arc<MockState>>,
 }
 
 impl Backend for TestBackend {
@@ -639,6 +640,28 @@ impl Backend for TestBackend {
         _p: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move { Ok(b"jpegdata".to_vec()) })
+    }
+    fn part_status<'a>(
+        &'a self,
+        _app: &'a Arc<App>,
+        r: &'a ItemRef,
+    ) -> BoxFuture<'a, Result<Option<PartStatus>>> {
+        // Like PMS `checkFiles=1`: report a file as missing on disk when the mock has no part.
+        Box::pin(async move {
+            let key = lock(&self.items)
+                .get(&r.rating_key)
+                .and_then(|i| i.part_key.clone());
+            let Some(key) = key else { return Ok(None) };
+            let exists = self
+                .mock_files
+                .as_ref()
+                .map(|m| lock(&m.files).contains_key(&key));
+            Ok(Some(PartStatus {
+                exists,
+                accessible: exists,
+                file: Some(format!("/data/Media/TV/{}.mp4", r.rating_key)),
+            }))
+        })
     }
 }
 
@@ -682,6 +705,7 @@ impl Env {
             items: Mutex::new(HashMap::new()),
             dead: ["dead".to_string()].into_iter().collect(),
             invalidations: AtomicUsize::new(0),
+            mock_files: Some(mock.st.clone()),
         });
         let app = Self::make_app(dir.path(), db, env_backend.clone());
         app.db
@@ -1075,7 +1099,11 @@ async fn download_manager_404_refreshes_part_key() {
     .await;
     let err = env.app.db.download(id2).unwrap().unwrap().error.unwrap();
     assert!(
-        err.contains("no longer available") && err.contains("404"),
+        err.contains("no longer available")
+            && err.contains("404")
+            && err.contains("missing on the server's disk")
+            && err.contains("702.mp4")
+            && err.contains("ask the server owner"),
         "{err}"
     );
     env.app.shutdown.cancel();
@@ -1212,6 +1240,91 @@ fn download_priority_layout() {
     assert_eq!(group_of(-GROUP + 20_007), -1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn download_manager_rule_enqueues_across_sync_runs_stay_in_order() {
+    let env = Env::new(1, 0).await;
+    let dm = &env.app.downloads;
+    let rule = Some(3);
+    let (e1, _) = env.add_episode("srv", "11", "Ruled", 1, 1, 50_000);
+    let (e2, _) = env.add_episode("srv", "12", "Ruled", 1, 2, 50_000);
+    let (e3, _) = env.add_episode("srv", "13", "Ruled", 1, 3, 50_000);
+    let (e4, _) = env.add_episode("srv", "14", "Ruled", 1, 4, 50_000);
+    let (e5, _) = env.add_episode("srv", "15", "Ruled", 2, 1, 50_000);
+    let (other, _) = env.add_episode("srv", "21", "Other", 1, 1, 50_000);
+    let (movie, _) = env.add_episode("srv", "31", "Film", 0, 0, 50_000);
+    let p = |id| env.app.db.download(id).unwrap().unwrap().priority;
+
+    // Sync run 1: E1, E2 one at a time; they share a group and are ordered.
+    let i1 = dm.enqueue(&env.app, &e1.item_ref(), rule).await.unwrap();
+    let i2 = dm.enqueue(&env.app, &e2.item_ref(), rule).await.unwrap();
+    assert_eq!(group_of(p(i1)), group_of(p(i2)));
+    assert!(p(i1) < p(i2));
+    DownloadManager::start(env.app.clone());
+    env.wait_for("run 1", 10, |a| all_completed(a, &[i1, i2]))
+        .await;
+
+    // Meanwhile other things were queued manually.
+    let io = dm.enqueue(&env.app, &other.item_ref(), None).await.unwrap();
+    let im = dm.enqueue(&env.app, &movie.item_ref(), None).await.unwrap();
+    dm.pause(&env.app, io).unwrap();
+    dm.pause(&env.app, im).unwrap();
+
+    // Sync run 2 (E1/E2 completed): E4 first, then E3 in a later run, then S2E1.
+    let i4 = dm.enqueue(&env.app, &e4.item_ref(), rule).await.unwrap();
+    let i3 = dm.enqueue(&env.app, &e3.item_ref(), rule).await.unwrap();
+    let i5 = dm.enqueue(&env.app, &e5.item_ref(), rule).await.unwrap();
+    // A later sync run re-enqueues the same items: priorities must be stable.
+    let before = (p(i3), p(i4), p(i5));
+    for it in [&e5, &e3, &e4] {
+        dm.enqueue(&env.app, &it.item_ref(), rule).await.unwrap();
+    }
+    assert_eq!(before, (p(i3), p(i4), p(i5)));
+    assert_eq!(group_of(p(i3)), group_of(p(i4)));
+    assert_eq!(group_of(p(i4)), group_of(p(i5)));
+    assert!(p(i3) < p(i4) && p(i4) < p(i5));
+    // The show's new group comes after things queued before it (FIFO between groups).
+    assert!(p(io) < p(im) && p(im) < p(i3));
+    // Moving the show keeps its internal order, and re-enqueueing keeps the moved position.
+    dm.move_to_top(&env.app, i5).unwrap();
+    assert!(p(i3) < p(i4) && p(i4) < p(i5) && p(i5) < p(io));
+    dm.enqueue(&env.app, &e4.item_ref(), rule).await.unwrap();
+    assert!(p(i3) < p(i4) && p(i4) < p(i5) && p(i5) < p(io));
+
+    env.wait_for("run 2", 10, |a| all_completed(a, &[i3, i4, i5]))
+        .await;
+    let order: Vec<String> = env.mock.log().into_iter().map(|l| l.0).collect();
+    let pos = |rk: &str| {
+        order
+            .iter()
+            .position(|p| p.contains(&format!("/{rk}/")))
+            .unwrap()
+    };
+    assert!(
+        pos("11") < pos("12")
+            && pos("12") < pos("13")
+            && pos("13") < pos("14")
+            && pos("14") < pos("15"),
+        "{order:?}"
+    );
+    env.app.shutdown.cancel();
+}
+
+#[test]
+fn download_part_status_parsing() {
+    let j = br#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"key":"/library/parts/1/2/file.mp4","file":"/data/x.mp4","exists":false,"accessible":false}]}]}]}}"#;
+    let s = PartStatus::from_metadata_json(j).unwrap();
+    assert_eq!(
+        (s.exists, s.accessible, s.file.as_deref()),
+        (Some(false), Some(false), Some("/data/x.mp4"))
+    );
+    let j = br#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"exists":"1"}]}]}]}}"#;
+    assert_eq!(
+        PartStatus::from_metadata_json(j).unwrap().exists,
+        Some(true)
+    );
+    assert!(PartStatus::from_metadata_json(b"{}").is_none());
+}
+
 // ------------------------------------------------------------------ live (real server)
 
 /// Downloads ~50 MB of a real part from the owned server through the transfer core, "kills" it,
@@ -1220,7 +1333,9 @@ fn download_priority_layout() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn download_live_partial_resume_matches_server() {
-    let secrets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev-secrets");
+    let secrets = std::env::var_os("PLEX_DEV_SECRETS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev-secrets"));
     let token = std::fs::read_to_string(secrets.join("account_token.txt"))
         .expect("dev-secrets/account_token.txt");
     let dir = tempfile::tempdir().unwrap();
@@ -1309,4 +1424,109 @@ async fn download_live_partial_resume_matches_server() {
         "resumed bytes differ from server"
     );
     println!("live: resumed region matches server");
+}
+
+/// Diagnostic: inspect an item's Media/Part on every server and probe the part with a Range GET.
+/// `PROBE_RK=50895 cargo test download_live_probe -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn download_live_probe_part() {
+    let rk = std::env::var("PROBE_RK").unwrap_or_else(|_| "50895".into());
+    let secrets = std::env::var_os("PLEX_DEV_SECRETS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev-secrets"));
+    let token = std::fs::read_to_string(secrets.join("account_token.txt")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("probe.db")).unwrap();
+    db.kv_set("client_id", "plex-offline-devtest").unwrap();
+    db.set_account_token(Some(token.trim())).unwrap();
+    let app = App::new(db, Paths::for_dir(dir.path().to_path_buf())).unwrap();
+    for s in app.plex.refresh_servers().await.unwrap() {
+        println!("== server {} owned={}", s.name, s.owned);
+        let conn = match app.plex.connect(&s.id).await {
+            Ok(c) => c,
+            Err(e) => {
+                println!("   connect failed: {e:#}");
+                continue;
+            }
+        };
+        let raw = conn
+            .get_bytes(&format!("/library/metadata/{rk}?checkFiles=1"))
+            .await;
+        match &raw {
+            Ok(b) => {
+                let txt = String::from_utf8_lossy(b);
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap_or_default();
+                let md = &v["MediaContainer"]["Metadata"][0];
+                println!(
+                    "   title={} type={} show={} s{}e{}",
+                    md["title"], md["type"], md["grandparentTitle"], md["parentIndex"], md["index"]
+                );
+                for m in md["Media"].as_array().cloned().unwrap_or_default() {
+                    println!(
+                        "   Media id={} container={} parts={}",
+                        m["id"],
+                        m["container"],
+                        m["Part"].as_array().map(|a| a.len()).unwrap_or(0)
+                    );
+                    for p in m["Part"].as_array().cloned().unwrap_or_default() {
+                        println!(
+                            "     Part key={} size={} file={} accessible={} exists={}",
+                            p["key"], p["size"], p["file"], p["accessible"], p["exists"]
+                        );
+                    }
+                }
+            }
+            Err(e) => println!("   metadata failed: {e:#}"),
+        }
+        match conn.details(&rk).await {
+            Ok(d) => {
+                let key = d.item.part_key.clone().unwrap_or_default();
+                println!("   details part_key={key} size={:?}", d.item.part_size);
+                for (label, start) in [
+                    ("range 0", Some(0)),
+                    ("range 1000", Some(1000)),
+                    ("no range", None),
+                ] {
+                    match conn.get_stream(&key, start).await {
+                        Ok(r) => println!(
+                            "   get_stream {label}: {} cr={:?}",
+                            r.status(),
+                            r.headers().get("content-range")
+                        ),
+                        Err(e) => println!("   get_stream {label}: error {e:#}"),
+                    }
+                }
+                let url = part_url(&conn.base_url, &key);
+                let r = http()
+                    .get(&url)
+                    .header("X-Plex-Token", conn.token.clone())
+                    .header("Range", "bytes=1000-")
+                    .send()
+                    .await;
+                match r {
+                    Ok(r) => println!(
+                        "   our request: {} cr={:?}",
+                        r.status(),
+                        r.headers().get("content-range")
+                    ),
+                    Err(e) => println!("   our request error: {e}"),
+                }
+                let backend: Arc<dyn Backend> = Arc::new(PlexBackend);
+                let r = ItemRef {
+                    server_id: s.id.clone(),
+                    rating_key: rk.clone(),
+                };
+                let e = TransferError::Http {
+                    status: 404,
+                    message: "Not Found".into(),
+                };
+                println!(
+                    "   404 message: {}",
+                    missing_file_message(&app, &backend, &r, &e).await
+                );
+            }
+            Err(e) => println!("   details failed: {e:#}"),
+        }
+    }
 }

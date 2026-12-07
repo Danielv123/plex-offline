@@ -2,7 +2,7 @@
 use super::*;
 use crate::app::{App, Paths};
 use crate::db::Db;
-use crate::model::{ItemKind, Subtitle, WatchState};
+use crate::model::{ItemKind, ItemRef, Subtitle, WatchState};
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
 use tower::ServiceExt;
@@ -308,7 +308,7 @@ async fn web_downloads_and_rules() {
         server_id: "srv".into(),
         rating_key: "e1".into(),
     };
-    let id = db.enqueue_download(&r1, 5, None).unwrap();
+    let id = db.enqueue_download(&r1, 2 * 10_000_000 + 5, None).unwrap();
     db.set_download_progress(id, 617, Some(1234)).unwrap();
     let (s, v) = send(
         &c,
@@ -326,7 +326,7 @@ async fn web_downloads_and_rules() {
                 server_id: "srv".into(),
                 rating_key: "x".into(),
             },
-            1,
+            10_000_000 + 1,
             None,
         )
         .unwrap();
@@ -343,6 +343,30 @@ async fn web_downloads_and_rules() {
     assert!(
         db.download(id).unwrap().unwrap().priority < db.download(other).unwrap().unwrap().priority
     );
+    // ...and back down.
+    let (s, _) = send(
+        &c,
+        json_req(
+            "POST",
+            &format!("/api/downloads/{id}/down"),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        db.download(id).unwrap().unwrap().priority > db.download(other).unwrap().unwrap().priority
+    );
+    let (s, _) = send(
+        &c,
+        json_req(
+            "POST",
+            &format!("/api/downloads/{id}/bogus"),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = send(
         &c,
         json_req("POST", "/api/downloads/99999/pause", serde_json::json!({})),

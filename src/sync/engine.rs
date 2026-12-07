@@ -32,19 +32,13 @@ pub struct PlannedItem {
     pub rank: i64,
     /// Group within the rule (one show / movie per group for On Deck and Watchlist).
     pub group: i64,
-    pub priority: i64,
     pub title: String,
     pub season_index: Option<i32>,
     pub episode_index: Option<i32>,
 }
 
-/// Queue priority (lower = earlier): rank first, so the next episode of *every* rule/show is
-/// downloaded before the second episode of any; then rule id; then group within the rule.
-pub fn priority(rank: i64, rule_id: i64, group: i64) -> i64 {
-    rank.clamp(0, 1_000_000) * 1_000_000_000
-        + rule_id.clamp(0, 999_999) * 1000
-        + group.clamp(0, 999)
-}
+/// Watchlist rules: total planned items are capped at `keep_unwatched * WATCHLIST_CAP_FACTOR`.
+const WATCHLIST_CAP_FACTOR: usize = 3;
 
 fn next_backoff(cur: Option<Duration>) -> Duration {
     match cur {
@@ -319,12 +313,23 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
             rating_key: key.clone(),
         };
         let Some(rem) = remote.get(key) else {
-            // Not returned: item removed from the server (or not visible). Leave local as is.
-            tracing::debug!(
-                "sync: no remote watch state for {}/{}",
-                r.server_id,
-                r.rating_key
-            );
+            // Not returned by the server: the item no longer exists there (404 for that key).
+            // A pending local change can never be pushed, so drop the dirty flag (keeps the
+            // local state for display) and count it for the status.
+            let dirty = app.db.watch_state(&r)?.filter(|w| w.dirty);
+            if let Some(w) = dirty {
+                tracing::warn!(
+                    "sync: {}/{} is gone from the server; dropping its unpushed watch state",
+                    r.server_id,
+                    r.rating_key
+                );
+                app.db.clear_dirty(&r, w.local_updated_at)?;
+                app.sync.inner().status.dropped_missing += 1;
+                app.emit(AppEvent::WatchStateChanged {
+                    server_id: r.server_id.clone(),
+                    rating_key: r.rating_key.clone(),
+                });
+            }
             continue;
         };
         let changed = {
@@ -399,6 +404,7 @@ async fn push_one(
 ) -> Result<()> {
     let plan = merge::push_plan(ws, Some(rem));
     let key = ws.rating_key.as_str();
+    // Order matters: unscrobble clears the remote resume point, so progress goes last.
     if plan.unscrobble {
         timed(conn.unscrobble(key)).await.context("unscrobble")?;
     }
@@ -694,7 +700,6 @@ fn planned(
                 rule_id: rule.id,
                 rank: i as i64,
                 group: group as i64,
-                priority: priority(i as i64, rule.id, group as i64),
                 title: e.map(|e| e.title.clone()).unwrap_or_default(),
                 season_index: e.and_then(|e| e.season_index),
                 episode_index: e.and_then(|e| e.episode_index),
@@ -771,13 +776,16 @@ pub(super) async fn plan_rule(
             }
         }
         RuleKind::Watchlist => {
-            // N = number of watchlist entries kept (movies: the movie; shows: the next N
-            // unwatched episodes of that show, like On Deck).
+            // N = keep_unwatched = number of watchlist entries kept. A movie entry is the
+            // movie (if unwatched); a show entry contributes its next N unwatched episodes
+            // (same window as a Show rule). The total number of planned items is capped at
+            // N * WATCHLIST_CAP_FACTOR so a few shows cannot flood the queue.
             let list = timed(app.plex.watchlist(conn)).await.context("watchlist")?;
             cache_remote(app, &conn.server_id, &list);
+            let cap = keep * WATCHLIST_CAP_FACTOR;
             let mut taken = 0usize;
             for (g, e) in list.iter().enumerate() {
-                if taken >= keep {
+                if taken >= keep || out.len() >= cap {
                     break;
                 }
                 match e.kind.as_str() {
@@ -794,9 +802,10 @@ pub(super) async fn plan_rule(
                     }
                     "show" => match episodes_of(app, conn, &e.rating_key, cache).await {
                         Ok(eps) => {
+                            let room = keep.min(cap - out.len());
                             let keys = window::show_window(
                                 eff.episodes(&eps),
-                                keep,
+                                room,
                                 rule.include_specials,
                             );
                             if !keys.is_empty() {
@@ -818,17 +827,19 @@ pub(super) async fn plan_rule(
 
 async fn run_rules(app: &Arc<App>, conn: &ServerConn, rules: &[&Rule], errors: &mut Vec<String>) {
     let mut cache = HashMap::new();
-    // ref -> best (lowest) priority planned item
-    let mut wanted: HashMap<ItemRef, PlannedItem> = HashMap::new();
+    // Planned items in rule order (rule id), deduplicated: the first rule wanting an item owns it.
+    // Queue priority is the download module's business (group per show, season/episode order,
+    // user-movable groups), so we only enqueue and never touch priorities.
+    let mut seen: HashSet<ItemRef> = HashSet::new();
+    let mut items: Vec<PlannedItem> = Vec::new();
+    let mut rules: Vec<&Rule> = rules.to_vec();
+    rules.sort_by_key(|r| r.id);
     for rule in rules {
         match plan_rule(app, conn, rule, &mut cache).await {
-            Ok(items) => {
-                for it in items {
-                    match wanted.get(&it.item_ref) {
-                        Some(cur) if cur.priority <= it.priority => {}
-                        _ => {
-                            wanted.insert(it.item_ref.clone(), it);
-                        }
+            Ok(planned) => {
+                for it in planned {
+                    if seen.insert(it.item_ref.clone()) {
+                        items.push(it);
                     }
                 }
             }
@@ -842,8 +853,6 @@ async fn run_rules(app: &Arc<App>, conn: &ServerConn, rules: &[&Rule], errors: &
             }
         }
     }
-    let mut items: Vec<PlannedItem> = wanted.into_values().collect();
-    items.sort_by_key(|i| i.priority);
     let mut enqueued = 0;
     for it in items {
         match ensure_download(app, &it).await {
@@ -879,23 +888,20 @@ async fn run_rules(app: &Arc<App>, conn: &ServerConn, rules: &[&Rule], errors: &
     app.downloads.kick();
 }
 
-/// Make sure a planned item is queued with the planned priority. Returns true if enqueued now.
+/// Make sure a planned item has a download. Existing downloads are left alone (their priority
+/// may have been changed by the user); failed ones are re-enqueued at most every 30 min.
+/// Returns true if enqueued now.
 async fn ensure_download(app: &Arc<App>, it: &PlannedItem) -> Result<bool> {
     match app.db.download_for(&it.item_ref)? {
         Some(d)
             if d.state != DownloadState::Failed || now_ms() - d.updated_at < FAILED_RETRY_MS =>
         {
-            if d.priority != it.priority {
-                app.downloads.set_priority(app, d.id, it.priority)?;
-            }
             Ok(false)
         }
         _ => {
-            let id = app
-                .downloads
+            app.downloads
                 .enqueue(app, &it.item_ref, Some(it.rule_id))
                 .await?;
-            app.downloads.set_priority(app, id, it.priority)?;
             Ok(true)
         }
     }

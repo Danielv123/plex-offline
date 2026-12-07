@@ -1,5 +1,4 @@
 //! Service-level tests (local state updates) + live `#[ignore]` test.
-use super::engine::priority;
 use super::window::{self, EpisodeState};
 use super::*;
 use crate::app::{App, Paths};
@@ -103,15 +102,6 @@ fn playing_tracking() {
         .record_stop(&app, &r("4"), 2000, 1_000_000)
         .unwrap();
     assert!(!app.sync.is_playing(&r("4")));
-}
-
-#[test]
-fn priorities_interleave_rules() {
-    // First episode of every rule before the second of any; rule order then group order.
-    assert!(priority(0, 99, 5) < priority(1, 1, 0));
-    assert!(priority(0, 1, 0) < priority(0, 2, 0));
-    assert!(priority(0, 1, 0) < priority(0, 1, 1));
-    assert!(priority(1, 1, 0) < priority(1, 2, 0));
 }
 
 /// Live: compute the Show-rule window for "Criminal Minds" on the owned server. Read-only.

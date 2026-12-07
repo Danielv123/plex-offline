@@ -64,6 +64,49 @@ pub trait Backend: Send + Sync {
         server_id: &'a str,
         path: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>>>;
+    /// Ask the server whether the item's file exists on its disk (diagnostics for 404s).
+    fn part_status<'a>(
+        &'a self,
+        _app: &'a Arc<App>,
+        _r: &'a ItemRef,
+    ) -> BoxFuture<'a, Result<Option<PartStatus>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Server-side view of a media part (`/library/metadata/{rk}?checkFiles=1`).
+#[derive(Clone, Debug, Default)]
+pub struct PartStatus {
+    pub exists: Option<bool>,
+    pub accessible: Option<bool>,
+    /// Path of the file on the server's disk.
+    pub file: Option<String>,
+}
+
+impl PartStatus {
+    /// Parse the first Media/Part of a metadata response.
+    pub fn from_metadata_json(bytes: &[u8]) -> Option<PartStatus> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let p = v
+            .get("MediaContainer")?
+            .get("Metadata")?
+            .get(0)?
+            .get("Media")?
+            .get(0)?
+            .get("Part")?
+            .get(0)?;
+        let flag = |k: &str| match p.get(k)? {
+            serde_json::Value::Bool(b) => Some(*b),
+            serde_json::Value::Number(n) => n.as_i64().map(|n| n != 0),
+            serde_json::Value::String(s) => Some(s == "1" || s == "true"),
+            _ => None,
+        };
+        Some(PartStatus {
+            exists: flag("exists"),
+            accessible: flag("accessible"),
+            file: p.get("file").and_then(|f| f.as_str()).map(String::from),
+        })
+    }
 }
 
 struct PlexBackend;
@@ -103,6 +146,62 @@ impl Backend for PlexBackend {
             c.get_bytes(path).await
         })
     }
+    fn part_status<'a>(
+        &'a self,
+        app: &'a Arc<App>,
+        r: &'a ItemRef,
+    ) -> BoxFuture<'a, Result<Option<PartStatus>>> {
+        Box::pin(async move {
+            let c = app.plex.connect(&r.server_id).await?;
+            let b = c
+                .get_bytes(&format!("/library/metadata/{}?checkFiles=1", r.rating_key))
+                .await?;
+            Ok(PartStatus::from_metadata_json(&b))
+        })
+    }
+}
+
+/// User-facing explanation for a part the server answers 404/410 for.
+async fn missing_file_message(
+    app: &Arc<App>,
+    backend: &Arc<dyn Backend>,
+    r: &ItemRef,
+    e: &TransferError,
+) -> String {
+    let server = app.db.server(&r.server_id).ok().flatten();
+    let name = server
+        .as_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "the server".into());
+    let owned = server.as_ref().map(|s| s.owned).unwrap_or(false);
+    let status = backend.part_status(app, r).await.ok().flatten();
+    let detail = match &status {
+        Some(PartStatus {
+            exists: Some(false),
+            file,
+            ..
+        })
+        | Some(PartStatus {
+            accessible: Some(false),
+            file,
+            ..
+        }) => {
+            let base = file
+                .as_deref()
+                .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f).to_string())
+                .map(|f| format!(" (\"{f}\")"))
+                .unwrap_or_default();
+            format!("{name} still lists this item, but its video file{base} is missing on the server's disk")
+        }
+        _ => format!("{name} no longer serves this item's video file"),
+    };
+    let advice = if owned {
+        "Check that the media drive/folder is available to your Plex server and rescan the library, then retry."
+            .to_string()
+    } else {
+        format!("{name} is shared with you: ask the server owner to fix the file or rescan the library, then retry.")
+    };
+    format!("File is no longer available on the server ({e}): {detail}. {advice}")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1179,14 +1278,18 @@ async fn process(
             }
             Err(e @ (TransferError::Http { .. } | TransferError::SizeMismatch { .. })) => {
                 // The part key/size may change after a server re-scan: refresh once and retry.
+                let is_gone = matches!(
+                    e,
+                    TransferError::Http {
+                        status: 404 | 410,
+                        ..
+                    }
+                );
                 if refreshed {
-                    return Outcome::Failed(match e {
-                        TransferError::Http {
-                            status: 404 | 410, ..
-                        } => {
-                            format!("File is no longer available on the server ({e})")
-                        }
-                        _ => e.to_string(),
+                    return Outcome::Failed(if is_gone {
+                        missing_file_message(app, &backend, &r, &e).await
+                    } else {
+                        e.to_string()
                     });
                 }
                 refreshed = true;
@@ -1203,9 +1306,11 @@ async fn process(
                     || matches!(e, TransferError::SizeMismatch { .. });
                 let key_changed = fresh.part_key != item.part_key;
                 if !size_changed && !key_changed {
-                    return Outcome::Failed(format!(
-                        "File is no longer available on the server ({e})"
-                    ));
+                    return Outcome::Failed(if is_gone {
+                        missing_file_message(app, &backend, &r, &e).await
+                    } else {
+                        e.to_string()
+                    });
                 }
                 if size_changed {
                     tracing::warn!("download {}: remote file changed, restarting", d.id);

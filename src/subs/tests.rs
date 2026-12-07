@@ -28,6 +28,30 @@ fn found(id: i64, lang: &str, hash: bool, hi: bool, dl: i64) -> opensubtitles::F
         from_trusted: false,
         season: None,
         episode: None,
+        feature_name: None,
+    }
+}
+
+fn ep_item(show: &str, s: i32, e: i32) -> Item {
+    Item {
+        server_id: "srv".into(),
+        rating_key: "42".into(),
+        kind: ItemKind::Episode,
+        title: "Ep".into(),
+        year: None,
+        summary: None,
+        duration_ms: Some(22 * 60_000),
+        thumb: None,
+        show_title: Some(show.into()),
+        show_rating_key: None,
+        season_index: Some(s),
+        episode_index: Some(e),
+        part_key: Some("/library/parts/99/123/file.mkv".into()),
+        part_size: None,
+        container: None,
+        local_path: None,
+        local_thumb: None,
+        updated_at: 0,
     }
 }
 
@@ -93,13 +117,14 @@ fn os_ranking() {
 
 #[test]
 fn merged_ranking() {
+    let it = ep_item("Show", 1, 2);
     let mut c = vec![
-        candidate_from_os(found(1, "en", false, false, 1000)),
-        candidate_from_plex(pc("p1", "eng", false, false, false, 80)),
-        candidate_from_plex(pc("p2", "eng", true, false, false, 70)),
-        candidate_from_os(found(2, "en", true, false, 5)),
-        candidate_from_plex(pc("p3", "eng", true, false, true, 100)),
-        candidate_from_plex(pc("p4", "eng", true, true, false, 100)),
+        candidate_from_os(found(1, "en", false, false, 1000), &it),
+        candidate_from_plex(pc("p1", "eng", false, false, false, 80), &it),
+        candidate_from_plex(pc("p2", "eng", true, false, false, 70), &it),
+        candidate_from_os(found(2, "en", true, false, 5), &it),
+        candidate_from_plex(pc("p3", "eng", true, false, true, 100), &it),
+        candidate_from_plex(pc("p4", "eng", true, true, false, 100), &it),
     ];
     rank_candidates(&mut c, "eng");
     let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
@@ -111,6 +136,45 @@ fn merged_ranking() {
     let back: Candidate = serde_json::from_str(&json).unwrap();
     assert_eq!(back.id, "p2");
     assert_eq!(back.source, CAND_PLEX);
+    // a mismatching release name sinks below everything else of the same language
+    let mut bad = pc("bad", "eng", true, false, false, 999);
+    bad.title = Some("Other.Show.S05E02".into());
+    let mut good = pc("good", "eng", false, false, false, 1);
+    good.title = Some("Show.S01E02.WEB".into());
+    let mut c = vec![candidate_from_plex(bad, &it), candidate_from_plex(good, &it)];
+    assert_eq!(c[0].confidence, "mismatch");
+    assert_eq!(c[1].confidence, "confirmed");
+    rank_candidates(&mut c, "eng");
+    assert_eq!(c[0].id, "good");
+}
+
+#[test]
+fn uncertain_then_needs_manual() {
+    let db = Db::open_in_memory().unwrap();
+    db.want_subtitle(&r(), "nor").unwrap();
+    let mut prev: Option<String> = None;
+    for i in 1..NOT_FOUND_LIMIT {
+        record(&db, &r(), "nor", &[Outcome::Uncertain, Outcome::NoResults], prev.as_deref()).unwrap();
+        let (state, err) = want_state(&db, "nor").unwrap();
+        assert_eq!(state, "pending");
+        assert!(err.as_deref().unwrap().starts_with(UNCERTAIN_PREFIX), "{err:?}");
+        assert_eq!(no_results_count(err.as_deref()), i);
+        // long backoff like "no results"
+        assert!(next_try(i, Some(0), err.as_deref()) >= 6 * 3_600_000);
+        prev = err;
+    }
+    record(&db, &r(), "nor", &[Outcome::Uncertain], prev.as_deref()).unwrap();
+    let (state, err) = want_state(&db, "nor").unwrap();
+    assert_eq!(state, "needs_manual");
+    assert!(err.unwrap().contains("pick one manually"));
+    // needs_manual is not picked up by the worker
+    assert!(db.pending_subtitle_wants().unwrap().is_empty());
+}
+
+#[test]
+fn part_ids() {
+    assert_eq!(part_id_from_key("/library/parts/249392/1575855587/file.mkv"), Some(249392));
+    assert_eq!(part_id_from_key("/library/streams/1"), None);
 }
 
 #[test]
@@ -264,9 +328,12 @@ fn misc_helpers() {
     assert!(!satisfied(&forced, None, "no"));
 }
 
-/// Live: owned server, Criminal Minds S04E07 (ratingKey 126433) has no English text subs.
-/// Searches, selects and downloads English through the server, validates it is SRT.
+/// Live: owned server, Criminal Minds S04E07 (ratingKey 126433; no English text subs of its own).
+/// Searches English through the server, checks the auto-pick rules accept a confirmed match,
+/// selects + downloads it via `plex_select_fetch`, runs the content checks, and verifies the
+/// item's subtitle selection on the server is exactly what it was before.
 /// Run: cargo test subs::tests::live_plex -- --ignored --nocapture
+/// (secrets dir override: PLEX_OFFLINE_DEV_SECRETS)
 #[tokio::test]
 #[ignore]
 async fn live_plex_search_select_fetch() {
@@ -274,49 +341,59 @@ async fn live_plex_search_select_fetch() {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("dev-secrets"));
     let token = std::fs::read_to_string(root.join("account_token.txt")).expect("dev-secrets/account_token.txt");
+    let data = tempfile::tempdir().unwrap();
     let db = Db::open_in_memory().unwrap();
     db.set_account_token(Some(token.trim())).unwrap();
-    let plex = crate::plex::Plex::new(db.clone(), db.client_id().unwrap()).unwrap();
-    let servers = plex.refresh_servers().await.expect("refresh servers");
-    let owned = servers.iter().find(|s| s.owned).expect("owned server");
-    let conn = plex.connect(&owned.id).await.expect("connect");
+    let app = crate::app::App::new(db, crate::app::Paths::for_dir(data.path().to_path_buf())).unwrap();
+    let servers = app.plex.refresh_servers().await.expect("refresh servers");
+    let owned = servers
+        .iter()
+        .find(|s| s.owned && s.name == "vm-plex-win10")
+        .expect("owned server vm-plex-win10");
+    let conn = app.plex.connect(&owned.id).await.expect("connect");
     let rk = "126433";
-    let details = conn.details(rk).await.expect("details");
-    let subs: Vec<_> = details.streams.iter().filter(|s| s.stream_type == 3).collect();
-    println!("existing subtitle streams: {}", subs.len());
+    let d = conn.details(rk).await.expect("details");
+    let selected = |d: &ItemDetails| d.streams.iter().find(|s| s.stream_type == 3 && s.selected).map(|s| s.id);
+    let before = selected(&d);
+    println!("{}: selected subtitle stream before = {before:?}", d.item.display_name());
     let cands = conn.search_subtitles(rk, &lang::search_code("eng")).await.expect("search");
     println!("candidates: {}", cands.len());
-    let ranked = rank_plex(cands, "eng");
-    assert!(!ranked.is_empty(), "no English candidates");
-    let dir = tempfile::tempdir().unwrap();
-    let mut ok = false;
-    for c in ranked.into_iter().take(3) {
+    for c in &cands {
         println!(
-            "selecting: {:?} perfect={} score={:?} hi={}",
-            c.title, c.perfect_match, c.score, c.hearing_impaired
+            "  {:?} perfect={} -> {:?}",
+            c.title,
+            c.perfect_match,
+            matching::assess(&d.item, &[c.title.as_deref().unwrap_or("")])
         );
-        let stream = conn.select_subtitle(rk, &c).await.expect("select");
-        let Some(key) = stream.key.clone() else { continue };
-        let bytes = conn.get_bytes(&key).await.expect("get_bytes");
-        match files::prepare(&bytes, Some("eng")) {
-            Ok((text, format)) => {
-                let p = files::build_path(
-                    &dir.path().join("Criminal Minds - S04E07.mkv"),
-                    Some("eng"),
-                    false,
-                    c.hearing_impaired,
-                    format.ext(),
-                    0,
-                );
-                files::write_atomic(&p, text.as_bytes()).unwrap();
-                let back = std::fs::read_to_string(&p).unwrap();
-                assert_eq!(files::detect_format(&back), Some(files::Format::Srt));
-                println!("saved {} ({} bytes, {:?})", p.display(), back.len(), format);
-                ok = true;
-                break;
-            }
-            Err(e) => println!("candidate rejected: {e:#}"),
-        }
     }
-    assert!(ok, "no candidate produced a valid SRT");
+    let ok: Vec<_> = rank_plex(cands, "eng")
+        .into_iter()
+        .filter(|c| matching::auto_acceptable(matching::assess(&d.item, &[c.title.as_deref().unwrap_or("")]), c.perfect_match))
+        .collect();
+    assert!(!ok.is_empty(), "no auto-acceptable English candidate");
+    let c = &ok[0];
+    println!("selecting: {:?}", c.title);
+    let (stream, bytes, new) = app.subs.plex_select_fetch(&app, &conn, &d.item, &d, c).await.expect("select+fetch");
+    println!("stream {} new={new} ({} bytes)", stream.id, bytes.len());
+    let (text, format) = files::prepare(&bytes, Some("eng")).expect("valid subtitle");
+    assert_eq!(format, files::Format::Srt);
+    println!("duration {:?}, last cue {:?}", d.item.duration_ms, matching::last_cue_end_ms(&text));
+    matching::check_duration(&text, d.item.duration_ms).expect("duration check");
+    let p = files::build_path(
+        &data.path().join("Criminal Minds - S04E07.mkv"),
+        Some("eng"),
+        false,
+        c.hearing_impaired,
+        format.ext(),
+        0,
+    );
+    files::write_atomic(&p, text.as_bytes()).unwrap();
+    assert_eq!(
+        files::detect_format(&std::fs::read_to_string(&p).unwrap()),
+        Some(files::Format::Srt)
+    );
+    let after = selected(&conn.details(rk).await.expect("details after"));
+    println!("selected subtitle stream after = {after:?}");
+    assert_eq!(after, before, "subtitle selection was not restored");
+    app.shutdown.cancel();
 }
