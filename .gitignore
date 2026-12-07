@@ -2,3 +2,4 @@ target/
 /data/
 *.part
 /dev-secrets/
+/dist/
