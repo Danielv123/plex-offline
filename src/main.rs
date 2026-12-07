@@ -1,5 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Plex Offline: reliable offline downloads + playback for Plex on Windows.
+//!
+//! Flags:
+//!   --headless          no tray icon; run until Ctrl+C (testing / servers)
+//!   --data-dir <path>   use this data directory (db, logs, cache)
+//!   --autostart         started by Windows at logon: don't open the browser
 mod app;
 mod db;
 mod download;
@@ -10,20 +15,104 @@ mod subs;
 mod sync;
 mod web;
 
+use std::path::PathBuf;
+
+#[derive(Default)]
+struct Args {
+    headless: bool,
+    autostart: bool,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_args() -> anyhow::Result<Args> {
+    let mut a = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--headless" => a.headless = true,
+            "--autostart" => a.autostart = true,
+            "--data-dir" => a.data_dir = Some(PathBuf::from(it.next().ok_or_else(|| anyhow::anyhow!("--data-dir needs a path"))?)),
+            s if s.starts_with("--data-dir=") => a.data_dir = Some(PathBuf::from(&s["--data-dir=".len()..])),
+            other => anyhow::bail!("unknown argument: {other}"),
+        }
+    }
+    Ok(a)
+}
+
 fn main() -> anyhow::Result<()> {
-    let paths = app::Paths::detect();
+    let args = parse_args()?;
+    let mut paths = app::Paths::detect();
+    let mut mutex_name = app::system::SINGLETON_NAME.to_string();
+    if let Some(d) = &args.data_dir {
+        let d = std::path::absolute(d)?;
+        // A custom data dir is a separate instance (e.g. for testing next to the real one).
+        mutex_name = format!("{mutex_name}-{:x}", fnv(&d.to_string_lossy().to_lowercase()));
+        paths.data_dir = d;
+    }
     paths.ensure()?;
+    let _log_guard = app::system::init_logging(&paths.log_dir())?;
+    tracing::info!("Plex Offline {} starting, data dir {}", env!("CARGO_PKG_VERSION"), paths.data_dir.display());
+
+    let instance = match app::system::single_instance(&mutex_name, &paths.data_dir)? {
+        Ok(g) => g,
+        Err(url) => {
+            tracing::info!("already running; opening its UI ({url:?})");
+            if let (Some(url), false) = (url, args.headless) {
+                let _ = open::that_detached(url);
+            }
+            return Ok(());
+        }
+    };
+
     let db = db::Db::open(&paths.db_file())?;
     db.requeue_interrupted()?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let app = rt.block_on(async { app::App::new(db, paths) })?;
+
+    let settings = app.settings();
+    if settings.start_with_windows {
+        // Keep the Run entry pointing at the current exe location (portable app may move).
+        if let Err(e) = app::system::set_autostart(true) {
+            tracing::warn!("autostart refresh: {e:#}");
+        }
+    }
+
     let addr = rt.block_on(async {
         app::start_services(&app);
         web::serve(app.clone()).await
     })?;
     let url = format!("http://{addr}/");
-    app::tray::run(app.clone(), rt.handle().clone(), url)?;
+    instance.publish_url(&url);
+
+    // Ctrl+C (console / headless) triggers graceful shutdown.
+    {
+        let app = app.clone();
+        rt.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                tracing::info!("Ctrl+C: shutting down");
+                app.shutdown.cancel();
+            }
+        });
+    }
+
+    if settings.open_ui_on_start && !args.autostart && !args.headless {
+        let _ = open::that_detached(&url);
+    }
+
+    if args.headless {
+        println!("Plex Offline running headless at {url} (Ctrl+C to stop)");
+        rt.block_on(app.shutdown.cancelled());
+    } else {
+        app::tray::run(app.clone(), rt.handle().clone(), url)?;
+    }
+
+    tracing::info!("shutting down");
     app.shutdown.cancel();
     rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    drop(instance);
     Ok(())
+}
+
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }

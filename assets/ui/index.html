@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plex Offline</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/library"><img src="/icon.svg" alt=""><span>Plex Offline</span></a>
+  <nav class="tabs" id="tabs">
+    <a href="#/library" data-tab="library">Library</a>
+    <a href="#/browse" data-tab="browse">Browse</a>
+    <a href="#/downloads" data-tab="downloads">Downloads <span class="count" id="dl-count"></span></a>
+    <a href="#/settings" data-tab="settings">Settings</a>
+  </nav>
+  <div class="account" id="account"></div>
+</header>
+<main id="main" class="main"></main>
+<footer class="statusbar" id="statusbar"></footer>
+<div id="modal-root"></div>
+<div id="toasts" class="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>

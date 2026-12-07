@@ -1,0 +1,1551 @@
+//! JSON API handlers.
+use super::adapters::{self, connect};
+use super::{ApiError, ApiResult, Ctx};
+use crate::model::*;
+use crate::plex::{Entry, ServerConn, SubtitleCandidate};
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PASSWORD_MASK: &str = "********";
+
+pub fn routes() -> Router<Ctx> {
+    Router::new()
+        // auth
+        .route("/api/auth", get(auth_get))
+        .route("/api/auth/signin", post(auth_signin))
+        .route("/api/auth/pin", post(auth_pin_start))
+        .route("/api/auth/pin/{id}", get(auth_pin_check))
+        .route("/api/auth/signout", post(auth_signout))
+        // servers + browse
+        .route("/api/servers", get(servers_list))
+        .route("/api/servers/refresh", post(servers_refresh))
+        .route("/api/servers/{sid}/sections", get(browse_sections))
+        .route("/api/servers/{sid}/sections/{key}/items", get(browse_items))
+        .route("/api/servers/{sid}/search", get(browse_search))
+        .route(
+            "/api/servers/{sid}/items/{rk}/children",
+            get(browse_children),
+        )
+        .route(
+            "/api/servers/{sid}/items/{rk}/episodes",
+            get(browse_show_episodes),
+        )
+        .route("/api/servers/{sid}/items/{rk}", get(browse_details))
+        .route("/api/servers/{sid}/ondeck", get(browse_ondeck))
+        .route("/api/servers/{sid}/watchlist", get(browse_watchlist))
+        // images
+        .route("/api/img", get(image_proxy))
+        .route("/api/local-thumb/{sid}/{rk}", get(local_thumb))
+        // offline library
+        .route("/api/library", get(library))
+        // downloads
+        .route("/api/downloads", get(downloads_list).post(downloads_add))
+        .route("/api/downloads/pause-all", post(downloads_pause_all))
+        .route("/api/downloads/resume-all", post(downloads_resume_all))
+        .route("/api/downloads/{id}/{action}", post(download_action))
+        .route("/api/downloads/{id}", delete(download_delete))
+        // rules
+        .route("/api/rules", get(rules_list).post(rules_create))
+        .route(
+            "/api/rules/{id}",
+            get(rule_get).put(rules_update).delete(rules_delete),
+        )
+        // watch + play
+        .route("/api/items/{sid}/{rk}/watched", post(item_watched))
+        .route("/api/play", post(play))
+        .route("/api/player", get(player_get))
+        .route("/api/player/stop", post(player_stop))
+        .route("/api/player/install", post(player_install))
+        // subtitles
+        .route("/api/items/{sid}/{rk}/subtitles", get(subs_get))
+        .route("/api/items/{sid}/{rk}/subtitles/search", post(subs_search))
+        .route("/api/items/{sid}/{rk}/subtitles/fetch", post(subs_fetch))
+        .route("/api/items/{sid}/{rk}/subtitles/want", post(subs_want))
+        .route("/api/items/{sid}/{rk}/subtitles/import", post(subs_import))
+        .route("/api/subtitles/{id}", delete(subs_delete))
+        // settings + status
+        .route("/api/settings", get(settings_get).put(settings_put))
+        .route("/api/status", get(status))
+        .route("/api/sync", post(sync_now))
+        .route("/api/open-media-folder", post(open_media_folder))
+        .route("/api/events", get(events))
+}
+
+fn item_ref(sid: String, rk: String) -> ItemRef {
+    ItemRef {
+        server_id: sid,
+        rating_key: rk,
+    }
+}
+
+/// Run blocking work (db + file system) off the async runtime.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("task failed: {e}")))?
+        .map_err(ApiError::from)
+}
+
+// ======================= auth =======================
+
+async fn auth_get(State(ctx): State<Ctx>) -> ApiResult {
+    let token = ctx.app.db.account_token()?;
+    if token.is_none() {
+        return Ok(Json(json!({ "signed_in": false })));
+    }
+    match tokio::time::timeout(Duration::from_secs(10), ctx.app.plex.account()).await {
+        Ok(Ok(Some(a))) => Ok(Json(json!({ "signed_in": true, "account": a }))),
+        Ok(Ok(None)) => Ok(Json(json!({ "signed_in": false }))),
+        // A stored token while offline still counts as signed in.
+        Ok(Err(e)) => Ok(Json(
+            json!({ "signed_in": true, "account": null, "offline": true, "error": format!("{e:#}") }),
+        )),
+        Err(_) => Ok(Json(
+            json!({ "signed_in": true, "account": null, "offline": true, "error": "plex.tv timeout" }),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    login: String,
+    password: String,
+    #[serde(default)]
+    otp: Option<String>,
+}
+
+async fn auth_signin(State(ctx): State<Ctx>, Json(b): Json<SignIn>) -> ApiResult {
+    if b.login.trim().is_empty() || b.password.is_empty() {
+        return Err(ApiError::bad("login and password are required"));
+    }
+    let otp = b.otp.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let acc = ctx
+        .app
+        .plex
+        .sign_in(b.login.trim(), &b.password, otp)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::UNAUTHORIZED, format!("{e:#}")))?;
+    adapters::after_sign_in(&ctx.app);
+    Ok(Json(json!({ "signed_in": true, "account": acc })))
+}
+
+async fn auth_pin_start(State(ctx): State<Ctx>) -> ApiResult {
+    let pin = ctx
+        .app
+        .plex
+        .pin_start()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok(Json(
+        json!({ "id": pin.id, "code": pin.code, "url": "https://plex.tv/link" }),
+    ))
+}
+
+async fn auth_pin_check(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
+    match ctx.app.plex.pin_check(id).await {
+        Ok(Some(acc)) => {
+            adapters::after_sign_in(&ctx.app);
+            Ok(Json(json!({ "done": true, "account": acc })))
+        }
+        Ok(None) => Ok(Json(json!({ "done": false }))),
+        Err(e) => Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}"))),
+    }
+}
+
+async fn auth_signout(State(ctx): State<Ctx>) -> ApiResult {
+    ctx.app.plex.sign_out()?;
+    ctx.app.emit(AppEvent::AuthChanged);
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ======================= servers =======================
+
+fn server_views(ctx: &Ctx, list: &[ServerInfo]) -> Vec<Value> {
+    list.iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "owned": s.owned,
+                "last_seen": s.last_seen,
+                "online": ctx.live.is_online(&s.id),
+                "connections": s.connections.len(),
+                "best_uri": s.best_uri,
+            })
+        })
+        .collect()
+}
+
+async fn servers_list(State(ctx): State<Ctx>) -> ApiResult {
+    let list = ctx.app.db.servers()?;
+    Ok(Json(json!(server_views(&ctx, &list))))
+}
+
+fn note_online(ctx: &Ctx, server_id: &str, online: bool) {
+    if ctx.live.set_online(server_id, online) {
+        ctx.app.emit(AppEvent::ConnectivityChanged {
+            server_id: server_id.to_string(),
+            online,
+        });
+    }
+}
+
+async fn servers_refresh(State(ctx): State<Ctx>) -> ApiResult {
+    let mut error = None;
+    let list =
+        match tokio::time::timeout(Duration::from_secs(20), ctx.app.plex.refresh_servers()).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                error = Some(format!("{e:#}"));
+                ctx.app.db.servers()?
+            }
+            Err(_) => {
+                error = Some("plex.tv timeout".into());
+                ctx.app.db.servers()?
+            }
+        };
+    let probes = list.iter().map(|s| {
+        let app = ctx.app.clone();
+        let id = s.id.clone();
+        async move {
+            app.plex.invalidate(&id);
+            let ok = connect(&app, &id, CONNECT_TIMEOUT).await.is_ok();
+            (id, ok)
+        }
+    });
+    for (id, ok) in futures::future::join_all(probes).await {
+        note_online(&ctx, &id, ok);
+    }
+    Ok(Json(
+        json!({ "servers": server_views(&ctx, &list), "error": error }),
+    ))
+}
+
+// ======================= browse =======================
+
+async fn conn(ctx: &Ctx, sid: &str) -> Result<ServerConn, ApiError> {
+    match connect(&ctx.app, sid, CONNECT_TIMEOUT).await {
+        Ok(c) => {
+            note_online(ctx, sid, true);
+            Ok(c)
+        }
+        Err(e) => {
+            note_online(ctx, sid, false);
+            Err(ApiError::offline(format!("server unavailable: {e:#}")))
+        }
+    }
+}
+
+fn upstream(e: anyhow::Error) -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+}
+
+/// Add local status to browse entries: download state, downloaded flag, show rule.
+fn decorate(ctx: &Ctx, sid: &str, entries: Vec<Entry>) -> Vec<Value> {
+    let dls: HashMap<String, Download> = ctx
+        .app
+        .db
+        .downloads()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.server_id == sid)
+        .map(|d| (d.rating_key.clone(), d))
+        .collect();
+    let local: HashSet<String> = ctx
+        .app
+        .db
+        .with(|c| {
+            let mut st = c.prepare(
+                "SELECT rating_key FROM items WHERE server_id=?1 AND local_path IS NOT NULL",
+            )?;
+            let rows = st.query_map([sid], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default();
+    let rules: HashMap<String, Rule> = ctx
+        .app
+        .db
+        .rules()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.server_id == sid && r.kind == RuleKind::Show)
+        .filter_map(|r| r.target_rating_key.clone().map(|k| (k, r)))
+        .collect();
+    entries
+        .into_iter()
+        .map(|e| {
+            let rk = e.rating_key.clone();
+            let mut v = serde_json::to_value(&e).unwrap_or(Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                if let Some(d) = dls.get(&rk) {
+                    o.insert(
+                        "download".into(),
+                        json!({ "id": d.id, "state": d.state, "bytes_done": d.bytes_done, "bytes_total": d.bytes_total, "error": d.error }),
+                    );
+                }
+                o.insert("downloaded".into(), json!(local.contains(&rk)));
+                if let Some(r) = rules.get(&rk) {
+                    o.insert("rule".into(), json!(r));
+                }
+            }
+            v
+        })
+        .collect()
+}
+
+async fn browse_sections(State(ctx): State<Ctx>, Path(sid): Path<String>) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let secs = c.sections().await.map_err(upstream)?;
+    let secs: Vec<_> = secs
+        .into_iter()
+        .filter(|s| s.kind == "movie" || s.kind == "show")
+        .collect();
+    Ok(Json(json!(secs)))
+}
+
+#[derive(Deserialize)]
+struct BrowseQ {
+    #[serde(default)]
+    start: usize,
+    #[serde(default)]
+    size: Option<usize>,
+    #[serde(default)]
+    sort: Option<String>,
+    #[serde(default)]
+    unwatched: Option<String>,
+}
+
+fn truthy(s: &Option<String>) -> bool {
+    matches!(
+        s.as_deref(),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
+}
+
+async fn browse_items(
+    State(ctx): State<Ctx>,
+    Path((sid, key)): Path<(String, String)>,
+    Query(q): Query<BrowseQ>,
+) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let size = q.size.unwrap_or(60).clamp(1, 500);
+    let sort = q.sort.as_deref().filter(|s| !s.is_empty());
+    let (items, total) = c
+        .browse(&key, q.start, size, sort, truthy(&q.unwatched))
+        .await
+        .map_err(upstream)?;
+    Ok(Json(
+        json!({ "items": decorate(&ctx, &sid, items), "total": total, "start": q.start, "size": size }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct SearchQ {
+    q: String,
+}
+
+async fn browse_search(
+    State(ctx): State<Ctx>,
+    Path(sid): Path<String>,
+    Query(q): Query<SearchQ>,
+) -> ApiResult {
+    if q.q.trim().is_empty() {
+        return Ok(Json(json!([])));
+    }
+    let c = conn(&ctx, &sid).await?;
+    let items = c.search(q.q.trim()).await.map_err(upstream)?;
+    Ok(Json(json!(decorate(&ctx, &sid, items))))
+}
+
+async fn browse_children(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let items = c.children(&rk).await.map_err(upstream)?;
+    Ok(Json(json!(decorate(&ctx, &sid, items))))
+}
+
+async fn browse_show_episodes(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let items = c.show_episodes(&rk).await.map_err(upstream)?;
+    Ok(Json(json!(decorate(&ctx, &sid, items))))
+}
+
+async fn browse_details(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let d = c.details(&rk).await.map_err(upstream)?;
+    let r = item_ref(sid, rk);
+    let mut v = serde_json::to_value(&d).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
+    if let Some(o) = v.as_object_mut() {
+        o.insert("download".into(), json!(ctx.app.db.download_for(&r)?));
+        o.insert(
+            "local".into(),
+            json!(ctx.app.db.item(&r)?.and_then(|i| i.local_path)),
+        );
+        o.insert("watch".into(), json!(ctx.app.db.watch_state(&r)?));
+    }
+    Ok(Json(v))
+}
+
+async fn browse_ondeck(State(ctx): State<Ctx>, Path(sid): Path<String>) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let items = c.on_deck().await.map_err(upstream)?;
+    Ok(Json(json!(decorate(&ctx, &sid, items))))
+}
+
+async fn browse_watchlist(State(ctx): State<Ctx>, Path(sid): Path<String>) -> ApiResult {
+    let c = conn(&ctx, &sid).await?;
+    let items = ctx.app.plex.watchlist(&c).await.map_err(upstream)?;
+    Ok(Json(json!(decorate(&ctx, &sid, items))))
+}
+
+// ======================= images =======================
+
+#[derive(Deserialize)]
+struct ImgQ {
+    sid: String,
+    path: String,
+    #[serde(default)]
+    w: Option<u32>,
+    #[serde(default)]
+    h: Option<u32>,
+}
+
+fn fnv64(parts: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in parts {
+        for b in p.bytes().chain(std::iter::once(0)) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn image_type(b: &[u8]) -> &'static str {
+    if b.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        "image/webp"
+    } else if b.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn image_response(bytes: Vec<u8>) -> Response {
+    let ct = image_type(&bytes);
+    (
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::CACHE_CONTROL, "private, max-age=86400"),
+        ],
+        Body::from(bytes),
+    )
+        .into_response()
+}
+
+/// Fetch a (resized) image through the server's photo transcoder, cached on disk so
+/// artwork keeps working offline.
+pub async fn cached_image(
+    ctx: &Ctx,
+    sid: &str,
+    path: &str,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, ApiError> {
+    if !(path.starts_with('/') || path.starts_with("http://") || path.starts_with("https://")) {
+        return Err(ApiError::bad("invalid image path"));
+    }
+    let (w, h) = (w.clamp(16, 2000), h.clamp(16, 2000));
+    let key = format!(
+        "{:016x}",
+        fnv64(&[sid, path, &w.to_string(), &h.to_string()])
+    );
+    let dir = ctx.app.paths.cache_dir().join("img").join(&key[..2]);
+    let file = dir.join(format!("{key}.img"));
+    if let Ok(b) = tokio::fs::read(&file).await {
+        if !b.is_empty() {
+            return Ok(b);
+        }
+    }
+    let c = connect(&ctx.app, sid, Duration::from_secs(8))
+        .await
+        .map_err(|e| ApiError::not_found(format!("image not cached and server offline: {e:#}")))?;
+    let url = format!(
+        "/photo/:/transcode?width={w}&height={h}&minSize=1&upscale=1&url={}",
+        urlencoding::encode(path)
+    );
+    let bytes = tokio::time::timeout(Duration::from_secs(20), c.get_bytes(&url))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "image timeout"))?
+        .map_err(|e| ApiError::not_found(format!("image unavailable: {e:#}")))?;
+    if bytes.is_empty() {
+        return Err(ApiError::not_found("empty image"));
+    }
+    let tmp = dir.join(format!("{key}.tmp"));
+    let b2 = bytes.clone();
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    if tokio::fs::write(&tmp, &b2).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp, &file).await;
+    }
+    Ok(bytes)
+}
+
+async fn image_proxy(State(ctx): State<Ctx>, Query(q): Query<ImgQ>) -> Result<Response, ApiError> {
+    let b = cached_image(
+        &ctx,
+        &q.sid,
+        &q.path,
+        q.w.unwrap_or(300),
+        q.h.unwrap_or(450),
+    )
+    .await?;
+    Ok(image_response(b))
+}
+
+async fn local_thumb(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let r = item_ref(sid.clone(), rk.clone());
+    let item = ctx.app.db.item(&r)?;
+    if let Some(p) = item.as_ref().and_then(|i| i.local_thumb.clone()) {
+        if let Ok(b) = tokio::fs::read(&p).await {
+            return Ok(image_response(b));
+        }
+    }
+    // Fall back to the (cached) transcoded thumb. Unknown items are assumed to be shows/seasons.
+    let (path, w, h) = match &item {
+        Some(i) if i.kind == ItemKind::Episode => (
+            i.thumb
+                .clone()
+                .unwrap_or_else(|| format!("/library/metadata/{rk}/thumb")),
+            400,
+            225,
+        ),
+        Some(i) => (
+            i.thumb
+                .clone()
+                .unwrap_or_else(|| format!("/library/metadata/{rk}/thumb")),
+            300,
+            450,
+        ),
+        None => (format!("/library/metadata/{rk}/thumb"), 300, 450),
+    };
+    let b = cached_image(&ctx, &sid, &path, w, h).await?;
+    Ok(image_response(b))
+}
+
+/// Warm the image cache for an item (and its show) so the offline library has artwork.
+fn prefetch_art(ctx: &Ctx, sid: &str, rks: Vec<String>) {
+    let ctx = ctx.clone();
+    let sid = sid.to_string();
+    tokio::spawn(async move {
+        for rk in rks {
+            if ctx.app.shutdown.is_cancelled() {
+                break;
+            }
+            let r = item_ref(sid.clone(), rk.clone());
+            let item = ctx.app.db.item(&r).ok().flatten();
+            let (path, w, h) = match &item {
+                Some(i) if i.kind == ItemKind::Episode => (
+                    i.thumb
+                        .clone()
+                        .unwrap_or_else(|| format!("/library/metadata/{rk}/thumb")),
+                    400,
+                    225,
+                ),
+                Some(i) => (
+                    i.thumb
+                        .clone()
+                        .unwrap_or_else(|| format!("/library/metadata/{rk}/thumb")),
+                    300,
+                    450,
+                ),
+                None => (format!("/library/metadata/{rk}/thumb"), 300, 450),
+            };
+            let _ = cached_image(&ctx, &sid, &path, w, h).await;
+        }
+    });
+}
+
+// ======================= offline library =======================
+
+#[derive(serde::Serialize)]
+struct LibItem {
+    server_id: String,
+    rating_key: String,
+    kind: ItemKind,
+    title: String,
+    display_name: String,
+    year: Option<i32>,
+    summary: Option<String>,
+    duration_ms: Option<i64>,
+    season_index: Option<i32>,
+    episode_index: Option<i32>,
+    show_title: Option<String>,
+    show_rating_key: Option<String>,
+    size_bytes: Option<i64>,
+    file_exists: bool,
+    local_path: Option<String>,
+    watched: bool,
+    view_offset_ms: i64,
+    subtitles: Vec<String>,
+    subtitle_wants: Vec<Value>,
+    added_at: Millis,
+    download_id: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct LibSeason {
+    index: i32,
+    episodes: Vec<LibItem>,
+}
+
+#[derive(serde::Serialize)]
+struct LibShow {
+    server_id: String,
+    show_rating_key: String,
+    title: String,
+    episode_count: usize,
+    unwatched_count: usize,
+    size_bytes: i64,
+    rule: Option<Rule>,
+    last_added: Millis,
+    seasons: Vec<LibSeason>,
+}
+
+/// Group all downloaded items: shows -> seasons -> episodes, plus movies.
+pub fn build_library(db: &crate::db::Db) -> anyhow::Result<Value> {
+    let items = db.local_items()?;
+    let watch: HashMap<(String, String), WatchState> = db
+        .all_watch_states()?
+        .into_iter()
+        .map(|w| ((w.server_id.clone(), w.rating_key.clone()), w))
+        .collect();
+    let subs: Vec<(String, String, Option<String>)> = db.with(|c| {
+        let mut st =
+            c.prepare("SELECT server_id, rating_key, language FROM subtitles ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect()
+    })?;
+    let mut sub_map: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (s, rk, l) in subs {
+        let v = sub_map.entry((s, rk)).or_default();
+        let l = l.unwrap_or_else(|| "und".into());
+        if !v.contains(&l) {
+            v.push(l);
+        }
+    }
+    let wants: Vec<(String, String, String, String)> = db.with(|c| {
+        let mut st =
+            c.prepare("SELECT server_id, rating_key, language, state FROM subtitle_wants")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect()
+    })?;
+    let mut want_map: HashMap<(String, String), Vec<Value>> = HashMap::new();
+    for (s, rk, l, st) in wants {
+        want_map
+            .entry((s, rk))
+            .or_default()
+            .push(json!({ "language": l, "state": st }));
+    }
+    let completed: HashMap<(String, String), (i64, Millis)> = db
+        .downloads()?
+        .into_iter()
+        .map(|d| {
+            (
+                (d.server_id.clone(), d.rating_key.clone()),
+                (d.id, d.completed_at.unwrap_or(d.updated_at)),
+            )
+        })
+        .collect();
+    let rules: HashMap<(String, String), Rule> = db
+        .rules()?
+        .into_iter()
+        .filter(|r| r.kind == RuleKind::Show)
+        .filter_map(|r| {
+            r.target_rating_key
+                .clone()
+                .map(|k| ((r.server_id.clone(), k), r))
+        })
+        .collect();
+
+    let mut shows: Vec<LibShow> = Vec::new();
+    let mut show_idx: HashMap<(String, String), usize> = HashMap::new();
+    let mut movies = Vec::new();
+    let mut total: i64 = 0;
+    for it in items {
+        let key = (it.server_id.clone(), it.rating_key.clone());
+        let meta = it
+            .local_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok());
+        let size = meta.as_ref().map(|m| m.len() as i64).or(it.part_size);
+        total += size.unwrap_or(0);
+        let w = watch.get(&key);
+        let li = LibItem {
+            display_name: it.display_name(),
+            server_id: it.server_id.clone(),
+            rating_key: it.rating_key.clone(),
+            kind: it.kind,
+            title: it.title.clone(),
+            year: it.year,
+            summary: it.summary.clone(),
+            duration_ms: it.duration_ms,
+            season_index: it.season_index,
+            episode_index: it.episode_index,
+            show_title: it.show_title.clone(),
+            show_rating_key: it.show_rating_key.clone(),
+            size_bytes: size,
+            file_exists: meta.is_some(),
+            local_path: it.local_path.clone(),
+            watched: w.map(|w| w.watched).unwrap_or(false),
+            view_offset_ms: w.map(|w| w.view_offset_ms).unwrap_or(0),
+            subtitles: sub_map.remove(&key).unwrap_or_default(),
+            subtitle_wants: want_map.remove(&key).unwrap_or_default(),
+            added_at: completed.get(&key).map(|c| c.1).unwrap_or(it.updated_at),
+            download_id: completed.get(&key).map(|c| c.0),
+        };
+        match (it.kind, it.show_rating_key.clone()) {
+            (ItemKind::Episode, Some(show_rk)) => {
+                let sk = (it.server_id.clone(), show_rk.clone());
+                let idx = *show_idx.entry(sk.clone()).or_insert_with(|| {
+                    shows.push(LibShow {
+                        server_id: it.server_id.clone(),
+                        show_rating_key: show_rk.clone(),
+                        title: it
+                            .show_title
+                            .clone()
+                            .unwrap_or_else(|| "Unknown show".into()),
+                        episode_count: 0,
+                        unwatched_count: 0,
+                        size_bytes: 0,
+                        rule: rules.get(&sk).cloned(),
+                        last_added: 0,
+                        seasons: vec![],
+                    });
+                    shows.len() - 1
+                });
+                let show = &mut shows[idx];
+                show.episode_count += 1;
+                if !li.watched {
+                    show.unwatched_count += 1;
+                }
+                show.size_bytes += li.size_bytes.unwrap_or(0);
+                show.last_added = show.last_added.max(li.added_at);
+                let si = li.season_index.unwrap_or(0);
+                match show.seasons.iter_mut().find(|s| s.index == si) {
+                    Some(s) => s.episodes.push(li),
+                    None => show.seasons.push(LibSeason {
+                        index: si,
+                        episodes: vec![li],
+                    }),
+                }
+            }
+            _ => movies.push(li),
+        }
+    }
+    for s in &mut shows {
+        s.seasons.sort_by_key(|s| s.index);
+        for se in &mut s.seasons {
+            se.episodes.sort_by_key(|e| e.episode_index.unwrap_or(0));
+        }
+    }
+    shows.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    movies.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    Ok(json!({ "shows": shows, "movies": movies, "total_size": total }))
+}
+
+async fn library(State(ctx): State<Ctx>) -> ApiResult {
+    let db = ctx.app.db.clone();
+    Ok(Json(blocking(move || build_library(&db)).await?))
+}
+
+// ======================= downloads =======================
+
+async fn downloads_list(State(ctx): State<Ctx>) -> ApiResult {
+    let db = ctx.app.db.clone();
+    let live = ctx.live.clone();
+    let v = blocking(move || {
+        let dls = db.downloads()?;
+        let mut out = Vec::with_capacity(dls.len());
+        for d in dls {
+            let item = db.item(&ItemRef { server_id: d.server_id.clone(), rating_key: d.rating_key.clone() })?;
+            let speed = if d.state == DownloadState::Downloading { live.speed(d.id) } else { 0 };
+            let total = d.bytes_total.or(item.as_ref().and_then(|i| i.part_size));
+            let eta = match (total, speed) {
+                (Some(t), s) if s > 0 && t > d.bytes_done => Some((t - d.bytes_done) as u64 / s),
+                _ => None,
+            };
+            let progress = match total {
+                Some(t) if t > 0 => (d.bytes_done as f64 / t as f64).min(1.0),
+                _ => 0.0,
+            };
+            out.push(json!({
+                "id": d.id,
+                "server_id": d.server_id,
+                "rating_key": d.rating_key,
+                "state": d.state,
+                "priority": d.priority,
+                "bytes_done": d.bytes_done,
+                "bytes_total": total,
+                "progress": progress,
+                "speed_bps": speed,
+                "eta_secs": eta,
+                "error": d.error,
+                "attempts": d.attempts,
+                "rule_id": d.rule_id,
+                "created_at": d.created_at,
+                "completed_at": d.completed_at,
+                "name": item.as_ref().map(|i| i.display_name()).unwrap_or_else(|| format!("Item {}", d.rating_key)),
+                "kind": item.as_ref().map(|i| i.kind),
+                "show_title": item.as_ref().and_then(|i| i.show_title.clone()),
+                "show_rating_key": item.as_ref().and_then(|i| i.show_rating_key.clone()),
+            }));
+        }
+        Ok(json!(out))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct AddDownload {
+    server_id: String,
+    #[serde(default)]
+    rating_key: Option<String>,
+    #[serde(default)]
+    show_rating_key: Option<String>,
+    #[serde(default)]
+    season_rating_key: Option<String>,
+    /// Only episodes not yet watched on Plex.
+    #[serde(default)]
+    unwatched_only: bool,
+    /// Max number of episodes to enqueue (e.g. "next N unwatched").
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    include_specials: bool,
+}
+
+async fn downloads_add(State(ctx): State<Ctx>, Json(b): Json<AddDownload>) -> ApiResult {
+    let app = ctx.app.clone();
+    if let Some(rk) = b.rating_key.clone().filter(|s| !s.is_empty()) {
+        let r = item_ref(b.server_id.clone(), rk.clone());
+        let id = app
+            .downloads
+            .enqueue(&app, &r, None)
+            .await
+            .map_err(upstream)?;
+        app.downloads.kick();
+        let mut art = vec![rk];
+        if let Some(show) = app.db.item(&r)?.and_then(|i| i.show_rating_key) {
+            art.push(show);
+        }
+        prefetch_art(&ctx, &b.server_id, art);
+        return Ok(Json(json!({ "ids": [id], "errors": [] })));
+    }
+    let c = conn(&ctx, &b.server_id).await?;
+    let mut eps = if let Some(season) = b.season_rating_key.clone().filter(|s| !s.is_empty()) {
+        let mut v = c.children(&season).await.map_err(upstream)?;
+        v.sort_by_key(|e| (e.season_index.unwrap_or(0), e.episode_index.unwrap_or(0)));
+        v
+    } else if let Some(show) = b.show_rating_key.clone().filter(|s| !s.is_empty()) {
+        let v = c.show_episodes(&show).await.map_err(upstream)?;
+        if b.include_specials {
+            v
+        } else {
+            v.into_iter()
+                .filter(|e| e.season_index.unwrap_or(1) != 0)
+                .collect()
+        }
+    } else {
+        return Err(ApiError::bad(
+            "rating_key, show_rating_key or season_rating_key required",
+        ));
+    };
+    eps.retain(|e| e.kind == "episode" || e.kind == "movie");
+    if b.unwatched_only {
+        eps.retain(|e| e.view_count.unwrap_or(0) == 0);
+    }
+    if let Some(n) = b.limit {
+        eps.truncate(n);
+    }
+    let mut ids = Vec::new();
+    let mut errors = Vec::new();
+    for e in &eps {
+        let r = item_ref(b.server_id.clone(), e.rating_key.clone());
+        match app.downloads.enqueue(&app, &r, None).await {
+            Ok(id) => ids.push(id),
+            Err(err) => errors.push(json!({ "rating_key": e.rating_key, "title": e.title, "error": format!("{err:#}") })),
+        }
+    }
+    app.downloads.kick();
+    let mut art: Vec<String> = eps.iter().take(30).map(|e| e.rating_key.clone()).collect();
+    if let Some(show) = b
+        .show_rating_key
+        .clone()
+        .or_else(|| eps.first().and_then(|e| e.show_rating_key.clone()))
+    {
+        art.insert(0, show);
+    }
+    prefetch_art(&ctx, &b.server_id, art);
+    if ids.is_empty() && !errors.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            errors[0]["error"]
+                .as_str()
+                .unwrap_or("enqueue failed")
+                .to_string(),
+        ));
+    }
+    Ok(Json(json!({ "ids": ids, "errors": errors })))
+}
+
+async fn downloads_pause_all(State(ctx): State<Ctx>) -> ApiResult {
+    let n = adapters::pause_all(&ctx.app)?;
+    Ok(Json(json!({ "ok": true, "count": n })))
+}
+
+async fn downloads_resume_all(State(ctx): State<Ctx>) -> ApiResult {
+    let n = adapters::resume_all(&ctx.app)?;
+    Ok(Json(json!({ "ok": true, "count": n })))
+}
+
+async fn download_action(
+    State(ctx): State<Ctx>,
+    Path((id, action)): Path<(i64, String)>,
+) -> ApiResult {
+    let app = &ctx.app;
+    if app.db.download(id)?.is_none() {
+        return Err(ApiError::not_found("no such download"));
+    }
+    match action.as_str() {
+        "pause" => app.downloads.pause(app, id)?,
+        "resume" => {
+            app.downloads.resume(app, id)?;
+            app.downloads.kick();
+        }
+        "top" => adapters::move_to_top(app, id)?,
+        _ => return Err(ApiError::not_found("unknown action")),
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DeleteQ {
+    #[serde(default)]
+    delete_files: Option<String>,
+}
+
+async fn download_delete(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Query(q): Query<DeleteQ>,
+) -> ApiResult {
+    if ctx.app.db.download(id)?.is_none() {
+        return Err(ApiError::not_found("no such download"));
+    }
+    ctx.app
+        .downloads
+        .remove(&ctx.app, id, truthy(&q.delete_files))
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ======================= rules =======================
+
+#[derive(Deserialize)]
+struct RuleInput {
+    #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
+    kind: Option<RuleKind>,
+    #[serde(default)]
+    target_rating_key: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    keep_unwatched: Option<i64>,
+    #[serde(default)]
+    delete_watched: Option<bool>,
+    #[serde(default)]
+    delete_after_hours: Option<i64>,
+    #[serde(default)]
+    include_specials: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+impl RuleInput {
+    fn apply(self, r: &mut Rule) -> Result<(), ApiError> {
+        if let Some(v) = self.server_id {
+            r.server_id = v;
+        }
+        if let Some(v) = self.kind {
+            r.kind = v;
+        }
+        if let Some(v) = self.target_rating_key {
+            r.target_rating_key = Some(v).filter(|s| !s.is_empty());
+        }
+        if let Some(v) = self.title {
+            r.title = v;
+        }
+        if let Some(v) = self.keep_unwatched {
+            r.keep_unwatched = v;
+        }
+        if let Some(v) = self.delete_watched {
+            r.delete_watched = v;
+        }
+        if let Some(v) = self.delete_after_hours {
+            r.delete_after_hours = v;
+        }
+        if let Some(v) = self.include_specials {
+            r.include_specials = v;
+        }
+        if let Some(v) = self.enabled {
+            r.enabled = v;
+        }
+        if r.server_id.is_empty() {
+            return Err(ApiError::bad("server_id required"));
+        }
+        if r.kind == RuleKind::Show && r.target_rating_key.is_none() {
+            return Err(ApiError::bad("show rules need target_rating_key"));
+        }
+        if !(0..=500).contains(&r.keep_unwatched) {
+            return Err(ApiError::bad("keep_unwatched must be 0..500"));
+        }
+        if r.delete_after_hours < 0 {
+            return Err(ApiError::bad("delete_after_hours must be >= 0"));
+        }
+        if r.title.trim().is_empty() {
+            r.title = match r.kind {
+                RuleKind::Show => "Show".into(),
+                RuleKind::OnDeck => "Continue Watching".into(),
+                RuleKind::Watchlist => "Watchlist".into(),
+            };
+        }
+        Ok(())
+    }
+}
+
+fn rules_json(ctx: &Ctx) -> anyhow::Result<Value> {
+    let dls = ctx.app.db.downloads()?;
+    let rules = ctx.app.db.rules()?;
+    let out: Vec<Value> = rules
+        .into_iter()
+        .map(|r| {
+            let mine: Vec<&Download> = dls.iter().filter(|d| d.rule_id == Some(r.id)).collect();
+            let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                o.insert("downloads_total".into(), json!(mine.len()));
+                o.insert(
+                    "downloads_completed".into(),
+                    json!(mine
+                        .iter()
+                        .filter(|d| d.state == DownloadState::Completed)
+                        .count()),
+                );
+            }
+            v
+        })
+        .collect();
+    Ok(json!(out))
+}
+
+async fn rules_list(State(ctx): State<Ctx>) -> ApiResult {
+    Ok(Json(rules_json(&ctx)?))
+}
+
+async fn rule_get(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
+    let r = ctx
+        .app
+        .db
+        .rule(id)?
+        .ok_or_else(|| ApiError::not_found("no such rule"))?;
+    Ok(Json(json!(r)))
+}
+
+async fn rules_create(State(ctx): State<Ctx>, Json(b): Json<RuleInput>) -> ApiResult {
+    // A second "keep next N" for the same show updates the existing rule.
+    let existing = match (
+        &b.server_id,
+        b.kind.unwrap_or(RuleKind::Show),
+        &b.target_rating_key,
+    ) {
+        (Some(sid), kind, target) => ctx.app.db.rules()?.into_iter().find(|r| {
+            &r.server_id == sid
+                && r.kind == kind
+                && (kind != RuleKind::Show || r.target_rating_key == *target)
+        }),
+        _ => None,
+    };
+    let mut r = existing.unwrap_or(Rule {
+        id: 0,
+        server_id: String::new(),
+        kind: RuleKind::Show,
+        target_rating_key: None,
+        title: String::new(),
+        keep_unwatched: 3,
+        delete_watched: false,
+        delete_after_hours: 24,
+        include_specials: false,
+        enabled: true,
+        created_at: now_ms(),
+    });
+    b.apply(&mut r)?;
+    let id = ctx.app.db.save_rule(&r)?;
+    ctx.app.sync.trigger();
+    let saved = ctx.app.db.rule(id)?;
+    Ok(Json(json!(saved)))
+}
+
+async fn rules_update(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Json(b): Json<RuleInput>,
+) -> ApiResult {
+    let mut r = ctx
+        .app
+        .db
+        .rule(id)?
+        .ok_or_else(|| ApiError::not_found("no such rule"))?;
+    b.apply(&mut r)?;
+    ctx.app.db.save_rule(&r)?;
+    ctx.app.sync.trigger();
+    Ok(Json(json!(ctx.app.db.rule(id)?)))
+}
+
+async fn rules_delete(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
+    ctx.app.db.delete_rule(id)?;
+    ctx.app.sync.trigger();
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ======================= watch + play =======================
+
+#[derive(Deserialize)]
+struct WatchedBody {
+    watched: bool,
+}
+
+async fn item_watched(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+    Json(b): Json<WatchedBody>,
+) -> ApiResult {
+    let r = item_ref(sid, rk);
+    ctx.app.sync.set_watched(&ctx.app, &r, b.watched)?;
+    ctx.app.emit(AppEvent::WatchStateChanged {
+        server_id: r.server_id.clone(),
+        rating_key: r.rating_key.clone(),
+    });
+    Ok(Json(
+        json!({ "ok": true, "watch": ctx.app.db.watch_state(&r)? }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct PlayBody {
+    server_id: String,
+    rating_key: String,
+    #[serde(default)]
+    from_start: bool,
+}
+
+async fn play(State(ctx): State<Ctx>, Json(b): Json<PlayBody>) -> ApiResult {
+    let r = item_ref(b.server_id, b.rating_key);
+    let item = ctx
+        .app
+        .db
+        .item(&r)?
+        .ok_or_else(|| ApiError::not_found("item not downloaded"))?;
+    if item.local_path.is_none() {
+        return Err(ApiError::bad("item is not downloaded yet"));
+    }
+    ctx.app.player.play(&ctx.app, &r, b.from_start)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn player_json(ctx: &Ctx) -> Value {
+    let p = ctx.live.player.lock().unwrap().clone();
+    let title = p
+        .playing
+        .as_ref()
+        .and_then(|r| ctx.app.db.item(r).ok().flatten())
+        .map(|i| i.display_name());
+    json!({
+        "playing": p.playing,
+        "title": title,
+        "position_ms": p.position_ms,
+        "paused": p.paused,
+        "player": adapters::player_info(&ctx.app),
+    })
+}
+
+async fn player_get(State(ctx): State<Ctx>) -> ApiResult {
+    Ok(Json(player_json(&ctx)))
+}
+
+async fn player_stop(State(ctx): State<Ctx>) -> ApiResult {
+    adapters::player_stop(&ctx.app)
+        .map_err(|e| ApiError::new(StatusCode::NOT_IMPLEMENTED, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn player_install(State(ctx): State<Ctx>) -> ApiResult {
+    adapters::player_install(&ctx.app)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_IMPLEMENTED, format!("{e:#}")))?;
+    Ok(Json(
+        json!({ "ok": true, "player": adapters::player_info(&ctx.app) }),
+    ))
+}
+
+// ======================= subtitles =======================
+
+async fn subs_get(State(ctx): State<Ctx>, Path((sid, rk)): Path<(String, String)>) -> ApiResult {
+    let r = item_ref(sid, rk);
+    let item = ctx.app.db.item(&r)?;
+    let local = ctx.app.db.subtitles(&r)?;
+    let wants: Vec<Value> = ctx
+        .app
+        .db
+        .subtitle_wants_for(&r)?
+        .into_iter()
+        .map(|(language, state, error)| json!({ "language": language, "state": state, "error": error }))
+        .collect();
+    let (remote, remote_error) = match adapters::remote_subtitle_streams(&ctx.app, &r).await {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    Ok(Json(json!({
+        "item": item.as_ref().map(|i| json!({ "title": i.display_name(), "local_path": i.local_path })),
+        "local": local,
+        "wants": wants,
+        "remote": remote,
+        "remote_error": remote_error,
+        "languages": ctx.app.settings().subtitle_languages,
+    })))
+}
+
+#[derive(Deserialize)]
+struct LangBody {
+    language: String,
+}
+
+async fn subs_search(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+    Json(b): Json<LangBody>,
+) -> ApiResult {
+    let lang = b.language.trim().to_string();
+    if lang.is_empty() {
+        return Err(ApiError::bad("language required"));
+    }
+    let r = item_ref(sid.clone(), rk.clone());
+    let c = conn(&ctx, &sid).await?;
+    let mut cands = c.search_subtitles(&rk, &lang).await.map_err(upstream)?;
+    match adapters::opensubtitles_search(&ctx.app, &r, &lang).await {
+        Ok(mut more) => cands.append(&mut more),
+        Err(e) => tracing::debug!("opensubtitles search: {e:#}"),
+    }
+    Ok(Json(json!(cands)))
+}
+
+#[derive(Deserialize)]
+struct FetchBody {
+    candidate: SubtitleCandidate,
+}
+
+async fn subs_fetch(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+    Json(b): Json<FetchBody>,
+) -> ApiResult {
+    let r = item_ref(sid, rk);
+    let id = adapters::fetch_subtitle_candidate(&ctx.app, &r, &b.candidate)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+async fn subs_want(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+    Json(b): Json<LangBody>,
+) -> ApiResult {
+    let lang = b.language.trim().to_string();
+    if lang.is_empty() || lang.len() > 16 {
+        return Err(ApiError::bad("invalid language"));
+    }
+    let r = item_ref(sid, rk);
+    ctx.app.db.reset_subtitle_want(&r, &lang)?;
+    ctx.app.subs.kick();
+    ctx.app.emit(AppEvent::SubtitlesChanged {
+        server_id: r.server_id.clone(),
+        rating_key: r.rating_key.clone(),
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ImportBody {
+    path: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    forced: bool,
+}
+
+async fn subs_import(
+    State(ctx): State<Ctx>,
+    Path((sid, rk)): Path<(String, String)>,
+    Json(b): Json<ImportBody>,
+) -> ApiResult {
+    let r = item_ref(sid, rk);
+    let item = ctx
+        .app
+        .db
+        .item(&r)?
+        .ok_or_else(|| ApiError::not_found("item not known"))?;
+    let media = item
+        .local_path
+        .clone()
+        .ok_or_else(|| ApiError::bad("item is not downloaded"))?;
+    let src = std::path::PathBuf::from(b.path.trim().trim_matches('"'));
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !adapters::SUB_EXTS.contains(&ext.as_str()) {
+        return Err(ApiError::bad(format!("not a subtitle file (.{ext})")));
+    }
+    if !src.is_file() {
+        return Err(ApiError::bad("file not found"));
+    }
+    let lang = b.language.clone().filter(|l| !l.trim().is_empty());
+    let target = adapters::subtitle_target(
+        std::path::Path::new(&media),
+        lang.as_deref(),
+        &ext,
+        b.forced,
+        false,
+    )?;
+    std::fs::copy(&src, &target).map_err(|e| ApiError::bad(format!("copy failed: {e}")))?;
+    let id = ctx.app.db.add_subtitle(&Subtitle {
+        id: 0,
+        server_id: r.server_id.clone(),
+        rating_key: r.rating_key.clone(),
+        language: lang,
+        codec: Some(ext),
+        source: "manual".into(),
+        forced: b.forced,
+        hearing_impaired: false,
+        title: src.file_name().map(|n| n.to_string_lossy().into_owned()),
+        local_path: target.to_string_lossy().into_owned(),
+        created_at: now_ms(),
+    })?;
+    ctx.app.emit(AppEvent::SubtitlesChanged {
+        server_id: r.server_id.clone(),
+        rating_key: r.rating_key.clone(),
+    });
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+async fn subs_delete(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
+    let s = ctx
+        .app
+        .db
+        .delete_subtitle(id)?
+        .ok_or_else(|| ApiError::not_found("no such subtitle"))?;
+    let p = std::path::Path::new(&s.local_path);
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if adapters::SUB_EXTS.contains(&ext.as_str()) && p.is_file() {
+        if let Err(e) = std::fs::remove_file(p) {
+            tracing::warn!("delete subtitle file {}: {e}", p.display());
+        }
+    }
+    ctx.app.emit(AppEvent::SubtitlesChanged {
+        server_id: s.server_id,
+        rating_key: s.rating_key,
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ======================= settings + status =======================
+
+fn masked(mut s: Settings) -> Settings {
+    if s.opensubtitles_password
+        .as_deref()
+        .is_some_and(|p| !p.is_empty())
+    {
+        s.opensubtitles_password = Some(PASSWORD_MASK.into());
+    }
+    s
+}
+
+async fn settings_get(State(ctx): State<Ctx>) -> ApiResult<Settings> {
+    Ok(Json(masked(ctx.app.settings())))
+}
+
+async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> ApiResult<Settings> {
+    let old = ctx.app.db.settings().unwrap_or_default();
+    if s.opensubtitles_password.as_deref() == Some(PASSWORD_MASK) {
+        s.opensubtitles_password = old.opensubtitles_password.clone();
+    }
+    for o in [
+        &mut s.opensubtitles_api_key,
+        &mut s.opensubtitles_username,
+        &mut s.opensubtitles_password,
+    ] {
+        if o.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            *o = None;
+        }
+    }
+    if !(1..=10).contains(&s.max_concurrent_downloads) {
+        return Err(ApiError::bad("max_concurrent_downloads must be 1..10"));
+    }
+    if !(0.5..=1.0).contains(&s.watched_threshold) {
+        return Err(ApiError::bad(
+            "watched_threshold must be between 0.5 and 1.0",
+        ));
+    }
+    if s.web_port < 1024 {
+        return Err(ApiError::bad("web_port must be >= 1024"));
+    }
+    s.sync_interval_secs = s.sync_interval_secs.clamp(30, 86_400);
+    s.media_dir = s.media_dir.trim().to_string();
+    if !s.media_dir.is_empty() {
+        let p = std::path::Path::new(&s.media_dir);
+        if !p.is_absolute() {
+            return Err(ApiError::bad("media folder must be an absolute path"));
+        }
+        std::fs::create_dir_all(p)
+            .map_err(|e| ApiError::bad(format!("cannot create media folder: {e}")))?;
+    }
+    s.subtitle_languages = s
+        .subtitle_languages
+        .into_iter()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    s.audio_languages = s
+        .audio_languages
+        .into_iter()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if s.start_with_windows != old.start_with_windows {
+        crate::app::system::set_autostart(s.start_with_windows)
+            .map_err(|e| ApiError::from(e.context("autostart")))?;
+    }
+    ctx.app.db.save_settings(&s)?;
+    ctx.app.downloads.kick();
+    ctx.app.sync.trigger();
+    ctx.app.subs.kick();
+    ctx.app.notice("info", "Settings saved");
+    Ok(Json(masked(ctx.app.settings())))
+}
+
+async fn status(State(ctx): State<Ctx>) -> ApiResult {
+    let app = &ctx.app;
+    let settings = app.settings();
+    let media_dir = settings.media_dir.clone();
+    let free = blocking(move || {
+        Ok(crate::app::system::free_space(std::path::Path::new(
+            &media_dir,
+        )))
+    })
+    .await?;
+    let dls = app.db.downloads()?;
+    let count = |s: DownloadState| dls.iter().filter(|d| d.state == s).count();
+    let servers = app.db.servers()?;
+    let online_any = servers
+        .iter()
+        .any(|s| ctx.live.is_online(&s.id) == Some(true));
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "signed_in": app.db.account_token()?.is_some(),
+        "online": online_any,
+        "servers": server_views(&ctx, &servers),
+        "sync": *ctx.live.last_sync.lock().unwrap(),
+        "disk_free_bytes": free,
+        "min_free_bytes": settings.min_free_space_mb * 1024 * 1024,
+        "media_dir": settings.media_dir,
+        "data_dir": app.paths.data_dir,
+        "downloads": {
+            "downloading": count(DownloadState::Downloading),
+            "queued": count(DownloadState::Queued),
+            "paused": count(DownloadState::Paused),
+            "failed": count(DownloadState::Failed),
+            "completed": count(DownloadState::Completed),
+            "speed_bps": ctx.live.total_speed(),
+        },
+        "player": player_json(&ctx),
+    })))
+}
+
+async fn sync_now(State(ctx): State<Ctx>) -> ApiResult {
+    ctx.app.sync.trigger();
+    ctx.app.downloads.kick();
+    ctx.app.subs.kick();
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn open_media_folder(State(ctx): State<Ctx>) -> ApiResult {
+    adapters::open_media_folder(&ctx.app)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ======================= events (SSE) =======================
+
+async fn events(State(ctx): State<Ctx>) -> impl IntoResponse {
+    let mut rx = ctx.app.events.subscribe();
+    let shutdown = ctx.app.shutdown.clone();
+    let stream = async_stream::stream! {
+        yield Ok::<Event, std::convert::Infallible>(Event::default().data(r#"{"type":"hello"}"#));
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                r = rx.recv() => match r {
+                    Ok(ev) => {
+                        if let Ok(s) = serde_json::to_string(&ev) {
+                            yield Ok(Event::default().data(s));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        yield Ok(Event::default().data(r#"{"type":"resync"}"#));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}

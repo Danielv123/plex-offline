@@ -1,8 +1,384 @@
-//! Local web UI + JSON API (axum), bound to 127.0.0.1. STUB.
-use crate::app::App;
-use std::sync::Arc;
+//! Local web UI + JSON API (axum), bound to 127.0.0.1 only.
+//!
+//! Security model: the server only listens on loopback, rejects requests whose `Host` header
+//! is not `127.0.0.1:<port>`/`localhost:<port>` (DNS rebinding), and requires the header
+//! `X-Requested-With: plex-offline` (plus a matching `Origin` when present) on every
+//! mutating request (CSRF from other web sites cannot set custom headers cross-origin
+//! without a CORS preflight, which we never answer).
+pub mod adapters;
+mod api;
+#[cfg(test)]
+mod tests;
 
-/// Serve until shutdown. Returns the bound address.
-pub async fn serve(_app: Arc<App>) -> anyhow::Result<std::net::SocketAddr> {
-    anyhow::bail!("not implemented")
+use crate::app::App;
+use crate::model::{now_ms, AppEvent, ItemRef, Millis};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+/// Header every mutating request must carry (value [`CSRF_VALUE`]).
+pub const CSRF_HEADER: &str = "x-requested-with";
+pub const CSRF_VALUE: &str = "plex-offline";
+
+/// Shared state for all handlers.
+#[derive(Clone)]
+pub struct Ctx {
+    pub app: Arc<App>,
+    /// The port we are actually bound to (used for Host/Origin checks).
+    pub port: u16,
+    pub live: Arc<Live>,
+}
+
+/// Live, in-memory status derived from the event bus (speeds, connectivity, player, sync).
+#[derive(Default)]
+pub struct Live {
+    pub online: Mutex<HashMap<String, bool>>,
+    /// download id -> (speed bytes/s, when)
+    pub speeds: Mutex<HashMap<i64, (u64, Millis)>>,
+    pub player: Mutex<PlayerSnapshot>,
+    pub last_sync: Mutex<Option<SyncSnapshot>>,
+}
+
+#[derive(Default, Clone, serde::Serialize)]
+pub struct PlayerSnapshot {
+    pub playing: Option<ItemRef>,
+    pub position_ms: i64,
+    pub paused: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct SyncSnapshot {
+    pub ok: bool,
+    pub message: Option<String>,
+    pub at: Millis,
+}
+
+impl Live {
+    /// Current speed of a download (0 if no recent progress event).
+    pub fn speed(&self, id: i64) -> u64 {
+        match self.speeds.lock().unwrap().get(&id) {
+            Some((s, at)) if now_ms() - at < 10_000 => *s,
+            _ => 0,
+        }
+    }
+    pub fn total_speed(&self) -> u64 {
+        let now = now_ms();
+        self.speeds
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, at)| now - at < 10_000)
+            .map(|(s, _)| s)
+            .sum()
+    }
+    pub fn is_online(&self, server_id: &str) -> Option<bool> {
+        self.online.lock().unwrap().get(server_id).copied()
+    }
+    /// Record an observed connectivity state; returns true if it changed.
+    pub fn set_online(&self, server_id: &str, online: bool) -> bool {
+        self.online
+            .lock()
+            .unwrap()
+            .insert(server_id.to_string(), online)
+            != Some(online)
+    }
+    fn apply(&self, ev: &AppEvent) {
+        match ev {
+            AppEvent::DownloadProgress { id, speed_bps, .. } => {
+                self.speeds
+                    .lock()
+                    .unwrap()
+                    .insert(*id, (*speed_bps, now_ms()));
+            }
+            AppEvent::DownloadStateChanged { id, .. } => {
+                self.speeds.lock().unwrap().remove(id);
+            }
+            AppEvent::ConnectivityChanged { server_id, online } => {
+                self.set_online(server_id, *online);
+            }
+            AppEvent::PlayerStateChanged {
+                playing,
+                position_ms,
+                paused,
+            } => {
+                *self.player.lock().unwrap() = PlayerSnapshot {
+                    playing: playing.clone(),
+                    position_ms: *position_ms,
+                    paused: *paused,
+                };
+            }
+            AppEvent::SyncFinished { ok, message } => {
+                *self.last_sync.lock().unwrap() = Some(SyncSnapshot {
+                    ok: *ok,
+                    message: message.clone(),
+                    at: now_ms(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+static LIVE: std::sync::OnceLock<Arc<Live>> = std::sync::OnceLock::new();
+
+/// Live status of the running web server (for the tray tooltip).
+pub fn live() -> Option<Arc<Live>> {
+    LIVE.get().cloned()
+}
+
+/// Follow the event bus and keep `live` up to date until shutdown.
+fn spawn_tracker(app: Arc<App>, live: Arc<Live>) {
+    // ADAPTER: initial connectivity probe so the status bar is not "unknown" after start.
+    // Could be replaced by `SyncService::server_online` once the sync module tracks it.
+    {
+        let (app, live) = (app.clone(), live.clone());
+        tokio::spawn(async move {
+            let servers = app.db.servers().unwrap_or_default();
+            let probes = servers.iter().map(|s| {
+                let app = app.clone();
+                let id = s.id.clone();
+                async move {
+                    (
+                        adapters::connect(&app, &id, std::time::Duration::from_secs(15))
+                            .await
+                            .is_ok(),
+                        id,
+                    )
+                }
+            });
+            for (ok, id) in futures::future::join_all(probes).await {
+                if live.is_online(&id).is_none() {
+                    live.set_online(&id, ok);
+                    app.emit(AppEvent::ConnectivityChanged {
+                        server_id: id,
+                        online: ok,
+                    });
+                }
+            }
+        });
+    }
+    let mut rx = app.events.subscribe();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = app.shutdown.cancelled() => break,
+                r = rx.recv() => match r {
+                    Ok(ev) => live.apply(&ev),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+}
+
+/// JSON error: `{"error": "...", "offline": bool}`.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+    pub offline: bool,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        ApiError {
+            status,
+            message: message.into(),
+            offline: false,
+        }
+    }
+    pub fn bad(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+    pub fn offline(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            offline: true,
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        if self.status.is_server_error() {
+            tracing::debug!("api error {}: {}", self.status, self.message);
+        }
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message, "offline": self.offline })),
+        )
+            .into_response()
+    }
+}
+
+pub type ApiResult<T = serde_json::Value> = Result<Json<T>, ApiError>;
+
+// ---------- embedded UI ----------
+
+const INDEX_HTML: &str = include_str!("../../assets/ui/index.html");
+const APP_JS: &str = include_str!("../../assets/ui/app.js");
+const APP_CSS: &str = include_str!("../../assets/ui/app.css");
+const ICON_SVG: &str = include_str!("../../assets/ui/icon.svg");
+
+fn static_file(body: &'static str, ctype: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, ctype),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn index() -> Response {
+    let mut r = static_file(INDEX_HTML, "text/html; charset=utf-8");
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+        ),
+    );
+    r
+}
+
+// ---------- security ----------
+
+fn host_allowed(host: &str, port: u16) -> bool {
+    host == format!("127.0.0.1:{port}") || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+}
+
+fn origin_allowed(origin: &str, port: u16) -> bool {
+    origin
+        .strip_prefix("http://")
+        .map(|h| host_allowed(h, port))
+        .unwrap_or(false)
+}
+
+fn forbidden(msg: &str) -> Response {
+    ApiError::new(StatusCode::FORBIDDEN, msg).into_response()
+}
+
+async fn guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !host_allowed(host, ctx.port) {
+        return forbidden("forbidden host");
+    }
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if let Some(o) = origin {
+        if !origin_allowed(o, ctx.port) {
+            return forbidden("cross-origin request rejected");
+        }
+    }
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD);
+    if !safe {
+        let marker = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
+        if marker != Some(CSRF_VALUE) {
+            return forbidden("missing X-Requested-With: plex-offline header");
+        }
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+/// Build the full router (UI + API + security middleware).
+pub fn router(ctx: Ctx) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/index.html", get(index))
+        .route(
+            "/app.js",
+            get(|| async { static_file(APP_JS, "text/javascript; charset=utf-8") }),
+        )
+        .route(
+            "/app.css",
+            get(|| async { static_file(APP_CSS, "text/css; charset=utf-8") }),
+        )
+        .route(
+            "/icon.svg",
+            get(|| async { static_file(ICON_SVG, "image/svg+xml") }),
+        )
+        .route(
+            "/favicon.ico",
+            get(|| async { static_file(ICON_SVG, "image/svg+xml") }),
+        )
+        .merge(api::routes())
+        .fallback(|| async { ApiError::not_found("no such endpoint") })
+        .layer(axum::middleware::from_fn_with_state(ctx.clone(), guard))
+        .with_state(ctx)
+}
+
+/// Bind 127.0.0.1:<settings.web_port> (or the next free port), serve until shutdown.
+/// Returns the bound address.
+pub async fn serve(app: Arc<App>) -> anyhow::Result<SocketAddr> {
+    let base = app.settings().web_port;
+    let mut listener = None;
+    for i in 0..20u16 {
+        let Some(port) = base.checked_add(i) else {
+            break;
+        };
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) => tracing::info!("port {port} unavailable: {e}"),
+        }
+    }
+    let listener = match listener {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
+    };
+    let addr = listener.local_addr()?;
+    let live = Arc::new(Live::default());
+    let _ = LIVE.set(live.clone());
+    spawn_tracker(app.clone(), live.clone());
+    let ctx = Ctx {
+        app: app.clone(),
+        port: addr.port(),
+        live,
+    };
+    let router = router(ctx);
+    let shutdown = app.shutdown.clone();
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+        {
+            tracing::error!("web server failed: {e}");
+        }
+    });
+    tracing::info!("web UI on http://{addr}/");
+    Ok(addr)
 }

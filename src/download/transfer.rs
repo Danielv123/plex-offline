@@ -1,0 +1,574 @@
+//! Resumable single-file HTTP transfer into `<final>.part`, renamed atomically on success.
+//!
+//! Independent of `App`/Plex so it can be tested against a mock server: give it a full URL,
+//! headers, target paths and the stored validators.
+use super::limiter::RateLimiter;
+use futures::StreamExt;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
+use std::fmt;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug)]
+pub struct TransferConfig {
+    /// Max time without receiving any body bytes before the connection is considered stalled.
+    pub read_timeout: Duration,
+    /// Max time to wait for response headers.
+    pub response_timeout: Duration,
+    /// Flush + fsync after this many bytes...
+    pub sync_bytes: u64,
+    /// ...or after this much time, whichever comes first.
+    pub sync_interval: Duration,
+    /// Minimum interval between progress callbacks.
+    pub progress_interval: Duration,
+    /// Keep at least this many bytes free on the target volume (0 = no check).
+    pub min_free_bytes: u64,
+    /// Retry backoff (used by the scheduler).
+    pub backoff_base: Duration,
+    pub backoff_cap: Duration,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        TransferConfig {
+            read_timeout: Duration::from_secs(30),
+            response_timeout: Duration::from_secs(30),
+            sync_bytes: 8 * 1024 * 1024,
+            sync_interval: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(500),
+            min_free_bytes: 0,
+            backoff_base: Duration::from_secs(2),
+            backoff_cap: Duration::from_secs(60),
+        }
+    }
+}
+
+impl TransferConfig {
+    /// Exponential backoff for the n-th consecutive failure (1-based), with +-20% jitter.
+    pub fn backoff(&self, failures: u32) -> Duration {
+        let exp = failures.saturating_sub(1).min(20);
+        let d = self
+            .backoff_base
+            .saturating_mul(1u32 << exp)
+            .min(self.backoff_cap);
+        let jitter = 0.8 + rand::random::<f64>() * 0.4;
+        d.mul_f64(jitter).min(self.backoff_cap)
+    }
+}
+
+/// One file to fetch.
+#[derive(Clone, Debug)]
+pub struct TransferJob {
+    /// Full URL of the remote file.
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub part_path: PathBuf,
+    pub final_path: PathBuf,
+    /// Size from metadata, if known. The server's reported total must match.
+    pub expected_size: Option<u64>,
+    /// Validators stored from a previous attempt (None = unknown).
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// Last offset known to be fsync'ed (persisted in db). The .part length is the upper bound
+    /// of the resume offset; this hint lets us re-fetch the not-yet-synced tail after a power
+    /// loss (where the file length may include unwritten blocks). Never trusted above the
+    /// .part length.
+    pub durable_hint: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferError {
+    /// Cancelled via the token (pause/remove/shutdown). The .part is flushed and kept.
+    Cancelled,
+    /// Could not reach the server at all (connection refused, DNS, TLS, connect timeout).
+    Connect(String),
+    /// Transient failure mid-way (dropped connection, stall, 5xx). Progress is kept; retry.
+    Retry(String),
+    /// Non-retryable HTTP status (4xx).
+    Http { status: u16, message: String },
+    /// Remote size differs from the expected size (file replaced on the server).
+    SizeMismatch { expected: u64, remote: u64 },
+    /// Disk full / below the free space minimum.
+    DiskFull(String),
+    /// Local filesystem error.
+    Io(String),
+}
+
+impl fmt::Display for TransferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TransferError::Cancelled => write!(f, "cancelled"),
+            TransferError::Connect(m) => write!(f, "server unreachable: {m}"),
+            TransferError::Retry(m) => write!(f, "{m}"),
+            TransferError::Http { status, message } => write!(f, "HTTP {status}: {message}"),
+            TransferError::SizeMismatch { expected, remote } => {
+                write!(
+                    f,
+                    "remote file size changed (expected {expected} bytes, server has {remote})"
+                )
+            }
+            TransferError::DiskFull(m) => write!(f, "{m}"),
+            TransferError::Io(m) => write!(f, "file error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for TransferError {}
+
+/// Callbacks from a running transfer (all cheap; called on the transfer task).
+pub trait Observer: Send + Sync {
+    /// The server's validators (store them; they are compared on the next resume).
+    fn validators(&self, _etag: Option<&str>, _last_modified: Option<&str>) {}
+    /// Data is about to flow from `offset` of `total`.
+    fn started(&self, _offset: u64, _total: u64) {}
+    /// Throttled progress (every `progress_interval`).
+    fn progress(&self, _done: u64, _total: u64, _speed_bps: u64) {}
+    /// Everything up to `durable` is flushed and fsync'ed.
+    fn checkpoint(&self, _durable: u64, _total: u64) {}
+    /// The partial file was discarded and the transfer restarts from 0.
+    fn restarted(&self, _reason: &str) {}
+}
+
+fn io_err(e: std::io::Error) -> TransferError {
+    if is_disk_full(&e) {
+        TransferError::DiskFull(format!("Disk full: {e}"))
+    } else {
+        TransferError::Io(e.to_string())
+    }
+}
+
+pub fn is_disk_full(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::StorageFull || e.kind() == std::io::ErrorKind::QuotaExceeded
+    {
+        return true;
+    }
+    // Windows: ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112); unix ENOSPC (28).
+    matches!(e.raw_os_error(), Some(39) | Some(112)) || (cfg!(unix) && e.raw_os_error() == Some(28))
+}
+
+async fn file_len(p: &Path) -> Result<u64, TransferError> {
+    match tokio::fs::metadata(p).await {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+async fn truncate(p: &Path, len: u64) -> Result<(), TransferError> {
+    let f = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(p)
+        .await
+        .map_err(io_err)?;
+    f.set_len(len).await.map_err(io_err)?;
+    f.sync_all().await.map_err(io_err)?;
+    Ok(())
+}
+
+/// Resume offset: the .part length, lowered to the last fsync'ed offset if that is within one
+/// sync window below it (power-loss safety). Never above the .part length.
+pub fn resume_offset(part_len: u64, durable_hint: Option<u64>, window: u64) -> u64 {
+    match durable_hint {
+        Some(h) if h <= part_len => h.max(part_len.saturating_sub(window)),
+        _ => part_len,
+    }
+}
+
+/// Parse `bytes a-b/total` (total may be `*`).
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let v = v.trim().strip_prefix("bytes")?.trim();
+    let (range, total) = v.split_once('/')?;
+    let (a, b) = range.split_once('-')?;
+    let total = if total.trim() == "*" {
+        None
+    } else {
+        Some(total.trim().parse().ok()?)
+    };
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total))
+}
+
+fn header_str(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+/// True when the remote file is known to differ from the stored validators.
+fn validators_changed(
+    stored: &(Option<String>, Option<String>),
+    new: &(Option<String>, Option<String>),
+) -> bool {
+    // Weak/strong prefix differences (W/"x" vs "x") are not a content change.
+    fn norm(s: &str) -> &str {
+        s.trim().trim_start_matches("W/")
+    }
+    if let (Some(a), Some(b)) = (&stored.0, &new.0) {
+        if norm(a) != norm(b) {
+            return true;
+        }
+    }
+    if let (Some(a), Some(b)) = (&stored.1, &new.1) {
+        if a.trim() != b.trim() {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_space(dir: &Path, min_free: u64, need: u64) -> Result<(), TransferError> {
+    if min_free == 0 {
+        return Ok(());
+    }
+    if let Some(free) = crate::app::system::free_space(dir) {
+        if free < min_free.saturating_add(need) {
+            const MB: u64 = 1024 * 1024;
+            return Err(TransferError::DiskFull(format!(
+                "Low disk space: {} MiB free, need {} MiB plus {} MiB reserve",
+                free / MB,
+                need.div_ceil(MB),
+                min_free / MB
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn sync(w: &mut BufWriter<tokio::fs::File>) -> Result<(), TransferError> {
+    w.flush().await.map_err(io_err)?;
+    w.get_ref().sync_data().await.map_err(io_err)?;
+    Ok(())
+}
+
+/// Download `job.url` into `job.part_path` (resuming from its length) and rename it to
+/// `job.final_path` once complete and verified. Returns the final size.
+pub async fn run_transfer(
+    http: &reqwest::Client,
+    job: &TransferJob,
+    cfg: &TransferConfig,
+    limiter: &RateLimiter,
+    cancel: &CancellationToken,
+    obs: &dyn Observer,
+) -> Result<u64, TransferError> {
+    let dir = job
+        .part_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
+    let mut stored = (job.etag.clone(), job.last_modified.clone());
+    let mut hint = job.durable_hint;
+    let mut restarts = 0u32;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        if restarts > 3 {
+            return Err(TransferError::Retry(
+                "server keeps returning inconsistent ranges".into(),
+            ));
+        }
+        let part_len = file_len(&job.part_path).await?;
+        let mut offset = resume_offset(part_len, hint.take(), cfg.sync_bytes);
+        if let Some(exp) = job.expected_size {
+            if offset > exp {
+                obs.restarted("partial file larger than remote file");
+                offset = 0;
+            } else if offset == exp && exp > 0 {
+                if part_len != exp {
+                    truncate(&job.part_path, exp).await?;
+                }
+                return finalize(job, exp).await;
+            }
+        }
+        check_space(
+            &dir,
+            cfg.min_free_bytes,
+            job.expected_size.map(|e| e - offset.min(e)).unwrap_or(0),
+        )?;
+
+        let mut req = http.get(&job.url);
+        for (k, v) in &job.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if offset > 0 {
+            req = req.header(RANGE, format!("bytes={offset}-"));
+        }
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TransferError::Cancelled),
+            r = tokio::time::timeout(cfg.response_timeout, req.send()) => match r {
+                Err(_) => return Err(TransferError::Retry("server did not respond in time".into())),
+                Ok(Err(e)) if e.is_connect() => return Err(TransferError::Connect(e.to_string())),
+                Ok(Err(e)) => return Err(TransferError::Retry(format!("request failed: {e}"))),
+                Ok(Ok(r)) => r,
+            },
+        };
+        let status = resp.status().as_u16();
+        let total: Option<u64>;
+        match status {
+            206 => {
+                let cr = header_str(&resp, CONTENT_RANGE).and_then(|v| parse_content_range(&v));
+                match cr {
+                    Some((start, _end, t)) if start == offset => {
+                        total = t.or_else(|| job.expected_size);
+                    }
+                    _ => {
+                        // Server answered a different range than asked: start over cleanly.
+                        obs.restarted("server returned an unexpected range");
+                        truncate(&job.part_path, 0).await?;
+                        restarts += 1;
+                        continue;
+                    }
+                }
+            }
+            200 => {
+                if offset > 0 {
+                    // Range ignored: the body is the whole file. Restart from 0 with this body.
+                    obs.restarted("server ignored the range request");
+                    offset = 0;
+                }
+                total = header_str(&resp, CONTENT_LENGTH)
+                    .and_then(|v| v.trim().parse().ok())
+                    .or(job.expected_size);
+            }
+            416 => {
+                obs.restarted("server rejected the resume offset");
+                truncate(&job.part_path, 0).await?;
+                restarts += 1;
+                continue;
+            }
+            s if (400..500).contains(&s) && s != 408 && s != 429 => {
+                let reason = resp
+                    .status()
+                    .canonical_reason()
+                    .unwrap_or("client error")
+                    .to_string();
+                return Err(TransferError::Http {
+                    status: s,
+                    message: reason,
+                });
+            }
+            s => {
+                return Err(TransferError::Retry(format!("server answered HTTP {s}")));
+            }
+        }
+        let Some(total) = total else {
+            return Err(TransferError::Http {
+                status,
+                message: "server did not report the file size".into(),
+            });
+        };
+        if let Some(exp) = job.expected_size {
+            if total != exp {
+                return Err(TransferError::SizeMismatch {
+                    expected: exp,
+                    remote: total,
+                });
+            }
+        }
+        let new_validators = (header_str(&resp, ETAG), header_str(&resp, LAST_MODIFIED));
+        if offset > 0 && validators_changed(&stored, &new_validators) {
+            drop(resp);
+            obs.restarted("remote file changed");
+            obs.validators(new_validators.0.as_deref(), new_validators.1.as_deref());
+            stored = new_validators;
+            truncate(&job.part_path, 0).await?;
+            restarts += 1;
+            continue;
+        }
+        if new_validators != stored && (new_validators.0.is_some() || new_validators.1.is_some()) {
+            obs.validators(new_validators.0.as_deref(), new_validators.1.as_deref());
+        }
+        if offset >= total {
+            // Can only happen with a 200 for an empty file.
+            truncate(&job.part_path, 0).await?;
+            return finalize(job, total).await;
+        }
+
+        // ---- stream the body ----
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&job.part_path)
+            .await
+            .map_err(io_err)?;
+        file.set_len(offset).await.map_err(io_err)?;
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset)).await.map_err(io_err)?;
+        let mut w = BufWriter::with_capacity(1 << 20, file);
+        obs.started(offset, total);
+
+        let mut stream = resp.bytes_stream();
+        let mut done = offset;
+        let mut since_sync = 0u64;
+        let mut last_sync = Instant::now();
+        let mut last_progress = Instant::now();
+        let mut last_progress_bytes = done;
+        let mut speed: f64 = 0.0;
+
+        // Sync what we have and report the durable point; used on every exit path.
+        macro_rules! bail_with {
+            ($err:expr) => {{
+                let err = $err;
+                if sync(&mut w).await.is_ok() {
+                    obs.checkpoint(done, total);
+                }
+                return Err(err);
+            }};
+        }
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail_with!(TransferError::Cancelled),
+                r = tokio::time::timeout(cfg.read_timeout, stream.next()) => r,
+            };
+            let chunk = match next {
+                Err(_) => bail_with!(TransferError::Retry(format!(
+                    "connection stalled (no data for {}s)",
+                    cfg.read_timeout.as_secs_f32()
+                ))),
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    bail_with!(TransferError::Retry(format!("connection lost: {e}")))
+                }
+                Ok(Some(Ok(c))) => c,
+            };
+            let remaining = total - done;
+            let overflow = chunk.len() as u64 > remaining;
+            let data = if overflow {
+                &chunk[..remaining as usize]
+            } else {
+                &chunk[..]
+            };
+            if !limiter.acquire(data.len(), cancel).await {
+                bail_with!(TransferError::Cancelled);
+            }
+            if let Err(e) = w.write_all(data).await {
+                bail_with!(io_err(e));
+            }
+            done += data.len() as u64;
+            since_sync += data.len() as u64;
+            if overflow {
+                bail_with!(TransferError::Retry(
+                    "server sent more data than the file size".into()
+                ));
+            }
+            if since_sync >= cfg.sync_bytes || last_sync.elapsed() >= cfg.sync_interval {
+                if let Err(e) = sync(&mut w).await {
+                    return Err(e);
+                }
+                obs.checkpoint(done, total);
+                since_sync = 0;
+                last_sync = Instant::now();
+                if let Err(e) = check_space(&dir, cfg.min_free_bytes, 0) {
+                    return Err(e);
+                }
+            }
+            let el = last_progress.elapsed();
+            if el >= cfg.progress_interval {
+                let inst = (done - last_progress_bytes) as f64 / el.as_secs_f64();
+                speed = if speed == 0.0 {
+                    inst
+                } else {
+                    speed * 0.6 + inst * 0.4
+                };
+                obs.progress(done, total, speed as u64);
+                last_progress = Instant::now();
+                last_progress_bytes = done;
+            }
+        }
+        sync(&mut w).await?;
+        obs.checkpoint(done, total);
+        drop(w);
+        if done < total {
+            return Err(TransferError::Retry(format!(
+                "connection closed early ({done} of {total} bytes)"
+            )));
+        }
+        obs.progress(done, total, speed as u64);
+        return finalize(job, total).await;
+    }
+}
+
+/// Verify the .part size and atomically rename it to the final path.
+async fn finalize(job: &TransferJob, total: u64) -> Result<u64, TransferError> {
+    let len = file_len(&job.part_path).await?;
+    if len != total {
+        if len > total {
+            truncate(&job.part_path, 0).await?;
+        }
+        return Err(TransferError::Retry(format!(
+            "size check failed ({len} of {total} bytes)"
+        )));
+    }
+    if let Some(exp) = job.expected_size {
+        if exp != total {
+            return Err(TransferError::SizeMismatch {
+                expected: exp,
+                remote: total,
+            });
+        }
+    }
+    // std::fs::rename replaces an existing target atomically on Windows (MoveFileEx REPLACE_EXISTING).
+    tokio::fs::rename(&job.part_path, &job.final_path)
+        .await
+        .map_err(io_err)?;
+    Ok(total)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn download_parse_content_range() {
+        assert_eq!(
+            parse_content_range("bytes 10-99/100"),
+            Some((10, 99, Some(100)))
+        );
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
+        assert_eq!(parse_content_range("garbage"), None);
+    }
+
+    #[test]
+    fn download_resume_offset_rules() {
+        // No hint: .part length is the truth.
+        assert_eq!(resume_offset(100, None, 10), 100);
+        // Hint above .part length (db ahead of disk): .part length wins.
+        assert_eq!(resume_offset(100, Some(150), 10), 100);
+        // Hint slightly below: re-fetch unsynced tail.
+        assert_eq!(resume_offset(100, Some(95), 10), 95);
+        // Stale hint: at most one sync window is re-fetched.
+        assert_eq!(resume_offset(100, Some(5), 10), 90);
+    }
+
+    #[test]
+    fn download_validators_change_detection() {
+        let a = (Some("\"x\"".to_string()), Some("Mon".to_string()));
+        assert!(!validators_changed(&a, &a.clone()));
+        assert!(!validators_changed(&(None, None), &a));
+        assert!(!validators_changed(&a, &(Some("W/\"x\"".into()), None)));
+        assert!(validators_changed(
+            &a,
+            &(Some("\"y\"".into()), Some("Mon".into()))
+        ));
+        assert!(validators_changed(&a, &(None, Some("Tue".into()))));
+    }
+
+    #[test]
+    fn download_backoff_capped() {
+        let c = TransferConfig::default();
+        assert!(c.backoff(1) <= Duration::from_millis(2400));
+        assert!(c.backoff(30) <= Duration::from_secs(60));
+        assert!(c.backoff(30) >= Duration::from_secs(47));
+    }
+}

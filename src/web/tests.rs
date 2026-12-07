@@ -1,0 +1,445 @@
+//! Handler tests (tower oneshot, in-memory db, temp data dir).
+use super::*;
+use crate::app::{App, Paths};
+use crate::db::Db;
+use crate::model::{ItemKind, Subtitle, WatchState};
+use axum::body::Body;
+use axum::http::Request as HttpRequest;
+use tower::ServiceExt;
+
+const PORT: u16 = 40999;
+
+fn ctx() -> (Ctx, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::for_dir(dir.path().to_path_buf());
+    paths.ensure().unwrap();
+    let app = App::new(Db::open_in_memory().unwrap(), paths).unwrap();
+    (
+        Ctx {
+            app,
+            port: PORT,
+            live: Arc::new(Live::default()),
+        },
+        dir,
+    )
+}
+
+fn req(method: &str, uri: &str) -> axum::http::request::Builder {
+    HttpRequest::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", format!("127.0.0.1:{PORT}"))
+}
+
+async fn send(ctx: &Ctx, r: HttpRequest<Body>) -> (StatusCode, serde_json::Value) {
+    let resp = router(ctx.clone()).oneshot(r).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 10 << 20)
+        .await
+        .unwrap();
+    let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, v)
+}
+
+fn json_req(method: &str, uri: &str, v: serde_json::Value) -> HttpRequest<Body> {
+    req(method, uri)
+        .header("content-type", "application/json")
+        .header(CSRF_HEADER, CSRF_VALUE)
+        .body(Body::from(v.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn web_rejects_foreign_host() {
+    let (c, _d) = ctx();
+    let r = HttpRequest::builder()
+        .uri("/api/settings")
+        .header("host", format!("evil.example:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::FORBIDDEN);
+    let r = HttpRequest::builder()
+        .uri("/api/settings")
+        .header("host", "127.0.0.1:1")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::FORBIDDEN);
+    let r = HttpRequest::builder()
+        .uri("/api/settings")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::FORBIDDEN);
+    let r = HttpRequest::builder()
+        .uri("/api/settings")
+        .header("host", format!("localhost:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn web_mutations_need_csrf_header_and_same_origin() {
+    let (c, _d) = ctx();
+    let r = req("POST", "/api/sync").body(Body::empty()).unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::FORBIDDEN);
+    let r = req("POST", "/api/sync")
+        .header(CSRF_HEADER, "other")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::FORBIDDEN);
+    let r = req("POST", "/api/sync")
+        .header(CSRF_HEADER, CSRF_VALUE)
+        .header("origin", "http://evil.example")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::FORBIDDEN);
+    let r = req("POST", "/api/sync")
+        .header(CSRF_HEADER, CSRF_VALUE)
+        .header("origin", format!("http://127.0.0.1:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::OK);
+    let r = req("DELETE", "/api/rules/1").body(Body::empty()).unwrap();
+    assert_eq!(send(&c, r).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn web_serves_ui() {
+    let (c, _d) = ctx();
+    let resp = router(c.clone())
+        .oneshot(req("GET", "/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("content-security-policy").is_some());
+    let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&b).contains("/app.js"));
+    let (s, v) = send(&c, req("GET", "/api/nope").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(v["error"].is_string());
+}
+
+#[tokio::test]
+async fn web_settings_roundtrip_and_password_mask() {
+    let (c, d) = ctx();
+    let (s, v) = send(&c, req("GET", "/api/settings").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["max_concurrent_downloads"], 2);
+    assert!(!v["media_dir"].as_str().unwrap().is_empty());
+
+    let mut v2 = v.clone();
+    v2["max_concurrent_downloads"] = 3.into();
+    v2["opensubtitles_password"] = "secret".into();
+    v2["media_dir"] = d
+        .path()
+        .join("media2")
+        .to_string_lossy()
+        .into_owned()
+        .into();
+    v2["subtitle_languages"] = serde_json::json!([" EN ", "no", ""]);
+    let (s, out) = send(&c, json_req("PUT", "/api/settings", v2.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(out["max_concurrent_downloads"], 3);
+    assert_eq!(out["opensubtitles_password"], PASSWORD_MASK_FOR_TEST);
+    assert_eq!(out["subtitle_languages"], serde_json::json!(["en", "no"]));
+    assert!(d.path().join("media2").is_dir());
+    assert_eq!(
+        c.app
+            .db
+            .settings()
+            .unwrap()
+            .opensubtitles_password
+            .as_deref(),
+        Some("secret")
+    );
+
+    // Sending the mask back keeps the stored password.
+    let (s, _) = send(&c, json_req("PUT", "/api/settings", out.clone())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        c.app
+            .db
+            .settings()
+            .unwrap()
+            .opensubtitles_password
+            .as_deref(),
+        Some("secret")
+    );
+
+    // Validation.
+    let mut bad = out.clone();
+    bad["max_concurrent_downloads"] = 0.into();
+    let (s, e) = send(&c, json_req("PUT", "/api/settings", bad)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(e["error"].as_str().unwrap().contains("max_concurrent"));
+}
+
+const PASSWORD_MASK_FOR_TEST: &str = "********";
+
+fn item(
+    rk: &str,
+    kind: ItemKind,
+    show: Option<(&str, i32, i32)>,
+    local: Option<&str>,
+) -> crate::model::Item {
+    crate::model::Item {
+        server_id: "srv".into(),
+        rating_key: rk.into(),
+        kind,
+        title: format!("Title {rk}"),
+        year: Some(2020),
+        summary: None,
+        duration_ms: Some(1_000_000),
+        thumb: None,
+        show_title: show.map(|_| "My Show".to_string()),
+        show_rating_key: show.map(|s| s.0.to_string()),
+        season_index: show.map(|s| s.1),
+        episode_index: show.map(|s| s.2),
+        part_key: None,
+        part_size: Some(1234),
+        container: Some("mkv".into()),
+        local_path: local.map(String::from),
+        local_thumb: None,
+        updated_at: now_ms(),
+    }
+}
+
+#[tokio::test]
+async fn web_library_groups_shows_and_movies() {
+    let (c, d) = ctx();
+    let db = &c.app.db;
+    let f = d.path().join("ep.mkv");
+    std::fs::write(&f, b"0123456789").unwrap();
+    let fp = f.to_string_lossy().into_owned();
+    db.upsert_item(&item(
+        "e2",
+        ItemKind::Episode,
+        Some(("show1", 1, 2)),
+        Some(&fp),
+    ))
+    .unwrap();
+    db.upsert_item(&item(
+        "e1",
+        ItemKind::Episode,
+        Some(("show1", 1, 1)),
+        Some(&fp),
+    ))
+    .unwrap();
+    db.upsert_item(&item(
+        "e3",
+        ItemKind::Episode,
+        Some(("show1", 2, 1)),
+        Some("C:/missing/file.mkv"),
+    ))
+    .unwrap();
+    db.upsert_item(&item("m1", ItemKind::Movie, None, Some(&fp)))
+        .unwrap();
+    db.upsert_item(&item("notlocal", ItemKind::Movie, None, None))
+        .unwrap();
+    db.put_watch_state(&WatchState {
+        server_id: "srv".into(),
+        rating_key: "e1".into(),
+        view_offset_ms: 0,
+        watched: true,
+        view_count: 1,
+        last_viewed_at: None,
+        local_updated_at: now_ms(),
+        dirty: false,
+    })
+    .unwrap();
+    let r1 = ItemRef {
+        server_id: "srv".into(),
+        rating_key: "e1".into(),
+    };
+    db.add_subtitle(&Subtitle {
+        id: 0,
+        server_id: "srv".into(),
+        rating_key: "e1".into(),
+        language: Some("eng".into()),
+        codec: Some("srt".into()),
+        source: "plex_external".into(),
+        forced: false,
+        hearing_impaired: false,
+        title: None,
+        local_path: "x.srt".into(),
+        created_at: now_ms(),
+    })
+    .unwrap();
+    db.want_subtitle(
+        &ItemRef {
+            server_id: "srv".into(),
+            rating_key: "e2".into(),
+        },
+        "nor",
+    )
+    .unwrap();
+    let dl = db.enqueue_download(&r1, 0, None).unwrap();
+
+    let (s, v) = send(&c, req("GET", "/api/library").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let shows = v["shows"].as_array().unwrap();
+    assert_eq!(shows.len(), 1);
+    let show = &shows[0];
+    assert_eq!(show["title"], "My Show");
+    assert_eq!(show["episode_count"], 3);
+    assert_eq!(show["unwatched_count"], 2);
+    let seasons = show["seasons"].as_array().unwrap();
+    assert_eq!(seasons.len(), 2);
+    let eps = seasons[0]["episodes"].as_array().unwrap();
+    assert_eq!(eps[0]["rating_key"], "e1");
+    assert_eq!(eps[0]["watched"], true);
+    assert_eq!(eps[0]["subtitles"], serde_json::json!(["eng"]));
+    assert_eq!(eps[0]["size_bytes"], 10);
+    assert_eq!(eps[0]["download_id"], dl);
+    assert_eq!(eps[1]["subtitle_wants"][0]["language"], "nor");
+    assert_eq!(seasons[1]["episodes"][0]["file_exists"], false);
+    assert_eq!(v["movies"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn web_downloads_and_rules() {
+    let (c, _d) = ctx();
+    let db = &c.app.db;
+    db.upsert_item(&item("e1", ItemKind::Episode, Some(("show1", 1, 1)), None))
+        .unwrap();
+    let r1 = ItemRef {
+        server_id: "srv".into(),
+        rating_key: "e1".into(),
+    };
+    let id = db.enqueue_download(&r1, 5, None).unwrap();
+    db.set_download_progress(id, 617, Some(1234)).unwrap();
+    let (s, v) = send(
+        &c,
+        req("GET", "/api/downloads").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v[0]["name"], "My Show - S01E01 - Title e1");
+    assert!((v[0]["progress"].as_f64().unwrap() - 0.5).abs() < 0.01);
+
+    // Move to top.
+    let other = db
+        .enqueue_download(
+            &ItemRef {
+                server_id: "srv".into(),
+                rating_key: "x".into(),
+            },
+            1,
+            None,
+        )
+        .unwrap();
+    let (s, _) = send(
+        &c,
+        json_req(
+            "POST",
+            &format!("/api/downloads/{id}/top"),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        db.download(id).unwrap().unwrap().priority < db.download(other).unwrap().unwrap().priority
+    );
+    let (s, _) = send(
+        &c,
+        json_req("POST", "/api/downloads/99999/pause", serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Rules: create, dedupe by show, update, delete.
+    let body = serde_json::json!({ "server_id": "srv", "kind": "show", "target_rating_key": "show1", "title": "My Show", "keep_unwatched": 4 });
+    let (s, r) = send(&c, json_req("POST", "/api/rules", body.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let rid = r["id"].as_i64().unwrap();
+    let mut body2 = body.clone();
+    body2["keep_unwatched"] = 6.into();
+    let (_, r2) = send(&c, json_req("POST", "/api/rules", body2)).await;
+    assert_eq!(r2["id"].as_i64().unwrap(), rid);
+    assert_eq!(r2["keep_unwatched"], 6);
+    let (s, r3) = send(
+        &c,
+        json_req(
+            "PUT",
+            &format!("/api/rules/{rid}"),
+            serde_json::json!({ "enabled": false, "delete_watched": true }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r3["enabled"], false);
+    assert_eq!(r3["keep_unwatched"], 6);
+    let (s, _) = send(
+        &c,
+        json_req(
+            "POST",
+            "/api/rules",
+            serde_json::json!({ "server_id": "srv", "kind": "show" }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, list) = send(&c, req("GET", "/api/rules").body(Body::empty()).unwrap()).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (s, _) = send(
+        &c,
+        json_req(
+            "DELETE",
+            &format!("/api/rules/{rid}"),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(db.rules().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn web_degrades_gracefully_without_services() {
+    let (c, _d) = ctx();
+    // No account / unreachable servers / stub services: errors are JSON, never panics.
+    let (s, v) = send(&c, req("GET", "/api/auth").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["signed_in"], false);
+    let (s, v) = send(
+        &c,
+        req("GET", "/api/servers/nope/sections")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["offline"], true);
+    let (s, v) = send(
+        &c,
+        req("GET", "/api/img?sid=nope&path=/x")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(s.is_client_error(), "{s} {v}");
+    let (s, _) = send(
+        &c,
+        req("GET", "/api/img?sid=nope&path=file:///c:/x")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = send(&c, req("GET", "/api/status").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["signed_in"], false);
+    let (s, v) = send(
+        &c,
+        json_req(
+            "POST",
+            "/api/play",
+            serde_json::json!({ "server_id": "a", "rating_key": "b" }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+}
