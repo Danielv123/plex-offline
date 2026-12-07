@@ -156,6 +156,7 @@ impl SyncService {
             let mut ws = cur.clone().unwrap_or_else(|| empty_state(r));
             let now = now_ms();
             if watched {
+                clear_unwatch_intent(&app.db, r);
                 if !ws.watched {
                     ws.watched = true;
                     ws.view_count += 1;
@@ -167,12 +168,17 @@ impl SyncService {
                 ws.view_count = 0;
                 ws.view_offset_ms = 0;
             }
-            if cur.as_ref().is_some_and(|c| same_fields(c, &ws)) {
+            // An explicit "unwatched" is always recorded (the local copy may be stale while
+            // Plex says watched); "watched" again on a watched item is a no-op (no double count).
+            if watched && cur.as_ref().is_some_and(|c| same_fields(c, &ws)) {
                 return Ok(());
             }
             ws.local_updated_at = bump_time(cur.as_ref(), now);
             ws.dirty = true;
             app.db.put_watch_state(&ws)?;
+            if !watched {
+                set_unwatch_intent(&app.db, r, ws.local_updated_at)?;
+            }
         }
         app.emit(AppEvent::WatchStateChanged {
             server_id: r.server_id.clone(),
@@ -245,6 +251,7 @@ impl SyncService {
             let cur = app.db.watch_state(r)?;
             let mut ws = cur.clone().unwrap_or_else(|| empty_state(r));
             if crossed {
+                clear_unwatch_intent(&app.db, r);
                 ws.watched = true;
                 ws.view_count += 1;
                 ws.view_offset_ms = 0;
@@ -303,7 +310,13 @@ impl SyncService {
     pub fn effective_watch(&self, app: &App, r: &ItemRef) -> Option<WatchState> {
         let local = app.db.watch_state(r).ok().flatten();
         let remote = self.remote_watch(r);
-        merge::effective(&r.server_id, local.as_ref(), remote.as_ref(), now_ms())
+        merge::effective_with_intent(
+            &r.server_id,
+            local.as_ref(),
+            remote.as_ref(),
+            now_ms(),
+            has_unwatch_intent(&app.db, r),
+        )
     }
 
     /// True while the item is being played (never delete it).
@@ -323,7 +336,8 @@ impl SyncService {
             .is_some_and(|s| s.last_seen.elapsed() < PLAYING_GRACE)
     }
 
-    /// Compute (without enqueuing) what a rule wants downloaded, in queue order.
+    /// Compute (without enqueuing) what a rule wants downloaded, in order, with sizes.
+    /// Works for unsaved rules (`id` 0): only server, kind, target and window settings are used.
     pub async fn preview_rule(
         &self,
         app: &Arc<App>,
@@ -331,7 +345,40 @@ impl SyncService {
     ) -> Result<Vec<PlannedItem>> {
         let conn = app.plex.connect(&rule.server_id).await?;
         let mut cache = HashMap::new();
-        engine::plan_rule(app, &conn, rule, &mut cache).await
+        let mut items = engine::plan_rule(app, &conn, rule, &mut cache).await?;
+        engine::fill_sizes(&conn, &mut items).await;
+        Ok(items)
+    }
+
+    /// Call BEFORE deleting a rule row: removes the rule's unfinished downloads (and their
+    /// .part files). Completed downloads are kept (they become manual once `db.delete_rule`
+    /// clears their rule_id). Returns the number removed.
+    pub async fn on_rule_deleted(&self, app: &Arc<App>, rule_id: i64) -> Result<usize> {
+        engine::remove_rule_downloads(app, rule_id).await
+    }
+}
+
+// ----- explicit "mark unwatched" intent -----
+//
+// Only an explicit user unwatch may lower Plex's watched flag / view count (unscrobble). The
+// intent is persisted in kv (survives restarts while offline), set by `set_watched(false)`,
+// cleared by watched-again, by a successful push, or when a newer remote state is adopted.
+
+pub(crate) fn unwatch_key(r: &ItemRef) -> String {
+    format!("sync.unwatch.{}.{}", r.server_id, r.rating_key)
+}
+
+pub(crate) fn has_unwatch_intent(db: &crate::db::Db, r: &ItemRef) -> bool {
+    db.kv_get(&unwatch_key(r)).ok().flatten().is_some()
+}
+
+fn set_unwatch_intent(db: &crate::db::Db, r: &ItemRef, at: Millis) -> Result<()> {
+    db.kv_set(&unwatch_key(r), &at.to_string())
+}
+
+pub(crate) fn clear_unwatch_intent(db: &crate::db::Db, r: &ItemRef) {
+    if let Err(e) = db.kv_delete(&unwatch_key(r)) {
+        tracing::warn!("sync: clearing unwatch intent failed: {e:#}");
     }
 }
 

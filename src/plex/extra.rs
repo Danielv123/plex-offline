@@ -41,6 +41,38 @@ impl ServerConn {
         conn_send(self, rb, format!("PUT {path}")).await
     }
 
+    /// Only the `PUT /library/metadata/{rk}/subtitles?key=...` that makes the server fetch a
+    /// search result and attach + select it as a sidecar. Unlike `select_subtitle` it does not
+    /// look for the resulting stream: callers diff the part's stream ids themselves.
+    /// Search-result keys are not downloadable without this (verified: GET on the candidate
+    /// key / sourceKey / variants all 404).
+    pub async fn attach_subtitle_candidate(
+        &self,
+        rating_key: &str,
+        cand: &SubtitleCandidate,
+    ) -> Result<()> {
+        let b = |x: bool| if x { "1" } else { "0" }.to_string();
+        let mut q: Vec<(&str, String)> = vec![
+            ("key", cand.key.clone()),
+            ("hearingImpaired", b(cand.hearing_impaired)),
+            ("forced", b(cand.forced)),
+        ];
+        if let Some(c) = &cand.codec {
+            q.push(("codec", c.clone()));
+        }
+        if let Some(l) = &cand.language_code {
+            q.push(("language", l.clone()));
+        }
+        if let Some(p) = &cand.provider {
+            q.push(("providerTitle", p.clone()));
+        }
+        let path = format!("/library/metadata/{rating_key}/subtitles");
+        let rb = conn_req(self, Method::PUT, &path)
+            .query(&q)
+            .timeout(std::time::Duration::from_secs(90));
+        conn_send(self, rb, format!("PUT {path}")).await
+    }
+
     /// Remove an external (sidecar) stream from the server: `DELETE /library/streams/{id}`.
     pub async fn delete_stream(&self, stream_id: i64) -> Result<()> {
         let path = format!("/library/streams/{stream_id}");

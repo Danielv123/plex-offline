@@ -79,6 +79,29 @@ pub fn offline_next<'a>(
     Some((next, skipped))
 }
 
+/// Slack at the end within which an end-of-file counts as the real end (credits, rounding).
+const END_SLACK_MS: i64 = 10_000;
+
+/// Did an end-of-file really reach the end, or did the file/connection end early?
+/// `dur_ms` is the expected full duration (0 = unknown: trust the EOF).
+pub fn reached_real_end(pos_ms: i64, dur_ms: i64, watched_threshold: f64) -> bool {
+    if dur_ms <= 0 {
+        return true;
+    }
+    pos_ms >= dur_ms - END_SLACK_MS || pos_ms as f64 / dur_ms as f64 >= watched_threshold
+}
+
+/// "m:ss" or "h:mm:ss".
+pub fn clock(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 /// "S01E04".
 pub fn episode_code(i: &Item) -> String {
     format!(
@@ -544,5 +567,20 @@ mod tests {
         let (n, sk) = offline_next(&items, &items[1], all).unwrap();
         assert_eq!((n.rating_key.as_str(), sk.is_none()), ("c", true));
         assert!(offline_next(&items, &items[2], all).is_none());
+    }
+
+    #[test]
+    fn real_end_detection() {
+        let min45 = 45 * 60_000;
+        // A stream dying at 10 of 45 minutes is not the end.
+        assert!(!reached_real_end(10 * 60_000, min45, 0.9));
+        assert!(reached_real_end(min45 - 5_000, min45, 0.9)); // within slack
+        assert!(reached_real_end((min45 as f64 * 0.92) as i64, min45, 0.9)); // in the credits
+        assert!(!reached_real_end(20_000, 60_000, 0.9));
+        assert!(reached_real_end(55_000, 60_000, 0.9));
+        assert!(reached_real_end(1_000, 0, 0.9)); // unknown duration: trust EOF
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(61_500), "1:01");
+        assert_eq!(clock(3_725_000), "1:02:05");
     }
 }

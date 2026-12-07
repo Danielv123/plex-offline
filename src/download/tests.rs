@@ -264,6 +264,7 @@ struct Rec {
     restarts: AtomicUsize,
     progress_calls: AtomicUsize,
     cancel_at: Mutex<Option<(u64, CancellationToken)>>,
+    checkpoints: Mutex<Vec<u64>>,
 }
 
 impl Observer for Rec {
@@ -271,11 +272,12 @@ impl Observer for Rec {
         *lock(&self.etag) = etag.map(String::from);
         *lock(&self.lm) = lm.map(String::from);
     }
-    fn progress(&self, _d: u64, _t: u64, _s: u64) {
+    fn progress(&self, _d: u64, _r: u64, _t: u64, _s: u64) {
         self.progress_calls.fetch_add(1, Ordering::Relaxed);
     }
     fn checkpoint(&self, durable: u64, _t: u64) {
         self.durable.store(durable, Ordering::Relaxed);
+        lock(&self.checkpoints).push(durable);
         if let Some((at, tok)) = &*lock(&self.cancel_at) {
             if durable >= *at {
                 tok.cancel();
@@ -302,6 +304,8 @@ fn test_cfg() -> TransferConfig {
         segment_size: 256 * 1024,
         min_speed_bps: 0,
         slow_window: Duration::from_secs(60),
+        long_backoff_base: Duration::from_secs(2),
+        long_backoff_cap: Duration::from_secs(4),
     }
 }
 
@@ -1146,11 +1150,14 @@ async fn download_manager_404_refreshes_part_key() {
         Some(new_key)
     );
     // A file that is really gone fails with a clear message (after one refresh).
-    let (gone, _) = env.add_episode("srv", "702", "Rescan", 1, 2, 1000);
+    let (gone, gone_data) = env.add_episode("srv", "702", "Rescan", 1, 2, 1000);
     env.mock.remove(gone.part_key.as_deref().unwrap());
     let id2 = dm.enqueue(&env.app, &gone.item_ref(), None).await.unwrap();
-    env.wait_for("failed", 10, |a| {
-        a.db.download(id2).unwrap().unwrap().state == DownloadState::Failed
+    // Not terminally failed (the server disk may be asleep/unmounted): long-backoff retry.
+    env.wait_for("missing-file message", 10, |a| {
+        let d = a.db.download(id2).unwrap().unwrap();
+        d.state == DownloadState::Queued
+            && d.error.unwrap_or_default().contains("no longer available")
     })
     .await;
     let err = env.app.db.download(id2).unwrap().unwrap().error.unwrap();
@@ -1159,9 +1166,18 @@ async fn download_manager_404_refreshes_part_key() {
             && err.contains("404")
             && err.contains("missing on the server's disk")
             && err.contains("702.mp4")
-            && err.contains("ask the server owner"),
+            && err.contains("ask the server owner")
+            && err.contains("retrying in"),
         "{err}"
     );
+    // The file comes back (disk woke up): the next long-backoff retry completes it.
+    env.mock.add(
+        gone.part_key.as_deref().unwrap(),
+        (*gone_data).clone(),
+        "etag-702",
+    );
+    env.wait_for("recovered", 15, |a| all_completed(a, &[id2]))
+        .await;
     env.app.shutdown.cancel();
 }
 
@@ -1248,17 +1264,18 @@ async fn download_manager_startup_reconcile() {
     // 2) Queued, but the final file is already there with the right size -> completed.
     let b = episode("srv", "2", "R", 1, 2, "/library/parts/2/1/file.mkv", 5);
     env.app.db.upsert_item(&b).unwrap();
-    let fb = naming::final_path(&media, &b);
+    let fb = target_path(&env.app, &b).unwrap();
+    assert_eq!(fb, naming::final_path(&media, &b));
     std::fs::create_dir_all(fb.parent().unwrap()).unwrap();
     std::fs::write(&fb, b"12345").unwrap();
     let ib = env.app.db.enqueue_download(&b.item_ref(), 2, None).unwrap();
     // 3) Queued with a wrong-size file at the final path -> untouched.
     let c = episode("srv", "3", "R", 1, 3, "/library/parts/3/1/file.mkv", 50);
     env.app.db.upsert_item(&c).unwrap();
-    std::fs::write(naming::final_path(&media, &c), b"123").unwrap();
+    std::fs::write(target_path(&env.app, &c).unwrap(), b"123").unwrap();
     let ic = env.app.db.enqueue_download(&c.item_ref(), 3, None).unwrap();
 
-    assert_eq!(reconcile(&env.app).unwrap(), 2);
+    assert_eq!(reconcile(&env.app).unwrap(), Some(2));
     assert_eq!(env.state(ia), DownloadState::Queued);
     assert!(env
         .app
@@ -1280,6 +1297,88 @@ async fn download_manager_startup_reconcile() {
         fb.to_string_lossy()
     );
     assert_eq!(env.state(ic), DownloadState::Queued);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_manager_reconcile_waits_for_offline_media() {
+    let env = Env::new(1, 0).await;
+    // Media folder on a drive that is not mounted (yet).
+    let offline = env.dir.path().join("nas").join("media");
+    let s = env.app.db.settings().unwrap();
+    env.app
+        .db
+        .save_settings(&Settings {
+            media_dir: offline.to_string_lossy().into_owned(),
+            ..s
+        })
+        .unwrap();
+    let a = episode("srv", "1", "R", 1, 1, "/library/parts/1/1/file.mkv", 10);
+    env.app.db.upsert_item(&a).unwrap();
+    let lp = offline
+        .join("TV Shows")
+        .join("R")
+        .join("Season 01")
+        .join("a.mkv");
+    env.app
+        .db
+        .set_item_local_path(&a.item_ref(), Some(&lp.to_string_lossy()))
+        .unwrap();
+    let ia = env.app.db.enqueue_download(&a.item_ref(), 1, None).unwrap();
+    env.app
+        .db
+        .set_download_state(ia, DownloadState::Completed, None)
+        .unwrap();
+    // A completed file on another, unreachable drive is not "deleted" either.
+    let b = episode("srv", "2", "R", 1, 2, "/library/parts/2/1/file.mkv", 10);
+    env.app.db.upsert_item(&b).unwrap();
+    let other = env.dir.path().join("usb").join("x").join("b.mkv");
+    env.app
+        .db
+        .set_item_local_path(&b.item_ref(), Some(&other.to_string_lossy()))
+        .unwrap();
+    let ib = env.app.db.enqueue_download(&b.item_ref(), 2, None).unwrap();
+    env.app
+        .db
+        .set_download_state(ib, DownloadState::Completed, None)
+        .unwrap();
+
+    assert_eq!(
+        reconcile(&env.app).unwrap(),
+        None,
+        "media offline: postpone"
+    );
+    assert_eq!(env.state(ia), DownloadState::Completed);
+    assert!(env
+        .app
+        .db
+        .item(&a.item_ref())
+        .unwrap()
+        .unwrap()
+        .local_path
+        .is_some());
+
+    // Drive mounted, file really gone (its season folder too) -> requeued. The file on the
+    // still-unreachable other drive is left alone and re-checked later.
+    std::fs::create_dir_all(&offline).unwrap();
+    assert_eq!(reconcile(&env.app).unwrap(), None);
+    assert_eq!(env.state(ia), DownloadState::Queued);
+    assert!(env
+        .app
+        .db
+        .item(&a.item_ref())
+        .unwrap()
+        .unwrap()
+        .local_path
+        .is_none());
+    assert_eq!(env.state(ib), DownloadState::Completed);
+    assert!(env
+        .app
+        .db
+        .item(&b.item_ref())
+        .unwrap()
+        .unwrap()
+        .local_path
+        .is_some());
 }
 
 #[test]
@@ -1350,7 +1449,15 @@ async fn download_manager_rule_enqueues_across_sync_runs_stay_in_order() {
         .await;
     // Completion order is the robust signal: request order can legitimately interleave when a
     // later-enqueued earlier episode preempts a running one.
-    let done = |id: i64| env.app.db.download(id).unwrap().unwrap().completed_at.unwrap();
+    let done = |id: i64| {
+        env.app
+            .db
+            .download(id)
+            .unwrap()
+            .unwrap()
+            .completed_at
+            .unwrap()
+    };
     assert!(done(i3) <= done(i4) && done(i4) <= done(i5));
     env.app.shutdown.cancel();
 }
@@ -1610,6 +1717,8 @@ async fn download_route_benchmark_picks_fastest() {
         fast.base.clone(),
     ];
     let cfg = route::BenchConfig {
+        min_rebench_interval: Duration::ZERO,
+        bad_route_ttl: Duration::ZERO,
         sample_bytes: 512 * 1024,
         max_time: Duration::from_millis(500),
         connect_budget: Duration::from_secs(2),
@@ -1653,6 +1762,8 @@ async fn download_manager_picks_fastest_route_and_reroutes_when_slow() {
         })
         .unwrap();
     env.app.downloads.set_bench_config(route::BenchConfig {
+        min_rebench_interval: Duration::ZERO,
+        bad_route_ttl: Duration::from_secs(600),
         sample_bytes: 256 * 1024,
         max_time: Duration::from_millis(400),
         connect_budget: Duration::from_secs(2),
@@ -1725,6 +1836,455 @@ async fn download_manager_picks_fastest_route_and_reroutes_when_slow() {
         ),
         &d2,
     );
+    env.app.shutdown.cancel();
+}
+
+// ------------------------------------------------------------------ review fixes
+
+fn movie(server: &str, rk: &str, title: &str, part: &str, size: usize) -> Item {
+    Item {
+        kind: ItemKind::Movie,
+        title: title.into(),
+        year: Some(2017),
+        show_title: None,
+        show_rating_key: None,
+        season_index: None,
+        episode_index: None,
+        ..episode(server, rk, "x", 0, 0, part, size)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_same_title_items_get_distinct_paths_and_files() {
+    let env = Env::new(3, 0).await;
+    let mut items = vec![];
+    // Same movie on two servers + a "4K Movies" copy + a title differing only in case.
+    for (server, rk, title) in [
+        ("srv", "71", "Alien"),
+        ("srv2", "71", "Alien"),
+        ("srv", "72", "Alien"),
+        ("srv", "73", "ALIEN"),
+    ] {
+        let part = format!("/library/parts/{server}{rk}/1/file.mkv");
+        let data = env.mock.add(
+            &part,
+            gen(
+                600_000,
+                rk.parse::<u64>().unwrap() * 7 + server.len() as u64,
+            ),
+            &format!("e{server}{rk}"),
+        );
+        let it = movie(server, rk, title, &part, data.len());
+        env.app.db.upsert_item(&it).unwrap();
+        items.push((it, data));
+    }
+    // Reservations are unique (case-insensitive) even while all are in progress.
+    let paths: Vec<PathBuf> = items
+        .iter()
+        .map(|(it, _)| target_path(&env.app, it).unwrap())
+        .collect();
+    let keys: HashSet<String> = paths
+        .iter()
+        .map(|p| path_cmp_key(&p.to_string_lossy()))
+        .collect();
+    assert_eq!(keys.len(), 4, "{paths:?}");
+    assert!(paths[0].ends_with(
+        Path::new("Movies")
+            .join("Alien (2017)")
+            .join("Alien (2017).mkv")
+    ));
+    assert!(
+        paths[1]
+            .to_string_lossy()
+            .ends_with("Alien (2017) [71].mkv"),
+        "{paths:?}"
+    );
+    assert!(
+        paths[2]
+            .to_string_lossy()
+            .ends_with("Alien (2017) [72].mkv"),
+        "{paths:?}"
+    );
+    assert!(
+        paths[3]
+            .to_string_lossy()
+            .ends_with("ALIEN (2017) [73].mkv"),
+        "{paths:?}"
+    );
+    // Same rating key + same title on a third server: the server id disambiguates.
+    let dup = movie(
+        "srv3",
+        "71",
+        "Alien",
+        "/library/parts/srv371/1/file.mkv",
+        10,
+    );
+    env.app.db.upsert_item(&dup).unwrap();
+    let pd = target_path(&env.app, &dup).unwrap();
+    assert!(
+        pd.to_string_lossy().ends_with("Alien (2017) [71-srv3].mkv"),
+        "{pd:?}"
+    );
+    env.app.db.kv_delete(&path_key(&dup.item_ref())).unwrap();
+    // Stable on re-ask.
+    assert_eq!(target_path(&env.app, &items[1].0).unwrap(), paths[1]);
+
+    // Download all at once (3 concurrent) and check each file is its own content.
+    let mut ids = vec![];
+    for (it, _) in &items {
+        ids.push(
+            env.app
+                .db
+                .enqueue_download(&it.item_ref(), 1, None)
+                .unwrap(),
+        );
+    }
+    DownloadManager::start(env.app.clone());
+    env.wait_for("all", 20, |a| all_completed(a, &ids)).await;
+    for (it, data) in &items {
+        let lp = env
+            .app
+            .db
+            .item(&it.item_ref())
+            .unwrap()
+            .unwrap()
+            .local_path
+            .unwrap();
+        assert_same_file(Path::new(&lp), data);
+    }
+
+    // Removing one never deletes another's file.
+    let lp0 = env
+        .app
+        .db
+        .item(&items[0].0.item_ref())
+        .unwrap()
+        .unwrap()
+        .local_path
+        .unwrap();
+    env.app
+        .downloads
+        .remove(&env.app, ids[1], true)
+        .await
+        .unwrap();
+    assert!(!paths[1].exists());
+    assert!(Path::new(&lp0).exists() && paths[2].exists() && paths[3].exists());
+    env.app.shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_remove_skips_paths_used_by_another_item() {
+    // Legacy state (older version): two items reserved the same path; one completed there.
+    let env = Env::new(1, 0).await;
+    let media = env.dir.path().join("media");
+    let a = movie("srv", "81", "Same", "/library/parts/81/1/file.mkv", 10);
+    let b = movie("srv2", "81", "Same", "/library/parts/x81/1/file.mkv", 10);
+    env.app.db.upsert_item(&a).unwrap();
+    env.app.db.upsert_item(&b).unwrap();
+    let shared = naming::final_path(&media, &a);
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    std::fs::write(&shared, b"0123456789").unwrap();
+    env.app
+        .db
+        .set_item_local_path(&b.item_ref(), Some(&shared.to_string_lossy()))
+        .unwrap();
+    // Different case, same file on NTFS.
+    let upper = shared.to_string_lossy().to_uppercase();
+    env.app.db.kv_set(&path_key(&a.item_ref()), &upper).unwrap();
+    let ia = env.app.db.enqueue_download(&a.item_ref(), 1, None).unwrap();
+    env.app.downloads.remove(&env.app, ia, true).await.unwrap();
+    assert!(shared.exists(), "another item's file must survive");
+    // And a's next reservation moves away from b's file.
+    let pa = target_path(&env.app, &a).unwrap();
+    assert_ne!(
+        path_cmp_key(&pa.to_string_lossy()),
+        path_cmp_key(&shared.to_string_lossy())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_never_resumes_unverifiable_part() {
+    let env = Env::new(1, 0).await;
+    let (it, data) = env.add_episode("srv", "91", "Foreign", 1, 1, 2 * MIB as usize);
+    // A stale .part (e.g. another item's, from a name collision) sits at our reserved path.
+    let fin = target_path(&env.app, &it).unwrap();
+    std::fs::create_dir_all(fin.parent().unwrap()).unwrap();
+    std::fs::write(naming::part_path(&fin), vec![0xAAu8; 700_000]).unwrap();
+    DownloadManager::start(env.app.clone());
+    let id = env
+        .app
+        .downloads
+        .enqueue(&env.app, &it.item_ref(), None)
+        .await
+        .unwrap();
+    env.wait_for("done", 15, |a| all_completed(a, &[id])).await;
+    assert_same_file(&fin, &data);
+    env.app.shutdown.cancel();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn download_remove_keeps_trying_files_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let env = Env::new(1, 0).await;
+    let (it, _) = env.add_episode("srv", "95", "Locked", 1, 1, 100_000);
+    DownloadManager::start(env.app.clone());
+    let id = env
+        .app
+        .downloads
+        .enqueue(&env.app, &it.item_ref(), None)
+        .await
+        .unwrap();
+    env.wait_for("done", 10, |a| all_completed(a, &[id])).await;
+    let lp = PathBuf::from(
+        env.app
+            .db
+            .item(&it.item_ref())
+            .unwrap()
+            .unwrap()
+            .local_path
+            .unwrap(),
+    );
+    // Open without FILE_SHARE_DELETE, like a player / Explorer preview.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&lp)
+        .unwrap();
+    env.app.downloads.remove(&env.app, id, true).await.unwrap();
+    assert!(lp.exists());
+    assert!(pending_deletes(&env.app).contains(&lp.to_string_lossy().into_owned()));
+    drop(handle);
+    retry_pending_deletes(&env.app).await;
+    assert!(!lp.exists());
+    assert!(pending_deletes(&env.app).is_empty());
+    env.app.shutdown.cancel();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn download_rename_retries_while_target_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.part"), dir.path().join("b.mkv"));
+    std::fs::write(&a, b"new").unwrap();
+    std::fs::write(&b, b"old").unwrap();
+    let h = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&b)
+        .unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(h);
+    });
+    rename_with_retry(&a, &b).await.unwrap();
+    t.join().unwrap();
+    assert_eq!(std::fs::read(&b).unwrap(), b"new");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_unsynced_data_stays_bounded() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/96/1/file.mkv";
+    let data = mock.add(p, gen(12 * MIB as usize, 96), "e96");
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    // Time-based syncs effectively off: only the byte bound applies.
+    let cfg = TransferConfig {
+        sync_bytes: MIB,
+        sync_interval: Duration::from_secs(3600),
+        ..seg_cfg(6)
+    };
+    run_until_done(&mock, p, dir.path(), Some(data.len() as u64), &rec, &cfg).await;
+    let cps = lock(&rec.checkpoints).clone();
+    let mut prev = 0;
+    for c in &cps {
+        assert!(
+            c - prev <= cfg.sync_bytes + cfg.segment_size,
+            "unsynced span {} in {cps:?}",
+            c - prev
+        );
+        prev = *c;
+    }
+    // Resume trusts the checkpoint anywhere within the bounded window.
+    assert!(cfg.resume_window() >= cfg.sync_bytes + cfg.segment_size);
+    assert_eq!(
+        resume_offset(10 * MIB, Some(7 * MIB), cfg.resume_window()),
+        7 * MIB
+    );
+}
+
+#[test]
+fn download_route_rebench_is_throttled() {
+    let dm = DownloadManager::new();
+    let inner = &dm.inner;
+    let fresh = |inner: &Inner| lock(&inner.routes).get("s").unwrap().at.elapsed() < ROUTE_TTL;
+    lock(&inner.routes).insert(
+        "s".into(),
+        RouteEntry {
+            base: "http://a".into(),
+            bps: 1,
+            at: Instant::now(),
+            benched_at: Some(Instant::now()),
+        },
+    );
+    // Soft failure right after a benchmark: keep the route.
+    forget_route(inner, "s", None);
+    assert!(fresh(inner));
+    // The route can't be connected at all: re-pick now and avoid it.
+    forget_route(inner, "s", Some("http://a"));
+    assert!(!fresh(inner));
+    assert!(lock(&inner.bad_routes).contains_key("http://a"));
+    // Soft failure long after the benchmark: re-benchmark.
+    lock(&inner.routes).insert(
+        "s".into(),
+        RouteEntry {
+            base: "http://b".into(),
+            bps: 1,
+            at: Instant::now(),
+            benched_at: Instant::now().checked_sub(Duration::from_secs(300)),
+        },
+    );
+    forget_route(inner, "s", None);
+    assert!(!fresh(inner));
+}
+
+#[test]
+fn download_long_backoff_grows_to_hours() {
+    let c = TransferConfig::default();
+    assert_eq!(c.long_backoff(1), Duration::from_secs(300));
+    assert_eq!(c.long_backoff(2), Duration::from_secs(600));
+    assert_eq!(c.long_backoff(20), Duration::from_secs(6 * 3600));
+}
+
+// ------------------------------------------------------------------ UX: order, progress, yield
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_manager_one_file_per_show_at_a_time() {
+    // Two slots; show A has E1+E2 queued, show B one episode. 4 MiB/s total.
+    let env = Env::new(2, 4096).await;
+    let (a1, _) = env.add_episode("srv", "201", "A", 1, 1, 3 * MIB as usize);
+    let (a2, _) = env.add_episode("srv", "202", "A", 1, 2, 3 * MIB as usize);
+    let (b1, _) = env.add_episode("srv", "301", "B", 1, 1, 3 * MIB as usize);
+    let dm = &env.app.downloads;
+    let ia1 = dm.enqueue(&env.app, &a1.item_ref(), None).await.unwrap();
+    let ia2 = dm.enqueue(&env.app, &a2.item_ref(), None).await.unwrap();
+    let ib1 = dm.enqueue(&env.app, &b1.item_ref(), None).await.unwrap();
+    DownloadManager::start(env.app.clone());
+    let t = Instant::now();
+    let mut saw_a1_with_b1 = false;
+    let mut a2_seen = false;
+    while !all_completed(&env.app, &[ia1, ia2, ib1]) {
+        assert!(t.elapsed() < Duration::from_secs(30), "timeout");
+        let active = dm.active_ids();
+        assert!(
+            !(active.contains(&ia1) && active.contains(&ia2)),
+            "E1 and E2 of one show ran in parallel"
+        );
+        saw_a1_with_b1 |= active.contains(&ia1) && active.contains(&ib1);
+        if !a2_seen && active.contains(&ia2) {
+            a2_seen = true;
+            assert!(
+                all_completed(&env.app, &[ia1]),
+                "E2 started before E1 finished"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(saw_a1_with_b1, "the free slot goes to the next show");
+    env.app.shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_manager_reports_live_received_bytes() {
+    let env = Env::new(1, 2048).await;
+    let (it, _) = env.add_episode("srv", "401", "Live", 1, 1, 4 * MIB as usize);
+    let mut events = env.app.events.subscribe();
+    DownloadManager::start(env.app.clone());
+    let id = env
+        .app
+        .downloads
+        .enqueue(&env.app, &it.item_ref(), None)
+        .await
+        .unwrap();
+    env.wait_for("live progress", 10, |a| {
+        a.downloads
+            .live_progress(id)
+            .is_some_and(|(r, s)| r > 0 && s > 0)
+    })
+    .await;
+    let (received, _) = env.app.downloads.live_progress(id).unwrap();
+    assert!(received as i64 >= env.app.db.download(id).unwrap().unwrap().bytes_done);
+    env.wait_for("done", 20, |a| all_completed(a, &[id])).await;
+    assert!(env.app.downloads.live_progress(id).is_none());
+    let mut n = 0;
+    while let Ok(ev) = events.try_recv() {
+        if let AppEvent::DownloadProgress {
+            bytes_done,
+            bytes_received,
+            bytes_total,
+            ..
+        } = ev
+        {
+            assert!(bytes_received >= bytes_done && Some(bytes_received) <= bytes_total);
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+    env.app.shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_manager_ui_activity_yields_bandwidth() {
+    let env = Env::new(1, 0).await;
+    let (it, _) = env.add_episode("srv", "501", "Yield", 1, 1, 24 * MIB as usize);
+    env.mock.st.chunk_delay_ms.store(5, Ordering::Relaxed);
+    let s0 = env.app.db.settings().unwrap();
+    env.app
+        .db
+        .save_settings(&Settings {
+            yield_to_browsing: false,
+            ..s0.clone()
+        })
+        .unwrap();
+    DownloadManager::start(env.app.clone());
+    let id = env
+        .app
+        .downloads
+        .enqueue(&env.app, &it.item_ref(), None)
+        .await
+        .unwrap();
+    let lim = &env.app.downloads.inner.limiter;
+    env.wait_for("traffic measured", 10, |_| lim.measured_bps() > 0)
+        .await;
+    env.wait_for("setting applied", 10, |a| {
+        !a.downloads.inner.yield_enabled.load(Ordering::Relaxed)
+    })
+    .await;
+    env.app.downloads.ui_activity();
+    assert!(!lim.yielding(), "yield_to_browsing=false");
+    env.app
+        .db
+        .save_settings(&Settings {
+            yield_to_browsing: true,
+            ..s0
+        })
+        .unwrap();
+    env.app.downloads.kick();
+    env.wait_for("setting applied", 10, |a| {
+        a.downloads.inner.yield_enabled.load(Ordering::Relaxed)
+    })
+    .await;
+    let free = lim.measured_bps();
+    env.app.downloads.ui_activity();
+    assert!(lim.yielding());
+    let eff = lim.effective_rate();
+    assert!(
+        eff > 0 && (eff as f64) < free as f64 * 0.8,
+        "effective {eff} vs measured {free}"
+    );
+    let _ = id;
     env.app.shutdown.cancel();
 }
 

@@ -138,6 +138,8 @@ pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
     pub offline: bool,
+    /// Technical detail (shown as a tooltip / "details" in the UI).
+    pub detail: Option<String>,
 }
 
 impl ApiError {
@@ -146,6 +148,7 @@ impl ApiError {
             status,
             message: message.into(),
             offline: false,
+            detail: None,
         }
     }
     pub fn bad(message: impl Into<String>) -> Self {
@@ -159,7 +162,15 @@ impl ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
             offline: true,
+            detail: None,
         }
+    }
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        let d = detail.into();
+        if d != self.message {
+            self.detail = Some(d);
+        }
+        self
     }
 }
 
@@ -176,7 +187,7 @@ impl IntoResponse for ApiError {
         }
         (
             self.status,
-            Json(serde_json::json!({ "error": self.message, "offline": self.offline })),
+            Json(serde_json::json!({ "error": self.message, "offline": self.offline, "detail": self.detail })),
         )
             .into_response()
     }
@@ -246,6 +257,15 @@ async fn guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
         }
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD);
+    // Browsers label every request with Sec-Fetch-Site. API reads (some of which fetch and
+    // cache upstream data, e.g. images) must come from our own page or be typed by the user.
+    if req.uri().path().starts_with("/api/") {
+        if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if !matches!(site, "same-origin" | "none") {
+                return forbidden("cross-site request rejected");
+            }
+        }
+    }
     if !safe {
         let marker = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
         if marker != Some(CSRF_VALUE) {
@@ -297,6 +317,10 @@ pub fn router(ctx: Ctx) -> Router {
 /// Returns the bound address.
 pub async fn serve(app: Arc<App>) -> anyhow::Result<SocketAddr> {
     let base = app.settings().web_port;
+    {
+        let dir = app.paths.cache_dir().join("img");
+        tokio::task::spawn_blocking(move || api::prune_image_cache(&dir, api::IMG_CACHE_MAX_BYTES));
+    }
     let mut listener = None;
     for i in 0..20u16 {
         let Some(port) = base.checked_add(i) else {

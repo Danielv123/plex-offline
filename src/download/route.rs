@@ -24,6 +24,10 @@ pub struct BenchConfig {
     pub max_time: Duration,
     /// Budget for connecting + response headers.
     pub connect_budget: Duration,
+    /// Minimum time between re-benchmarks of one server after soft failures.
+    pub min_rebench_interval: Duration,
+    /// How long a route that failed is left out of benchmarks.
+    pub bad_route_ttl: Duration,
 }
 
 impl Default for BenchConfig {
@@ -32,6 +36,8 @@ impl Default for BenchConfig {
             sample_bytes: 1536 * 1024,
             max_time: Duration::from_secs(2),
             connect_budget: Duration::from_secs(4),
+            min_rebench_interval: Duration::from_secs(120),
+            bad_route_ttl: Duration::from_secs(10 * 60),
         }
     }
 }

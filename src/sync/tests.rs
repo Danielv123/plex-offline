@@ -92,6 +92,28 @@ fn set_watched_and_unwatched() {
 }
 
 #[test]
+fn unwatch_intent_only_from_explicit_unwatch() {
+    let (app, _d) = test_app();
+    // Progress alone never records an unwatch intent.
+    app.sync
+        .record_progress(&app, &r("5"), 120_000, 1_000_000, true)
+        .unwrap();
+    assert!(!has_unwatch_intent(&app.db, &r("5")));
+    // Explicit unwatch does (even if the local copy already said unwatched)...
+    app.sync.set_watched(&app, &r("5"), false).unwrap();
+    assert!(has_unwatch_intent(&app.db, &r("5")));
+    // ...and watched again clears it.
+    app.sync.set_watched(&app, &r("5"), true).unwrap();
+    assert!(!has_unwatch_intent(&app.db, &r("5")));
+    // Crossing the threshold during playback clears it too.
+    app.sync.set_watched(&app, &r("6"), false).unwrap();
+    app.sync
+        .record_stop(&app, &r("6"), 990_000, 1_000_000)
+        .unwrap();
+    assert!(!has_unwatch_intent(&app.db, &r("6")));
+}
+
+#[test]
 fn playing_tracking() {
     let (app, _d) = test_app();
     app.sync

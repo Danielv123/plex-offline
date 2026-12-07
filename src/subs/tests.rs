@@ -483,12 +483,16 @@ async fn live_plex_search_select_fetch() {
     assert!(!ok.is_empty(), "no auto-acceptable English candidate");
     let c = &ok[0];
     println!("selecting: {:?}", c.title);
-    let (stream, bytes, new) = app
+    let (stream, bytes) = app
         .subs
         .plex_select_fetch(&app, &conn, &d.item, &d, c)
         .await
         .expect("select+fetch");
-    println!("stream {} new={new} ({} bytes)", stream.id, bytes.len());
+    println!("stream {} ({} bytes)", stream.id, bytes.len());
+    assert!(
+        cleanups_load(&app.db).is_empty(),
+        "cleanup record should be confirmed and removed"
+    );
     let (text, format) = files::prepare(&bytes, Some("eng")).expect("valid subtitle");
     assert_eq!(format, files::Format::Srt);
     println!(
@@ -513,5 +517,276 @@ async fn live_plex_search_select_fetch() {
     let after = selected(&conn.details(rk).await.expect("details after"));
     println!("selected subtitle stream after = {after:?}");
     assert_eq!(after, before, "subtitle selection was not restored");
+    let ids_after: Vec<i64> = conn
+        .details(rk)
+        .await
+        .unwrap()
+        .streams
+        .iter()
+        .filter(|s| s.stream_type == 3)
+        .map(|s| s.id)
+        .collect();
+    let ids_before: Vec<i64> = d
+        .streams
+        .iter()
+        .filter(|s| s.stream_type == 3)
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids_after, ids_before, "attached stream not removed");
+    app.shutdown.cancel();
+}
+
+fn cleanup_rec(prev: Option<i64>, before: &[i64]) -> Cleanup {
+    Cleanup {
+        id: "c1".into(),
+        server_id: "srv".into(),
+        rating_key: "42".into(),
+        part_id: 7,
+        prev_selected: prev,
+        before: before.to_vec(),
+        created_at: 0,
+        attempts: 0,
+        last_try: None,
+    }
+}
+
+#[test]
+fn cleanup_planning() {
+    // nothing selected before; our attached stream 9 is selected -> deselect + delete 9
+    let rec = cleanup_rec(None, &[1]);
+    assert_eq!(
+        cleanup_plan(&rec, &[(1, false), (9, true)]),
+        (Some(None), vec![9])
+    );
+    // done: back to original
+    assert_eq!(cleanup_plan(&rec, &[(1, false)]), (None, vec![]));
+    // embedded 1 was selected before; restore it, delete new one
+    let rec = cleanup_rec(Some(1), &[1, 2]);
+    assert_eq!(
+        cleanup_plan(&rec, &[(1, false), (2, false), (9, true)]),
+        (Some(Some(1)), vec![9])
+    );
+    assert_eq!(cleanup_plan(&rec, &[(1, true), (2, false)]), (None, vec![]));
+    // PUT timed out but the stream showed up later, unselected: only delete
+    assert_eq!(
+        cleanup_plan(&rec, &[(1, true), (2, false), (10, false)]),
+        (None, vec![10])
+    );
+    // previously selected stream vanished: target is "off"
+    let rec = cleanup_rec(Some(5), &[5]);
+    assert_eq!(cleanup_plan(&rec, &[(9, true)]), (Some(None), vec![9]));
+}
+
+#[test]
+fn cleanup_records_persist() {
+    let db = Db::open_in_memory().unwrap();
+    let svc = SubtitleService::new();
+    assert!(cleanups_load(&db).is_empty());
+    svc.cleanup_add(&db, cleanup_rec(None, &[1])).unwrap();
+    let mut second = cleanup_rec(Some(1), &[1]);
+    second.id = "c2".into();
+    svc.cleanup_add(&db, second).unwrap();
+    svc.cleanup_bump(&db, "c1").unwrap();
+    let all = cleanups_load(&db);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].attempts, 1);
+    assert!(all[0].last_try.is_some());
+    svc.cleanup_remove(&db, "c1").unwrap();
+    svc.cleanup_remove(&db, "c2").unwrap();
+    assert!(cleanups_load(&db).is_empty());
+    assert_eq!(db.kv_get(CLEANUPS_KEY).unwrap(), None);
+}
+
+fn stream(id: i64, lang: Option<&str>, external: bool) -> StreamInfo {
+    StreamInfo {
+        id,
+        stream_type: 3,
+        codec: Some("srt".into()),
+        language_code: lang.map(String::from),
+        display_title: None,
+        title: None,
+        forced: false,
+        hearing_impaired: false,
+        key: external.then(|| format!("/library/streams/{id}")),
+        selected: false,
+    }
+}
+
+#[test]
+fn search_select_guard() {
+    // embedded English doesn't block; external English (selected or not) does
+    assert!(!blocks_search_select(
+        &[stream(1, Some("eng"), false)],
+        Some("en")
+    ));
+    assert!(blocks_search_select(
+        &[stream(1, Some("eng"), false), stream(2, Some("eng"), true)],
+        Some("en")
+    ));
+    assert!(!blocks_search_select(
+        &[stream(2, Some("nor"), true)],
+        Some("en")
+    ));
+    // unknown language external: be safe
+    assert!(blocks_search_select(&[stream(2, None, true)], Some("en")));
+}
+
+#[test]
+fn sidecar_failures_retry_with_backoff() {
+    let mut meta = ItemMeta::default();
+    assert!(!failed_sidecars_due(&meta, 0));
+    record_sidecar_failure(&mut meta, 5, 1_000);
+    assert_eq!(meta.failed_sidecars[&5], (1, 1_000));
+    assert!(!failed_sidecars_due(&meta, 1_000 + 30_000));
+    assert!(failed_sidecars_due(&meta, 1_000 + 60_000));
+    record_sidecar_failure(&mut meta, 5, 100_000);
+    assert!(!failed_sidecars_due(&meta, 100_000 + 60_000));
+    assert!(failed_sidecars_due(&meta, 100_000 + 120_000));
+    for _ in 0..SIDECAR_MAX_ATTEMPTS {
+        record_sidecar_failure(&mut meta, 5, 0);
+    }
+    assert!(
+        !failed_sidecars_due(&meta, i64::MAX / 2),
+        "gives up after max attempts"
+    );
+    // old metadata JSON without the new field still loads
+    let old: ItemMeta =
+        serde_json::from_str(r#"{"scanned_at":1,"embedded":[],"guids":[],"sidecars":{}}"#).unwrap();
+    assert!(old.failed_sidecars.is_empty());
+}
+
+#[test]
+fn language_picker() {
+    let l = languages();
+    assert!(l.len() >= 40);
+    assert_eq!(
+        l[0],
+        ("eng".to_string(), "en".to_string(), "English".to_string())
+    );
+    assert!(l.contains(&("nor".to_string(), "no".to_string(), "Norwegian".to_string())));
+    // every listed form is accepted back
+    for (c3, c1, name) in &l {
+        assert_eq!(lang::canonical(c1).as_deref(), Some(c3.as_str()));
+        assert_eq!(lang::canonical(name).as_deref(), Some(c3.as_str()));
+    }
+}
+
+#[test]
+fn ranking_by_confidence_then_score() {
+    let it = ep_item("Show", 1, 2);
+    let named = |key: &str, title: &str, perfect: bool, score: i64| {
+        let mut c = pc(key, "eng", perfect, false, false, score);
+        c.title = Some(title.into());
+        candidate_from_plex(c, &it)
+    };
+    let mut c = vec![
+        named("uncertain_perfect", "S01E02.WEB", true, 900),
+        named("mismatch", "Other.S03E04", true, 999),
+        named("confirmed_low", "Show.S01E02.HDTV", false, 10),
+        named("confirmed_high", "Show.S01E02.WEB", false, 50),
+        named("uncertain_low", "S01E02.x264", false, 5),
+    ];
+    rank_candidates(&mut c, "en");
+    let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "confirmed_high",
+            "confirmed_low",
+            "uncertain_perfect",
+            "uncertain_low",
+            "mismatch"
+        ]
+    );
+    let labels: Vec<&str> = c.iter().map(|c| c.confidence.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "confirmed",
+            "confirmed",
+            "uncertain",
+            "uncertain",
+            "mismatch"
+        ]
+    );
+}
+
+/// App with an in-memory db and no servers (every connect fails fast).
+fn offline_app(dir: &Path) -> Arc<App> {
+    let db = Db::open_in_memory().unwrap();
+    let mut s = db.settings().unwrap();
+    s.subtitle_languages = vec!["en".into(), "Norwegian".into()];
+    db.save_settings(&s).unwrap();
+    crate::app::App::new(db, crate::app::Paths::for_dir(dir.to_path_buf())).unwrap()
+}
+
+#[tokio::test]
+async fn wants_for_items_not_downloaded_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = offline_app(dir.path());
+    // Browse page: item isn't even in the local library
+    app.subs.want(&app, &r(), "English").unwrap();
+    app.subs.want(&app, &r(), "nb-NO").unwrap();
+    let mut down = HashSet::new();
+    app.subs
+        .process_item_wants(&app, &r(), &["eng".into(), "nor".into()], &mut down)
+        .await
+        .unwrap();
+    let pending = app.db.pending_subtitle_wants().unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "wants must stay pending until the download completes"
+    );
+    assert!(pending.iter().all(|p| p.2 == 0), "no attempt counted");
+    // known item but no file yet: same
+    let mut item = ep_item("Show", 1, 2);
+    item.local_path = Some(
+        dir.path()
+            .join("missing.mkv")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    app.db.upsert_item(&item).unwrap();
+    app.subs
+        .process_item_wants(&app, &r(), &["eng".into()], &mut down)
+        .await
+        .unwrap();
+    assert!(app
+        .db
+        .pending_subtitle_wants()
+        .unwrap()
+        .iter()
+        .all(|p| p.2 == 0));
+
+    let st = app.subs.status(&app, &r()).unwrap();
+    assert!(!st.downloaded);
+    assert_eq!(st.preferred, vec!["eng", "nor"]);
+    assert_eq!(
+        st.preferred_langs[1],
+        LangInfo {
+            language: "nor".into(),
+            language_name: "Norwegian".into()
+        }
+    );
+    assert_eq!(st.missing, vec!["eng", "nor"]);
+    let mut wl: Vec<(String, String, String)> = st
+        .wants
+        .iter()
+        .map(|w| (w.language.clone(), w.language_name.clone(), w.state.clone()))
+        .collect();
+    wl.sort();
+    assert_eq!(
+        wl,
+        vec![
+            ("eng".into(), "English".into(), "pending".into()),
+            ("nor".into(), "Norwegian".into(), "pending".into())
+        ]
+    );
+    // online status degrades gracefully when the server is unknown/unreachable
+    let st = app.subs.status_online(&app, &r()).await.unwrap();
+    assert!(st.online_error.is_some());
+    assert!(!st.embedded_known);
+    assert!(app.subs.want(&app, &r(), "").is_err());
     app.shutdown.cancel();
 }

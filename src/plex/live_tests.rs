@@ -88,6 +88,7 @@ async fn live_plex_sign_in_password() {
         .unwrap_err();
     println!("wrong password error: {err:#}");
     assert_eq!(http_status(&err), Some(401));
+    assert_eq!(user_message(&err), "Wrong email/username or password");
 }
 
 #[tokio::test]
@@ -299,6 +300,20 @@ async fn live_plex_browse() {
                 .map(|e| format!("{} {} ({:?})", e.kind, e.title, e.year))
                 .collect::<Vec<_>>()
         );
+        // Cached: immediate and identical.
+        let t = Instant::now();
+        let again = plex.watchlist(&c).await.unwrap();
+        println!("{name}: cached watchlist in {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_millis(50));
+        assert_eq!(
+            again.iter().map(|e| &e.rating_key).collect::<Vec<_>>(),
+            wl.iter().map(|e| &e.rating_key).collect::<Vec<_>>()
+        );
+        // Forced refresh reuses guid resolutions: one plex.tv + one metadata request.
+        let t = Instant::now();
+        let fresh = plex.watchlist_refresh(&c).await.unwrap();
+        println!("{name}: refresh with cached guids in {:?}", t.elapsed());
+        assert_eq!(fresh.len(), wl.len());
     }
 }
 

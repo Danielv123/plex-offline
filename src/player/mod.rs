@@ -399,14 +399,16 @@ fn stream_request(
     app.db.upsert_item(&meta)?;
     let local_ws = app.db.watch_state(&r)?;
     let local_subs = app.db.subtitles(&r).unwrap_or_default();
-    stream_request_parts(
+    let mut req = stream_request_parts(
         conn,
         details,
         local_ws.as_ref(),
         &local_subs,
         &settings.subtitle_languages,
         from_start,
-    )
+    )?;
+    req.watched_threshold = settings.watched_threshold;
+    Ok(req)
 }
 
 /// Pure part of `stream_request` (no db access; used by the live test too).
@@ -446,6 +448,7 @@ fn stream_request_parts(
         subs,
         sub_prefs: sub_prefs.to_vec(),
         osd: None,
+        watched_threshold: Settings::default().watched_threshold,
     })
 }
 
@@ -502,6 +505,7 @@ fn local_request(
         subs,
         sub_prefs: settings.subtitle_languages.clone(),
         osd: None,
+        watched_threshold: settings.watched_threshold,
     })
 }
 

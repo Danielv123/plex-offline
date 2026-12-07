@@ -87,6 +87,11 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/open-log-folder", post(open_log_folder))
         .route("/api/diagnostics", get(diagnostics))
         .route("/api/onboarding/ondeck", post(onboarding_ondeck))
+        .route("/api/onboarding/ondeck/preview", get(onboarding_preview))
+        .route("/api/check-dir", post(check_dir_api))
+        .route("/api/rules/preview", post(rules_preview))
+        .route("/api/pick-folder", post(pick_folder))
+        .route("/api/languages", get(languages_api))
         .route("/api/events", get(events))
 }
 
@@ -145,7 +150,18 @@ async fn auth_signin(State(ctx): State<Ctx>, Json(b): Json<SignIn>) -> ApiResult
         .plex
         .sign_in(b.login.trim(), &b.password, otp)
         .await
-        .map_err(|e| ApiError::new(StatusCode::UNAUTHORIZED, format!("{e:#}")))?;
+        .map_err(|e| match crate::plex::http_status(&e) {
+            Some(401) | Some(422) => ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                if otp.is_some() {
+                    "Wrong email/username, password or 2FA code"
+                } else {
+                    "Wrong email/username or password (add the 2FA code if your account uses one)"
+                },
+            ),
+            Some(429) => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts; wait a minute and try again"),
+            _ => upstream(e),
+        })?;
     adapters::after_sign_in(&ctx.app);
     Ok(Json(json!({ "signed_in": true, "account": acc })))
 }
@@ -229,17 +245,35 @@ async fn conn(ctx: &Ctx, sid: &str) -> Result<ServerConn, ApiError> {
         .map_err(|e| ApiError::offline(format!("server unavailable: {e:#}")))
 }
 
+/// Map a Plex error to an HTTP status (Plex 404 -> 404, 400 -> 400, 401/403 -> 401, network
+/// failures -> 503 offline, else 502) with a short friendly message; the technical text goes
+/// into `detail`.
 fn upstream(e: anyhow::Error) -> ApiError {
-    ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+    let detail = format!("{e:#}");
+    let msg = crate::plex::user_message(&e);
+    let err = match crate::plex::http_status(&e) {
+        Some(404) => ApiError::new(StatusCode::NOT_FOUND, msg),
+        Some(400) | Some(422) => ApiError::new(StatusCode::BAD_REQUEST, msg),
+        Some(401) | Some(403) => ApiError::new(StatusCode::UNAUTHORIZED, msg),
+        Some(_) => ApiError::new(StatusCode::BAD_GATEWAY, msg),
+        None if e.chain().any(|c| {
+            c.downcast_ref::<reqwest::Error>()
+                .is_some_and(|r| r.is_connect() || r.is_timeout())
+        }) =>
+        {
+            ApiError::offline(msg)
+        }
+        None => ApiError::new(StatusCode::BAD_GATEWAY, msg),
+    };
+    err.with_detail(detail)
 }
 
-/// Add local status to browse entries: download state, downloaded flag, show rule.
+/// Add local status to browse entries: download state (with queue position), downloaded
+/// flag, show rule.
 fn decorate(ctx: &Ctx, sid: &str, entries: Vec<Entry>) -> Vec<Value> {
-    let dls: HashMap<String, Download> = ctx
-        .app
-        .db
-        .downloads()
-        .unwrap_or_default()
+    let all = ctx.app.db.downloads().unwrap_or_default();
+    let positions = queue_positions(&all);
+    let dls: HashMap<String, Download> = all
         .into_iter()
         .filter(|d| d.server_id == sid)
         .map(|d| (d.rating_key.clone(), d))
@@ -271,10 +305,7 @@ fn decorate(ctx: &Ctx, sid: &str, entries: Vec<Entry>) -> Vec<Value> {
             let mut v = serde_json::to_value(&e).unwrap_or(Value::Null);
             if let Some(o) = v.as_object_mut() {
                 if let Some(d) = dls.get(&rk) {
-                    o.insert(
-                        "download".into(),
-                        json!({ "id": d.id, "state": d.state, "bytes_done": d.bytes_done, "bytes_total": d.bytes_total, "error": d.error }),
-                    );
+                    o.insert("download".into(), download_brief(d, positions.get(&d.id).copied()));
                 }
                 o.insert("downloaded".into(), json!(local.contains(&rk)));
                 if let Some(r) = rules.get(&rk) {
@@ -284,6 +315,29 @@ fn decorate(ctx: &Ctx, sid: &str, entries: Vec<Entry>) -> Vec<Value> {
             v
         })
         .collect()
+}
+
+/// 1-based position of each queued/downloading download in the queue (priority order).
+fn queue_positions(all: &[Download]) -> HashMap<i64, usize> {
+    let mut active: Vec<&Download> = all
+        .iter()
+        .filter(|d| matches!(d.state, DownloadState::Queued | DownloadState::Downloading))
+        .collect();
+    active.sort_by_key(|d| (d.state != DownloadState::Downloading, d.priority, d.id));
+    active.iter().enumerate().map(|(i, d)| (d.id, i + 1)).collect()
+}
+
+/// Download fields for browse entries. Uses the model's own serialisation, so new fields
+/// (e.g. live `bytes_received`) show up without changes here.
+fn download_brief(d: &Download, queue_pos: Option<usize>) -> Value {
+    let mut v = serde_json::to_value(d).unwrap_or_else(|_| json!({}));
+    if let Some(o) = v.as_object_mut() {
+        for k in ["etag", "last_modified"] {
+            o.remove(k);
+        }
+        o.insert("queue_pos".into(), json!(queue_pos));
+    }
+    v
 }
 
 async fn browse_sections(State(ctx): State<Ctx>, Path(sid): Path<String>) -> ApiResult {
@@ -377,7 +431,12 @@ async fn browse_details(
     let r = item_ref(sid, rk);
     let mut v = serde_json::to_value(&d).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
     if let Some(o) = v.as_object_mut() {
-        o.insert("download".into(), json!(ctx.app.db.download_for(&r)?));
+        let positions = queue_positions(&ctx.app.db.downloads()?);
+        let dl = ctx.app.db.download_for(&r)?;
+        o.insert(
+            "download".into(),
+            dl.map(|d| download_brief(&d, positions.get(&d.id).copied())).unwrap_or(Value::Null),
+        );
         o.insert(
             "local".into(),
             json!(ctx.app.db.item(&r)?.and_then(|i| i.local_path)),
@@ -464,7 +523,7 @@ pub async fn cached_image(
     w: u32,
     h: u32,
 ) -> Result<Vec<u8>, ApiError> {
-    if !(path.starts_with('/') || path.starts_with("http://") || path.starts_with("https://")) {
+    if !image_path_allowed(path) {
         return Err(ApiError::bad("invalid image path"));
     }
     let (w, h) = (w.clamp(16, 2000), h.clamp(16, 2000));
@@ -481,6 +540,8 @@ pub async fn cached_image(
         }
     };
     if let Some(b) = read_cached().await {
+        let f = file.clone();
+        tokio::task::spawn_blocking(move || touch(&f));
         return Ok(b);
     }
     if ctx.live.img_recently_failed(&key) {
@@ -524,7 +585,98 @@ pub async fn cached_image(
     if tokio::fs::write(&tmp, &bytes).await.is_ok() {
         let _ = tokio::fs::rename(&tmp, &file).await;
     }
+    // Keep the cache bounded: prune now and then (cheap directory walk).
+    if IMG_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 99 {
+        let root = ctx.app.paths.cache_dir().join("img");
+        tokio::task::spawn_blocking(move || prune_image_cache(&root, IMG_CACHE_MAX_BYTES));
+    }
     Ok(bytes)
+}
+
+pub const IMG_CACHE_MAX_BYTES: u64 = 500 * 1024 * 1024;
+static IMG_WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Only server-relative Plex artwork paths. Absolute URLs would make the server's photo
+/// transcoder fetch arbitrary (LAN) URLs; watchlist entries are resolved to server items,
+/// so nothing in the UI needs them.
+pub fn image_path_allowed(path: &str) -> bool {
+    const PREFIXES: [&str; 3] = ["/library/metadata/", "/library/collections/", "/photo/"];
+    path.len() <= 1024
+        && PREFIXES.iter().any(|p| path.starts_with(p))
+        && !path.contains("://")
+        && !path.contains("..")
+        && !path.contains(char::from(92))
+        && !path.contains("//")
+        && !path.contains('@')
+        && !path.to_ascii_lowercase().contains("url=")
+        && path.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// Delete least recently used cache files (by mtime) until the cache is at most 90% of
+/// `max_bytes`; also removes leftover temp files. Returns the number of files removed.
+pub fn prune_image_cache(root: &std::path::Path, max_bytes: u64) -> usize {
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    let mut removed = 0;
+    for sub in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(sub.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = f.path();
+            let Ok(md) = f.metadata() else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if path.extension().is_some_and(|e| e == "tmp") {
+                let old = mtime
+                    .elapsed()
+                    .map(|d| d > Duration::from_secs(3600))
+                    .unwrap_or(false);
+                if old && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+                continue;
+            }
+            total += md.len();
+            files.push((mtime, md.len(), path));
+        }
+    }
+    if total <= max_bytes {
+        return removed;
+    }
+    files.sort_by_key(|f| f.0);
+    let target = max_bytes / 10 * 9;
+    for (_, len, path) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= len;
+            removed += 1;
+        }
+    }
+    tracing::info!("image cache pruned: {removed} files removed");
+    removed
+}
+
+/// Mark a cache hit as recently used (best effort, at most once an hour per file).
+fn touch(file: &std::path::Path) {
+    let Ok(md) = std::fs::metadata(file) else {
+        return;
+    };
+    let stale = md
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|d| d > Duration::from_secs(3600));
+    if stale {
+        if let Ok(f) = std::fs::File::options().write(true).open(file) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
 }
 
 async fn image_proxy(State(ctx): State<Ctx>, Query(q): Query<ImgQ>) -> Result<Response, ApiError> {
@@ -841,6 +993,14 @@ async fn downloads_list(State(ctx): State<Ctx>) -> ApiResult {
                 "show_title": item.as_ref().and_then(|i| i.show_title.clone()),
                 "show_rating_key": item.as_ref().and_then(|i| i.show_rating_key.clone()),
             }));
+            // Any further model fields (e.g. live `bytes_received`) pass through unchanged.
+            if let (Some(o), Value::Object(raw)) = (out.last_mut().and_then(|v| v.as_object_mut()), serde_json::to_value(&d)?) {
+                for (k, v) in raw {
+                    if k != "etag" && k != "last_modified" {
+                        o.entry(k).or_insert(v);
+                    }
+                }
+            }
         }
         Ok(json!(out))
     })
@@ -1167,9 +1327,11 @@ async fn rules_update(
 }
 
 async fn rules_delete(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
+    // Drop the rule's unfinished downloads first (they would otherwise stay queued).
+    let removed = ctx.app.sync.on_rule_deleted(&ctx.app, id).await?;
     ctx.app.db.delete_rule(id)?;
     ctx.app.sync.trigger();
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "removed_downloads": removed })))
 }
 
 // ======================= watch + play =======================
@@ -1259,8 +1421,15 @@ async fn player_install_status(State(ctx): State<Ctx>) -> ApiResult {
 async fn subs_get(State(ctx): State<Ctx>, Path((sid, rk)): Path<(String, String)>) -> ApiResult {
     let r = item_ref(sid, rk);
     let app = ctx.app.clone();
+    // Items not on disk: ask the server (cached for a while) so the dialog can show what
+    // exists there; falls back to offline data with `online_error`.
+    let local = app.db.item(&r)?.is_some_and(|i| i.local_path.is_some());
+    let online = if local { None } else { Some(app.subs.status_online(&app, &r).await?) };
     let v = blocking(move || {
-        let st = app.subs.status(&app, &r)?;
+        let st = match online {
+            Some(st) => st,
+            None => app.subs.status(&app, &r)?,
+        };
         let item = app.db.item(&r)?;
         let mut v = serde_json::to_value(&st)?;
         v["item"] =
@@ -1422,8 +1591,10 @@ async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> Ap
         if !p.is_absolute() {
             return Err(ApiError::bad("media folder must be an absolute path"));
         }
-        std::fs::create_dir_all(p)
-            .map_err(|e| ApiError::bad(format!("cannot create media folder: {e}")))?;
+        if !p.is_absolute() {
+            return Err(ApiError::bad("media folder must be an absolute path"));
+        }
+        check_dir(&s.media_dir).map_err(|e| ApiError::bad(format!("media folder: {e}")))?;
     }
     s.subtitle_languages = s
         .subtitle_languages
@@ -1479,6 +1650,8 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult {
         "min_free_bytes": settings.min_free_space_mb * 1024 * 1024,
         "media_dir": settings.media_dir,
         "data_dir": app.paths.data_dir,
+        "port": ctx.port,
+        "configured_port": settings.web_port,
         "downloads": {
             "downloading": count(DownloadState::Downloading),
             "queued": count(DownloadState::Queued),
@@ -1517,34 +1690,162 @@ async fn onboarding_ondeck(State(ctx): State<Ctx>) -> ApiResult {
     let rules = app.db.rules()?;
     let mut created = Vec::new();
     for s in app.db.servers()?.into_iter().filter(|s| s.owned) {
-        if rules
-            .iter()
-            .any(|r| r.server_id == s.id && r.kind == RuleKind::OnDeck)
-        {
+        if rules.iter().any(|r| r.server_id == s.id && r.kind == RuleKind::OnDeck) {
             continue;
         }
-        let id = app.db.save_rule(&Rule {
-            id: 0,
-            server_id: s.id.clone(),
-            kind: RuleKind::OnDeck,
-            target_rating_key: None,
-            title: format!("Continue Watching ({})", s.name),
-            keep_unwatched: 2,
-            delete_watched: false,
-            delete_after_hours: 24,
-            include_specials: false,
-            enabled: true,
-            created_at: now_ms(),
-        })?;
+        let id = app.db.save_rule(&ondeck_rule(&s))?;
         created.push(id);
     }
     if created.is_empty() && !app.db.servers()?.iter().any(|s| s.owned) {
-        return Err(ApiError::bad(
-            "no owned server found (sign in and refresh servers first)",
-        ));
+        return Err(ApiError::bad("no owned server found (sign in and refresh servers first)"));
     }
     app.sync.trigger();
     Ok(Json(json!({ "ok": true, "created": created })))
+}
+
+fn ondeck_rule(s: &ServerInfo) -> Rule {
+    Rule {
+        id: 0,
+        server_id: s.id.clone(),
+        kind: RuleKind::OnDeck,
+        target_rating_key: None,
+        title: format!("Continue Watching ({})", s.name),
+        keep_unwatched: 2,
+        delete_watched: false,
+        delete_after_hours: 24,
+        include_specials: false,
+        enabled: true,
+        created_at: now_ms(),
+    }
+}
+
+/// What the onboarding rule would download (items not yet local/queued, with sizes).
+async fn onboarding_preview(State(ctx): State<Ctx>) -> ApiResult {
+    let app = &ctx.app;
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+    for s in app.db.servers()?.into_iter().filter(|s| s.owned) {
+        match preview_items(app, &ondeck_rule(&s)).await {
+            Ok(mut v) => {
+                for i in &mut v {
+                    i["server"] = json!(s.name);
+                }
+                items.extend(v);
+            }
+            Err(e) => errors.push(format!("{}: {}", s.name, crate::plex::user_message(&e))),
+        }
+    }
+    Ok(Json(preview_json(items, errors)))
+}
+
+/// Items a rule would add to the queue now (not yet downloaded or queued).
+async fn preview_items(app: &std::sync::Arc<crate::app::App>, rule: &Rule) -> anyhow::Result<Vec<Value>> {
+    let planned = tokio::time::timeout(Duration::from_secs(40), app.sync.preview_rule(app, rule))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out"))??;
+    let dls = app.db.downloads()?;
+    let mut out = Vec::new();
+    for p in planned {
+        let local = app.db.item(&p.item_ref)?.is_some_and(|i| i.local_path.is_some());
+        let queued = dls.iter().any(|d| {
+            d.server_id == p.item_ref.server_id
+                && d.rating_key == p.item_ref.rating_key
+                && d.state != DownloadState::Failed
+        });
+        if local || queued {
+            continue;
+        }
+        let title = match (p.season_index, p.episode_index) {
+            (Some(se), Some(ep)) => format!("{} S{se:02}E{ep:02}", p.title),
+            _ => p.title.clone(),
+        };
+        out.push(json!({ "rating_key": p.item_ref.rating_key, "title": title, "size_bytes": p.size_bytes }));
+    }
+    Ok(out)
+}
+
+fn preview_json(items: Vec<Value>, errors: Vec<String>) -> Value {
+    let total: i64 = items.iter().filter_map(|i| i["size_bytes"].as_i64()).sum();
+    let unknown = items.iter().filter(|i| i["size_bytes"].is_null()).count();
+    json!({ "items": items, "total_bytes": total, "unknown_sizes": unknown, "errors": errors })
+}
+
+/// Preview what a (not yet saved) rule would download: POST body like /api/rules.
+async fn rules_preview(State(ctx): State<Ctx>, Json(b): Json<RuleInput>) -> ApiResult {
+    let mut r = Rule {
+        id: 0,
+        server_id: String::new(),
+        kind: RuleKind::Show,
+        target_rating_key: None,
+        title: String::new(),
+        keep_unwatched: 3,
+        delete_watched: false,
+        delete_after_hours: 24,
+        include_specials: false,
+        enabled: true,
+        created_at: now_ms(),
+    };
+    b.apply(&mut r)?;
+    let items = preview_items(&ctx.app, &r).await.map_err(upstream)?;
+    Ok(Json(preview_json(items, vec![])))
+}
+
+/// Check that a folder exists or can be created, and is writable.
+pub fn check_dir(path: &str) -> Result<(), String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("enter a folder".into());
+    }
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return Err("use a full path, e.g. D:\\Media\\Plex Offline".into());
+    }
+    std::fs::create_dir_all(p).map_err(|e| format!("cannot create the folder: {e}"))?;
+    let probe = p.join(format!(".plex-offline-write-test-{}", std::process::id()));
+    std::fs::write(&probe, b"ok").map_err(|e| format!("the folder is not writable: {e}"))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PathBody {
+    path: String,
+}
+
+async fn check_dir_api(Json(b): Json<PathBody>) -> ApiResult {
+    let path = b.path.clone();
+    let res = blocking(move || Ok(check_dir(&path))).await?;
+    let free = crate::app::system::free_space(std::path::Path::new(b.path.trim()));
+    Ok(Json(match res {
+        Ok(()) => json!({ "ok": true, "free_bytes": free }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }))
+}
+
+static PICKER_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Native folder picker (the browser cannot provide real paths). Blocks until closed.
+async fn pick_folder(State(ctx): State<Ctx>) -> ApiResult {
+    let initial = ctx.app.settings().media_dir;
+    let r = tokio::task::spawn_blocking(move || {
+        let Ok(_g) = PICKER_OPEN.try_lock() else {
+            return Err(anyhow::anyhow!("a folder picker is already open"));
+        };
+        crate::app::system::pick_folder(Some(&initial), "Choose the media folder")
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow::anyhow!("picker failed: {e}")))?
+    .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "path": r })))
+}
+
+/// Subtitle languages for pickers: [{code, code1, name}], common ones first.
+async fn languages_api() -> ApiResult {
+    let v: Vec<Value> = crate::subs::languages()
+        .into_iter()
+        .map(|(code, code1, name)| json!({ "code": code, "code1": code1, "name": name }))
+        .collect();
+    Ok(Json(json!(v)))
 }
 
 /// Replace token values in a log line (`X-Plex-Token=abc`, `token: abc`, ...).

@@ -46,11 +46,16 @@ const T_META: u64 = 30;
 const T_SEARCH: u64 = 45;
 const T_SELECT: u64 = 90;
 const T_FETCH: u64 = 60;
+/// Server cleanup after a selection runs even during shutdown, bounded by this.
+const CLEANUP_GRACE: Duration = Duration::from_secs(30);
+/// Sidecar downloads that keep failing are given up after this many attempts.
+const SIDECAR_MAX_ATTEMPTS: i64 = 10;
 
 #[derive(Default)]
 pub struct SubtitleService {
     notify: Notify,
     busy: Mutex<HashSet<ItemRef>>,
+    cleanup_lock: Mutex<()>,
     os: opensubtitles::Client,
 }
 
@@ -106,6 +111,51 @@ pub struct SubtitleStatus {
     pub missing: Vec<String>,
     /// True while a fetch for this item is in progress.
     pub busy: bool,
+    /// `preferred` / `missing` with display names.
+    pub preferred_langs: Vec<LangInfo>,
+    pub missing_langs: Vec<LangInfo>,
+    /// True if the video file is on disk. Wants for items not downloaded yet are kept and
+    /// processed right after the download completes.
+    pub downloaded: bool,
+    /// External (sidecar) subtitles on the Plex server, from cached metadata.
+    pub server_external: Vec<EmbeddedTrack>,
+    /// When the server metadata was last fetched (None = never).
+    pub metadata_at: Option<Millis>,
+    /// Set by `status_online` when the server couldn't be asked (status is then offline data).
+    pub online_error: Option<String>,
+}
+
+/// A language with its display name.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LangInfo {
+    /// Canonical ISO 639-2 code (eng, nor, ...).
+    pub language: String,
+    pub language_name: String,
+}
+
+impl LangInfo {
+    fn of(code: &str) -> LangInfo {
+        LangInfo {
+            language: code.to_string(),
+            language_name: lang::display_name(code),
+        }
+    }
+}
+
+/// Languages for a UI picker: (ISO 639-2 code, ISO 639-1 code (or the 639-2 code if none),
+/// English name). Common languages first (table order). Any of these forms, or names like
+/// "English" / "en-US", are accepted by every API taking a language.
+pub fn languages() -> Vec<(String, String, String)> {
+    lang::LANGS
+        .iter()
+        .map(|l| {
+            (
+                l.code3.to_string(),
+                l.code1.unwrap_or(l.code3).to_string(),
+                l.name.to_string(),
+            )
+        })
+        .collect()
 }
 
 /// A subtitle that can be fetched with [`SubtitleService::fetch`]. Pass it back unchanged.
@@ -150,12 +200,37 @@ pub struct SearchResults {
 
 /// Cached per-item metadata (kv table), so status/wants work offline.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct ItemMeta {
     scanned_at: Millis,
     embedded: Vec<EmbeddedTrack>,
     guids: Vec<String>,
     /// Plex stream id -> local path, for sidecars already downloaded.
     sidecars: BTreeMap<i64, String>,
+    /// External subtitles on the server (for status, also before the item is downloaded).
+    external: Vec<EmbeddedTrack>,
+    /// True once a full scan (sidecar downloads) ran while the video was on disk. Metadata
+    /// fetched for the status of a not-yet-downloaded item doesn't count.
+    scanned_local: bool,
+    /// Plex stream id -> (attempts, last try) for sidecars whose download failed; retried
+    /// with backoff on later passes.
+    failed_sidecars: BTreeMap<i64, (i64, Millis)>,
+}
+
+/// Undo record for a server-side subtitle selection (kv `subs.cleanups`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Cleanup {
+    id: String,
+    server_id: String,
+    rating_key: String,
+    part_id: i64,
+    /// Subtitle stream selected before we touched it (None = subtitles off).
+    prev_selected: Option<i64>,
+    /// Subtitle stream ids present before the PUT.
+    before: Vec<i64>,
+    created_at: Millis,
+    attempts: i64,
+    last_try: Option<Millis>,
 }
 
 enum Outcome {
@@ -270,12 +345,15 @@ impl SubtitleService {
                 continue;
             }
             let r = item.item_ref();
-            match load_meta(&app.db, &r) {
-                Some(meta) => {
-                    if evaluate_wants(&app.db, &r, &meta, &prefs, settings.auto_subtitles)? {
-                        app.emit(changed(&r));
-                    }
+            let meta = load_meta(&app.db, &r);
+            if let Some(meta) = &meta {
+                if evaluate_wants(&app.db, &r, meta, &prefs, settings.auto_subtitles)? {
+                    app.emit(changed(&r));
                 }
+            }
+            // Network scan: never scanned, or sidecar downloads that failed are due again.
+            match meta.filter(|m| m.scanned_local && !failed_sidecars_due(m, now_ms())) {
+                Some(_) => {}
                 None => {
                     if down.contains(&r.server_id) || self.is_busy(&r) {
                         continue;
@@ -341,7 +419,14 @@ impl SubtitleService {
                 Some(l) => prefs.contains(l),
                 None => true,
             };
-            if !wanted || !files::is_text_codec(s.codec.as_deref()) || sidecar_present(&meta, s.id)
+            let gave_up = meta
+                .failed_sidecars
+                .get(&s.id)
+                .is_some_and(|(a, _)| *a >= SIDECAR_MAX_ATTEMPTS);
+            if !wanted
+                || !files::is_text_codec(s.codec.as_deref())
+                || sidecar_present(&meta, s.id)
+                || gave_up
             {
                 continue;
             }
@@ -351,15 +436,23 @@ impl SubtitleService {
             {
                 Ok(sub) => {
                     meta.sidecars.insert(s.id, sub.local_path);
+                    meta.failed_sidecars.remove(&s.id);
                     any = true;
                 }
-                Err(e) => tracing::warn!(
-                    "sidecar subtitle {} for {}: {e:#}",
-                    s.id,
-                    item.display_name()
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        "sidecar subtitle {} for {}: {e:#}",
+                        s.id,
+                        item.display_name()
+                    );
+                    record_sidecar_failure(&mut meta, s.id, now_ms());
+                }
             }
         }
+        meta.scanned_local = true;
+        // Forget failures of streams that no longer exist on the server.
+        meta.failed_sidecars
+            .retain(|id, _| details.streams.iter().any(|s| s.id == *id));
         save_meta(&app.db, r, &meta)?;
         if evaluate_wants(&app.db, r, &meta, &prefs, settings.auto_subtitles)? || any {
             app.emit(changed(r));
@@ -385,8 +478,9 @@ impl SubtitleService {
             .db
             .subtitle_wants_for(r)?
             .into_iter()
-            .map(|(language, state, last_error)| {
-                let (attempts, last_try) = match pending.get(&language) {
+            .map(|(stored, state, last_error)| {
+                let language = lang::canonical(&stored).unwrap_or(stored.clone());
+                let (attempts, last_try) = match pending.get(&stored) {
                     Some((a, t)) => (Some(*a), *t),
                     None => (None, None),
                 };
@@ -414,11 +508,12 @@ impl SubtitleService {
             .as_ref()
             .map(|m| m.embedded.clone())
             .unwrap_or_default();
-        let missing = prefs
+        let missing: Vec<String> = prefs
             .iter()
             .filter(|l| !satisfied(&subs, meta.as_ref(), l))
             .cloned()
             .collect();
+        let downloaded = app.db.item(r)?.as_ref().and_then(video_path).is_some();
         let local = subs
             .into_iter()
             .map(|s| LocalSubtitle {
@@ -430,14 +525,48 @@ impl SubtitleService {
         Ok(SubtitleStatus {
             server_id: r.server_id.clone(),
             rating_key: r.rating_key.clone(),
-            preferred: prefs,
             local,
             embedded,
             embedded_known: meta.is_some(),
             wants,
+            preferred_langs: prefs.iter().map(|l| LangInfo::of(l)).collect(),
+            missing_langs: missing.iter().map(|l| LangInfo::of(l)).collect(),
+            preferred: prefs,
             missing,
             busy: self.is_busy(r),
+            downloaded,
+            server_external: meta
+                .as_ref()
+                .map(|m| m.external.clone())
+                .unwrap_or_default(),
+            metadata_at: meta.as_ref().map(|m| m.scanned_at),
+            online_error: None,
         })
+    }
+
+    /// Like [`status`](Self::status), but first refreshes the server metadata (embedded and
+    /// external subtitle tracks) when it is unknown or older than 10 minutes — useful for items
+    /// that aren't downloaded yet (Browse pages). Degrades to offline data when the server is
+    /// unreachable (`online_error` is set).
+    pub async fn status_online(&self, app: &Arc<App>, r: &ItemRef) -> Result<SubtitleStatus> {
+        let stale = load_meta(&app.db, r).is_none_or(|m| now_ms() - m.scanned_at > 10 * 60_000);
+        let mut online_error = None;
+        if stale {
+            let res = async {
+                let conn = timed(app, 15, "connect", app.plex.connect(&r.server_id)).await?;
+                let d = timed(app, 15, "metadata", conn.details(&r.rating_key)).await?;
+                let mut meta = load_meta(&app.db, r).unwrap_or_default();
+                apply_details(&mut meta, &d);
+                save_meta(&app.db, r, &meta)
+            }
+            .await;
+            if let Err(e) = res {
+                online_error = Some(format!("{e:#}"));
+            }
+        }
+        let mut st = self.status(app, r)?;
+        st.online_error = online_error;
+        Ok(st)
     }
 
     /// Manual search in one language: Plex sidecars already on the server, Plex server-side
@@ -450,7 +579,18 @@ impl SubtitleService {
     ) -> Result<SearchResults> {
         let code =
             lang::canonical(language).ok_or_else(|| anyhow!("unknown language {language:?}"))?;
-        let item = app.db.item(r)?.ok_or_else(|| anyhow!("unknown item"))?;
+        // Items not downloaded yet (Browse pages) aren't in the local library: ask the server.
+        let item = match app.db.item(r)? {
+            Some(i) => i,
+            None => {
+                let conn = connect(app, &r.server_id)
+                    .await
+                    .context("item is not in the local library and its server is unreachable")?;
+                timed(app, T_META, "metadata", conn.details(&r.rating_key))
+                    .await?
+                    .item
+            }
+        };
         let settings = app.settings();
         let plex = async {
             let conn = connect(app, &r.server_id).await?;
@@ -516,8 +656,9 @@ impl SubtitleService {
 
     /// Download a candidate returned by [`search`](Self::search) and save it next to the video.
     pub async fn fetch(&self, app: &Arc<App>, r: &ItemRef, cand: &Candidate) -> Result<Subtitle> {
-        let item = app.db.item(r)?.ok_or_else(|| anyhow!("unknown item"))?;
-        video_path(&item).ok_or_else(|| anyhow!("item is not downloaded"))?;
+        const NOT_DOWNLOADED: &str = "the item isn't downloaded yet; queue the language with want() and it is fetched right after the download";
+        let item = app.db.item(r)?.ok_or_else(|| anyhow!(NOT_DOWNLOADED))?;
+        video_path(&item).ok_or_else(|| anyhow!(NOT_DOWNLOADED))?;
         let language = cand
             .language
             .clone()
@@ -541,29 +682,16 @@ impl SubtitleService {
                         forced: cand.forced,
                     };
                     let d = timed(app, T_META, "metadata", conn.details(&r.rating_key)).await?;
-                    let (stream, bytes, new) =
+                    // The server-side attachment is undone inside plex_select_fetch.
+                    let (_stream, bytes) =
                         self.plex_select_fetch(app, &conn, &item, &d, &sc).await?;
-                    let sub = match self
-                        .save(
-                            app,
-                            &item,
-                            &bytes,
-                            spec_from_candidate(cand, language.clone(), SOURCE_PLEX_SEARCH),
-                        )
-                        .await
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            if new {
-                                discard_stream(app, &conn, stream.id).await;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    let mut meta = load_meta(&app.db, r).unwrap_or_default();
-                    meta.sidecars.insert(stream.id, sub.local_path.clone());
-                    save_meta(&app.db, r, &meta)?;
-                    sub
+                    self.save(
+                        app,
+                        &item,
+                        &bytes,
+                        spec_from_candidate(cand, language.clone(), SOURCE_PLEX_SEARCH),
+                    )
+                    .await?
                 } else {
                     let key = cand.id.clone();
                     let bytes =
@@ -858,15 +986,13 @@ impl SubtitleService {
         langs: &[String],
         down: &mut HashSet<String>,
     ) -> Result<()> {
+        // Not downloaded (yet): keep the want; it is processed right after the download
+        // completes (on_downloaded kicks the worker). No attempt is counted.
         let Some(item) = app.db.item(r)? else {
-            for l in langs {
-                app.db
-                    .update_subtitle_want(r, l, "not_found", Some("item no longer known"))?;
-            }
             return Ok(());
         };
         if video_path(&item).is_none() {
-            return Ok(()); // not downloaded (anymore); nothing to attach to
+            return Ok(());
         }
         let creds = os_creds(&app.settings());
         let mut meta = load_meta(&app.db, r).unwrap_or_default();
@@ -961,6 +1087,15 @@ impl SubtitleService {
                 Err(e) => tracing::warn!("sidecar {} for {}: {e:#}", s.id, item.display_name()),
             }
         }
+        if blocks_search_select(&d.streams, Some(l)) {
+            // An external subtitle in this language is on the server but couldn't be used;
+            // attaching another could drop it. Leave Plex alone (OpenSubtitles may still help).
+            tracing::info!(
+                "{}: not searching via Plex, an external {l} subtitle already exists there",
+                item.display_name()
+            );
+            return Outcome::NoResults;
+        }
         let rk = &item.rating_key;
         let cands = match timed(
             app,
@@ -999,7 +1134,7 @@ impl SubtitleService {
             };
         }
         for c in ok.into_iter().take(3) {
-            let (stream, bytes, new) = match self.plex_select_fetch(app, conn, &item, d, &c).await {
+            let (stream, bytes) = match self.plex_select_fetch(app, conn, &item, d, &c).await {
                 Ok(x) => x,
                 Err(e) => return Outcome::Failed(format!("Plex: {e:#}")),
             };
@@ -1012,29 +1147,26 @@ impl SubtitleService {
                 check_duration: true,
             };
             match self.save(app, &item, &bytes, spec).await {
-                Ok(sub) => {
-                    meta.sidecars.insert(stream.id, sub.local_path);
-                    return Outcome::Saved;
-                }
+                Ok(_) => return Outcome::Saved,
                 Err(e) => {
+                    // (the server-side attachment was already undone)
                     tracing::warn!(
                         "Plex subtitle candidate {:?} rejected for {}: {e:#}",
                         c.title,
                         item.display_name()
                     );
-                    if new {
-                        discard_stream(app, conn, stream.id).await;
-                    }
                 }
             }
         }
         Outcome::Uncertain
     }
 
-    /// Select a server-side search result (the server downloads and attaches it as a sidecar),
-    /// download it, and restore the part's previous subtitle selection so the user's Plex
-    /// clients are unaffected. Returns (stream, bytes, attached_by_us). A newly attached stream
-    /// is removed again if anything fails before the bytes are in hand.
+    /// Attach a server-side search result (PMS fetches it and attaches + selects it as a
+    /// sidecar; candidate keys can't be downloaded otherwise), download its bytes, then undo
+    /// everything on the server: restore the previous selection and remove streams that weren't
+    /// there before. The undo is persisted as a cleanup record *before* the PUT, and retried by
+    /// the worker (also after a restart) until confirmed by re-reading the item's streams, so a
+    /// PUT timeout, network loss or shutdown midway can't leave the user's server changed.
     async fn plex_select_fetch(
         &self,
         app: &Arc<App>,
@@ -1042,74 +1174,168 @@ impl SubtitleService {
         item: &Item,
         d: &ItemDetails,
         c: &SubtitleCandidate,
-    ) -> Result<(StreamInfo, Vec<u8>, bool)> {
+    ) -> Result<(StreamInfo, Vec<u8>)> {
         let rk = &item.rating_key;
-        let prev = d.streams.iter().find(|s| s.stream_type == 3 && s.selected);
-        let prev_selected = prev.map(|s| s.id);
-        // PMS keeps one search-attached sidecar per language and drops it when another is
-        // selected: never replace a selected external subtitle of the same language.
-        if let Some(p) = prev.filter(|p| p.key.is_some()) {
-            let same = match (p.language_code.as_deref(), c.language_code.as_deref()) {
-                (Some(a), Some(b)) => lang::same(a, b),
-                _ => true,
-            };
-            if same {
-                bail!("the server already has an external subtitle selected in this language; not replacing it");
-            }
+        let r = item.item_ref();
+        if blocks_search_select(&d.streams, c.language_code.as_deref()) {
+            bail!("the server already has an external subtitle in this language; not attaching another");
         }
-        let before: HashSet<i64> = d.streams.iter().map(|s| s.id).collect();
+        if cleanups_load(&app.db)
+            .iter()
+            .any(|x| x.server_id == r.server_id && x.rating_key == r.rating_key)
+        {
+            bail!("an earlier server cleanup for this item is still pending");
+        }
         let part_id = d
             .item
             .part_key
             .as_deref()
             .or(item.part_key.as_deref())
-            .and_then(part_id_from_key);
+            .and_then(part_id_from_key)
+            .ok_or_else(|| anyhow!("no part id: can't safely select a subtitle on the server"))?;
+        let rec = Cleanup {
+            id: uuid::Uuid::new_v4().to_string(),
+            server_id: r.server_id.clone(),
+            rating_key: r.rating_key.clone(),
+            part_id,
+            prev_selected: d
+                .streams
+                .iter()
+                .find(|s| s.stream_type == 3 && s.selected)
+                .map(|s| s.id),
+            before: d
+                .streams
+                .iter()
+                .filter(|s| s.stream_type == 3)
+                .map(|s| s.id)
+                .collect(),
+            created_at: now_ms(),
+            attempts: 0,
+            last_try: None,
+        };
+        self.cleanup_add(&app.db, rec.clone())?;
         let result = async {
-            let stream = timed(
+            let put = timed(
                 app,
                 T_SELECT,
-                "select subtitle",
-                conn.select_subtitle(rk, c),
+                "attach subtitle",
+                conn.attach_subtitle_candidate(rk, c),
             )
-            .await?;
-            let new = !before.contains(&stream.id);
-            let fetched = match stream.key.clone() {
-                Some(key) => timed(app, T_FETCH, "subtitle download", conn.get_bytes(&key)).await,
-                None => Err(anyhow!("server did not return a downloadable stream")),
-            };
-            match fetched {
-                Ok(bytes) => Ok((stream, bytes, new)),
-                Err(e) => {
-                    if new {
-                        discard_stream(app, conn, stream.id).await;
+            .await;
+            // Find the attached stream by diffing ids (also after a PUT timeout: PMS may have
+            // attached it anyway).
+            let mut found = None;
+            for attempt in 0..6u64 {
+                if attempt > 0 {
+                    tokio::select! {
+                        _ = app.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500 * attempt)) => {}
                     }
-                    Err(e)
+                }
+                let d2 = timed(app, T_META, "metadata", conn.details(rk)).await?;
+                found = d2
+                    .streams
+                    .into_iter()
+                    .find(|s| s.stream_type == 3 && s.key.is_some() && !rec.before.contains(&s.id));
+                if found.is_some() || (put.is_err() && attempt >= 2) {
+                    break;
                 }
             }
+            let Some(stream) = found else {
+                put?;
+                bail!("server did not attach the selected subtitle");
+            };
+            let key = stream.key.clone().unwrap_or_default();
+            let bytes = timed(app, T_FETCH, "subtitle download", conn.get_bytes(&key)).await?;
+            Ok((stream, bytes))
         }
         .await;
-        match part_id {
-            Some(p) => {
-                if let Err(e) = timed(
-                    app,
-                    T_META,
-                    "restore subtitle selection",
-                    conn.set_selected_subtitle(p, prev_selected),
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "could not restore subtitle selection of {}: {e:#}",
-                        item.display_name()
-                    );
-                }
+        // Undo right away, with a grace period even if shutdown has started.
+        match tokio::time::timeout(CLEANUP_GRACE, run_cleanup(conn, &rec)).await {
+            Ok(Ok(true)) => self.cleanup_remove(&app.db, &rec.id)?,
+            other => {
+                let why = match other {
+                    Ok(Ok(_)) => "not confirmed yet".to_string(),
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Err(_) => "timed out".to_string(),
+                };
+                tracing::warn!(
+                    "server subtitle cleanup for {} pending ({why}); will retry",
+                    item.display_name()
+                );
+                self.cleanup_bump(&app.db, &rec.id)?;
             }
-            None => tracing::warn!(
-                "no part id for {}; subtitle selection not restored",
-                item.display_name()
-            ),
         }
         result
+    }
+
+    /// Retry pending server cleanups (worker pass / startup).
+    async fn process_cleanups(&self, app: &Arc<App>) {
+        let mut down: HashSet<String> = HashSet::new();
+        for rec in cleanups_load(&app.db) {
+            if down.contains(&rec.server_id) {
+                continue;
+            }
+            if now_ms() < next_try(rec.attempts.min(4), rec.last_try, None) {
+                continue;
+            }
+            let conn = match connect(app, &rec.server_id).await {
+                Ok(c) => c,
+                Err(_) => {
+                    down.insert(rec.server_id.clone());
+                    continue;
+                }
+            };
+            let res = tokio::time::timeout(CLEANUP_GRACE, run_cleanup(&conn, &rec)).await;
+            let outcome = match res {
+                Ok(Ok(true)) => "done",
+                Ok(Err(e))
+                    if e.downcast_ref::<crate::plex::HttpStatusError>()
+                        .is_some_and(|h| h.status == 404) =>
+                {
+                    "gone"
+                }
+                _ => "retry",
+            };
+            let r = match outcome {
+                "retry" => self.cleanup_bump(&app.db, &rec.id),
+                _ => {
+                    tracing::info!(
+                        "server subtitle cleanup for {}/{} {outcome}",
+                        rec.server_id,
+                        rec.rating_key
+                    );
+                    self.cleanup_remove(&app.db, &rec.id)
+                }
+            };
+            if let Err(e) = r {
+                tracing::warn!("subtitle cleanup bookkeeping: {e:#}");
+            }
+        }
+    }
+
+    fn cleanup_add(&self, db: &Db, rec: Cleanup) -> Result<()> {
+        let _g = self.cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = cleanups_load(db);
+        all.push(rec);
+        cleanups_save(db, &all)
+    }
+
+    fn cleanup_remove(&self, db: &Db, id: &str) -> Result<()> {
+        let _g = self.cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = cleanups_load(db);
+        all.retain(|c| c.id != id);
+        cleanups_save(db, &all)
+    }
+
+    fn cleanup_bump(&self, db: &Db, id: &str) -> Result<()> {
+        let _g = self.cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = cleanups_load(db);
+        for c in all.iter_mut().filter(|c| c.id == id) {
+            c.attempts += 1;
+            c.last_try = Some(now_ms());
+        }
+        cleanups_save(db, &all)
     }
 
     async fn os_acquire(
@@ -1272,6 +1498,8 @@ async fn worker(app: Arc<App>) {
         if app.shutdown.is_cancelled() {
             break;
         }
+        // Undo any server-side subtitle selection left over (also from before a restart).
+        app.subs.process_cleanups(&app).await;
         if let Err(e) = app.subs.scan_all(&app).await {
             tracing::warn!("subtitle scan: {e:#}");
         }
@@ -1366,22 +1594,24 @@ fn save_meta(db: &Db, r: &ItemRef, m: &ItemMeta) -> Result<()> {
 fn apply_details(meta: &mut ItemMeta, d: &ItemDetails) {
     meta.scanned_at = now_ms();
     meta.guids = d.guids.clone();
-    meta.embedded = d
-        .streams
-        .iter()
-        .filter(|s| s.stream_type == 3 && s.key.is_none())
-        .map(|s| {
-            let language = s.language_code.as_deref().and_then(lang::canonical);
-            EmbeddedTrack {
-                language_name: language.as_deref().map(lang::display_name),
-                language,
-                codec: s.codec.clone(),
-                title: s.display_title.clone().or_else(|| s.title.clone()),
-                forced: s.forced,
-                hearing_impaired: s.hearing_impaired,
-            }
-        })
+    let track = |s: &StreamInfo| {
+        let language = s.language_code.as_deref().and_then(lang::canonical);
+        EmbeddedTrack {
+            language_name: language.as_deref().map(lang::display_name),
+            language,
+            codec: s.codec.clone(),
+            title: s.display_title.clone().or_else(|| s.title.clone()),
+            forced: s.forced,
+            hearing_impaired: s.hearing_impaired,
+        }
+    };
+    let subs = d.streams.iter().filter(|s| s.stream_type == 3);
+    meta.embedded = subs
+        .clone()
+        .filter(|s| s.key.is_none())
+        .map(track)
         .collect();
+    meta.external = subs.filter(|s| s.key.is_some()).map(track).collect();
 }
 
 fn sidecar_present(meta: &ItemMeta, stream_id: i64) -> bool {
@@ -1534,15 +1764,97 @@ fn part_id_from_key(part_key: &str) -> Option<i64> {
         .ok()
 }
 
-/// Remove a sidecar stream we attached on the server (best effort). Usually PMS has already
-/// dropped it when the previous selection was restored, so a failure here is expected.
-async fn discard_stream(app: &App, conn: &ServerConn, stream_id: i64) {
-    match timed(app, T_META, "delete stream", conn.delete_stream(stream_id)).await {
-        Ok(()) => tracing::info!("removed rejected subtitle stream {stream_id} from the server"),
-        Err(e) => tracing::debug!(
-            "subtitle stream {stream_id} not deleted (probably already gone): {e:#}"
-        ),
+const CLEANUPS_KEY: &str = "subs.cleanups";
+
+fn cleanups_load(db: &Db) -> Vec<Cleanup> {
+    db.kv_get(CLEANUPS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn cleanups_save(db: &Db, all: &[Cleanup]) -> Result<()> {
+    if all.is_empty() {
+        db.kv_delete(CLEANUPS_KEY)
+    } else {
+        db.kv_set(CLEANUPS_KEY, &serde_json::to_string(all)?)
     }
+}
+
+/// Never search-and-select when the part already has any external subtitle in that language:
+/// PMS may replace/drop an existing search-attached one when another is attached.
+fn blocks_search_select(streams: &[StreamInfo], language: Option<&str>) -> bool {
+    streams.iter().any(|s| {
+        s.stream_type == 3
+            && s.key.is_some()
+            && match (s.language_code.as_deref(), language) {
+                (Some(a), Some(b)) => lang::same(a, b),
+                _ => true,
+            }
+    })
+}
+
+/// What a cleanup still has to do given the part's current subtitle streams
+/// (id, selected): (selection to set if it differs, stream ids to delete). Both empty = done.
+/// If the previously selected stream has vanished, "subtitles off" is the target.
+fn cleanup_plan(rec: &Cleanup, streams: &[(i64, bool)]) -> (Option<Option<i64>>, Vec<i64>) {
+    let target = rec
+        .prev_selected
+        .filter(|p| streams.iter().any(|(id, _)| id == p));
+    let selected = streams.iter().find(|(_, sel)| *sel).map(|(id, _)| *id);
+    let set = (selected != target).then_some(target);
+    let delete = streams
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !rec.before.contains(id))
+        .collect();
+    (set, delete)
+}
+
+/// Bring the part back to its recorded state. Not cancelled by shutdown (callers bound it with
+/// CLEANUP_GRACE). Returns true once a re-read confirms the state.
+async fn run_cleanup(conn: &ServerConn, rec: &Cleanup) -> Result<bool> {
+    let t = Duration::from_secs(20);
+    let streams = |d: ItemDetails| -> Vec<(i64, bool)> {
+        d.streams
+            .iter()
+            .filter(|s| s.stream_type == 3)
+            .map(|s| (s.id, s.selected))
+            .collect()
+    };
+    let d = tokio::time::timeout(t, conn.details(&rec.rating_key))
+        .await
+        .map_err(|_| anyhow!("metadata timed out"))??;
+    let (set, delete) = cleanup_plan(rec, &streams(d));
+    if set.is_none() && delete.is_empty() {
+        return Ok(true);
+    }
+    if let Some(target) = set {
+        // Deselecting also makes PMS drop search-attached sidecars.
+        let _ = tokio::time::timeout(t, conn.set_selected_subtitle(rec.part_id, target)).await;
+    }
+    for id in delete {
+        let _ = tokio::time::timeout(t, conn.delete_stream(id)).await;
+    }
+    let d = tokio::time::timeout(t, conn.details(&rec.rating_key))
+        .await
+        .map_err(|_| anyhow!("metadata timed out"))??;
+    let (set, delete) = cleanup_plan(rec, &streams(d));
+    Ok(set.is_none() && delete.is_empty())
+}
+
+fn record_sidecar_failure(meta: &mut ItemMeta, stream_id: i64, now: Millis) {
+    let e = meta.failed_sidecars.entry(stream_id).or_insert((0, now));
+    e.0 += 1;
+    e.1 = now;
+}
+
+/// Failed sidecar downloads due for another try.
+fn failed_sidecars_due(meta: &ItemMeta, now: Millis) -> bool {
+    meta.failed_sidecars.values().any(|(attempts, last)| {
+        *attempts < SIDECAR_MAX_ATTEMPTS && next_try(*attempts, Some(*last), None) <= now
+    })
 }
 
 /// When a pending want is due again. Network failures: 1 min doubling up to 4 h.
@@ -1649,8 +1961,9 @@ fn rank_os(mut found: Vec<opensubtitles::Found>, l: &str, auto: bool) -> Vec<ope
     found
 }
 
-/// Order merged candidates for the UI: wanted language, not forced, exact match, not HI,
-/// not machine translated, server sidecar > Plex search > OpenSubtitles, then score/downloads.
+/// Order merged candidates for the UI: wanted language first, then name confidence
+/// (confirmed > uncertain > mismatch), then forced last, exact/hash match, not HI, not machine
+/// translated, score, downloads, and finally server sidecar > Plex search > OpenSubtitles.
 fn rank_candidates(c: &mut [Candidate], l: &str) {
     c.sort_by_key(|x| {
         let src = match x.source.as_str() {
@@ -1658,16 +1971,21 @@ fn rank_candidates(c: &mut [Candidate], l: &str) {
             CAND_PLEX => 1,
             _ => 2,
         };
+        let confidence = match x.confidence.as_str() {
+            "confirmed" => 0,
+            "mismatch" => 2,
+            _ => 1,
+        };
         (
             !x.language.as_deref().is_none_or(|y| lang::same(y, l)),
+            confidence,
             x.forced,
-            x.confidence == matching::NameMatch::Contradicted.as_str(),
             !x.perfect_match,
             x.hearing_impaired,
             x.ai_translated,
-            src,
             std::cmp::Reverse(x.score.unwrap_or(0)),
             std::cmp::Reverse(x.downloads.unwrap_or(0)),
+            src,
         )
     });
 }

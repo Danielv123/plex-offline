@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use futures::future::BoxFuture;
 use limiter::RateLimiter;
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -226,7 +226,10 @@ struct RouteEntry {
     base: String,
     /// Benchmarked single-stream throughput (0 = unknown).
     bps: u64,
+    /// Valid until `at + ROUTE_TTL`.
     at: Instant,
+    /// When this server was last benchmarked (None = from the persisted hint).
+    benched_at: Option<Instant>,
 }
 
 /// How long a benchmark result is trusted.
@@ -243,8 +246,14 @@ struct Inner {
     backend: Mutex<Arc<dyn Backend>>,
     http: reqwest::Client,
     routes: Mutex<HashMap<String, RouteEntry>>,
+    /// Route base URL -> when it last failed to connect / answer a benchmark.
+    bad_routes: Mutex<HashMap<String, Instant>>,
     bench_lock: tokio::sync::Mutex<()>,
     bench_cfg: Mutex<route::BenchConfig>,
+    /// Live progress of running transfers: id -> (bytes received incl. in-memory, speed).
+    live: Mutex<HashMap<i64, (u64, u64)>>,
+    /// Settings::yield_to_browsing (kept current by the scheduler loop).
+    yield_enabled: std::sync::atomic::AtomicBool,
 }
 
 pub struct DownloadManager {
@@ -271,8 +280,11 @@ impl Default for DownloadManager {
                 backend: Mutex::new(Arc::new(PlexBackend)),
                 http,
                 routes: Mutex::new(HashMap::new()),
+                bad_routes: Mutex::new(HashMap::new()),
                 bench_lock: tokio::sync::Mutex::new(()),
                 bench_cfg: Mutex::new(route::BenchConfig::default()),
+                live: Mutex::new(HashMap::new()),
+                yield_enabled: std::sync::atomic::AtomicBool::new(true),
             }),
         }
     }
@@ -386,13 +398,8 @@ impl DownloadManager {
     pub fn start(app: Arc<App>) {
         let inner = app.downloads.inner.clone();
         tokio::spawn(async move {
-            let a = app.clone();
-            match tokio::task::spawn_blocking(move || reconcile(&a)).await {
-                Ok(Ok(n)) if n > 0 => tracing::info!("download reconcile: {n} downloads fixed up"),
-                Ok(Err(e)) => tracing::warn!("download reconcile failed: {e:#}"),
-                _ => {}
-            }
-            scheduler(app, inner).await;
+            let reconciled = run_reconcile(&app).await;
+            scheduler(app, inner, reconciled).await;
         });
     }
 
@@ -593,6 +600,8 @@ impl DownloadManager {
         }
         if delete_files {
             let item = app.db.item(&r)?;
+            // Only paths recorded for THIS item: never a recomputed name, which may belong to
+            // another item after disambiguation.
             let mut finals: Vec<PathBuf> = Vec::new();
             if let Some(p) = item.as_ref().and_then(|i| i.local_path.clone()) {
                 finals.push(p.into());
@@ -600,46 +609,46 @@ impl DownloadManager {
             if let Some(p) = app.db.kv_get(&path_key(&r))? {
                 finals.push(p.into());
             }
-            if let Some(i) = &item {
-                finals.push(naming::final_path(Path::new(&app.settings().media_dir), i));
-            }
             finals.dedup();
             let mut files: Vec<PathBuf> = Vec::new();
             for f in &finals {
+                if path_referenced_elsewhere(app, &r, f)? {
+                    tracing::warn!("not deleting {}: used by another item", f.display());
+                    continue;
+                }
                 files.push(f.clone());
                 files.push(naming::part_path(f));
             }
             if let Some(t) = item.as_ref().and_then(|i| i.local_thumb.clone()) {
-                files.push(t.into());
+                if !path_referenced_elsewhere(app, &r, Path::new(&t))? {
+                    files.push(t.into());
+                }
             }
             for s in app.db.subtitles(&r)? {
                 files.push(s.local_path.into());
             }
             let media_dir = PathBuf::from(app.settings().media_dir);
             let finals2 = finals.clone();
-            tokio::task::spawn_blocking(move || {
-                for f in &files {
-                    match std::fs::remove_file(f) {
-                        Ok(()) => tracing::info!("deleted {}", f.display()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => tracing::warn!("could not delete {}: {e}", f.display()),
-                    }
-                }
+            let failed = tokio::task::spawn_blocking(move || {
+                let failed = delete_files_now(&files);
                 // Remove now-empty season/show/movie folders (never above media_dir).
                 for f in &finals2 {
-                    let mut dir = f.parent();
-                    while let Some(d) = dir {
-                        if !d.starts_with(&media_dir)
-                            || d == media_dir
-                            || std::fs::remove_dir(d).is_err()
-                        {
-                            break;
-                        }
-                        dir = d.parent();
-                    }
+                    remove_empty_parents(f, &media_dir);
                 }
+                failed
             })
             .await?;
+            if !failed.is_empty() {
+                // E.g. open in a player or Explorer preview: keep trying later (and at reboot).
+                add_pending_deletes(app, &failed);
+                app.notice(
+                    "warning",
+                    format!(
+                        "{} file(s) are in use and will be deleted as soon as possible.",
+                        failed.len()
+                    ),
+                );
+            }
             app.db.forget_local(&r)?;
             app.db.set_item_local_thumb(&r, None)?;
         } else {
@@ -670,6 +679,22 @@ impl DownloadManager {
         self.kick();
     }
 
+    /// Live progress of a running download: (bytes received so far, including segments still
+    /// in memory; current speed in bytes/s). None when it isn't transferring.
+    /// `Download.bytes_done` only counts bytes written to disk in order (the resume point).
+    pub fn live_progress(&self, id: i64) -> Option<(u64, u64)> {
+        lock(&self.inner.live).get(&id).copied()
+    }
+
+    /// Hint from the UI layer: the user is browsing. For ~5 s downloads use at most ~75% of
+    /// the throughput they recently achieved, so interactive requests stay fast
+    /// (Settings::yield_to_browsing). Cheap; call on every API request.
+    pub fn ui_activity(&self) {
+        if self.inner.yield_enabled.load(Ordering::Relaxed) {
+            self.inner.limiter.yield_for(Duration::from_secs(5), 0.75);
+        }
+    }
+
     /// Ids of downloads with a transfer in flight.
     pub fn active_ids(&self) -> Vec<i64> {
         lock(&self.inner.running).keys().copied().collect()
@@ -689,9 +714,17 @@ enum Move {
 /// Fix db/disk disagreements after a restart:
 /// - completed downloads whose file is gone are re-queued;
 /// - unfinished downloads whose final file exists with the right size are marked completed.
-fn reconcile(app: &Arc<App>) -> Result<usize> {
+///
+/// Returns None (do nothing, try again later) when the media folder is not reachable, e.g. a
+/// NAS or USB drive that is not mounted yet: a missing drive is not a deleted file. A file is
+/// only considered deleted when its folder is reachable.
+fn reconcile(app: &Arc<App>) -> Result<Option<usize>> {
     let media_dir = PathBuf::from(app.settings().media_dir);
+    if !media_dir.is_dir() {
+        return Ok(None);
+    }
     let mut fixed = 0;
+    let mut deferred = false;
     for d in app.db.downloads()? {
         let r = ItemRef {
             server_id: d.server_id.clone(),
@@ -699,29 +732,34 @@ fn reconcile(app: &Arc<App>) -> Result<usize> {
         };
         let item = app.db.item(&r)?;
         if d.state == DownloadState::Completed {
-            let ok = item
-                .as_ref()
-                .and_then(|i| i.local_path.as_deref())
-                .map(|p| Path::new(p).is_file())
-                .unwrap_or(false);
-            if !ok {
-                tracing::warn!("download {}: local file missing, downloading again", d.id);
-                app.db.set_item_local_path(&r, None)?;
-                app.db.set_download_progress(d.id, 0, None)?;
-                app.db.set_download_state(
-                    d.id,
-                    DownloadState::Queued,
-                    Some("Local file was missing; downloading again"),
-                )?;
-                fixed += 1;
+            let Some(lp) = item.as_ref().and_then(|i| i.local_path.clone()) else {
+                continue;
+            };
+            let lp = PathBuf::from(lp);
+            if lp.is_file() {
+                continue;
             }
+            if !lp.parent().is_some_and(|p| p.is_dir()) && !media_dir_contains(&media_dir, &lp) {
+                // Folder (drive) not reachable: can't tell whether it was deleted.
+                deferred = true;
+                continue;
+            }
+            tracing::warn!("download {}: local file missing, downloading again", d.id);
+            app.db.set_item_local_path(&r, None)?;
+            app.db.set_download_progress(d.id, 0, None)?;
+            app.db.set_download_state(
+                d.id,
+                DownloadState::Queued,
+                Some("Local file was missing; downloading again"),
+            )?;
+            fixed += 1;
             continue;
         }
         let Some(item) = item else { continue };
         let Some(size) = item.part_size else { continue };
-        let fin = match app.db.kv_get(&path_key(&r))? {
-            Some(p) => PathBuf::from(p),
-            None => naming::final_path(&media_dir, &item),
+        // Only a path reserved for this item (never a recomputed one: it may be another's).
+        let Some(fin) = app.db.kv_get(&path_key(&r))?.map(PathBuf::from) else {
+            continue;
         };
         let fin_ok = std::fs::metadata(&fin)
             .map(|m| m.is_file() && m.len() as i64 == size)
@@ -732,17 +770,207 @@ fn reconcile(app: &Arc<App>) -> Result<usize> {
             app.db.set_download_progress(d.id, size, Some(size))?;
             app.db
                 .set_download_state(d.id, DownloadState::Completed, None)?;
+            let _ = app.db.kv_delete(&path_key(&r));
             fixed += 1;
         }
     }
-    Ok(fixed)
+    // Deferred items are re-checked later (everything here is idempotent).
+    Ok(if deferred { None } else { Some(fixed) })
+}
+
+/// A file below the media folder whose folder is missing (e.g. a deleted season folder) while
+/// the media folder itself is reachable: that is a real deletion.
+fn media_dir_contains(media_dir: &Path, p: &Path) -> bool {
+    p.starts_with(media_dir) && media_dir.is_dir()
+}
+
+/// Run reconcile off the runtime. Returns true when it completed (false = retry later).
+async fn run_reconcile(app: &Arc<App>) -> bool {
+    let a = app.clone();
+    match tokio::task::spawn_blocking(move || reconcile(&a)).await {
+        Ok(Ok(Some(n))) => {
+            if n > 0 {
+                tracing::info!("download reconcile: {n} downloads fixed up");
+            }
+            true
+        }
+        Ok(Ok(None)) => {
+            tracing::info!("download reconcile postponed: media folder not reachable yet");
+            false
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("download reconcile failed: {e:#}");
+            true
+        }
+        Err(_) => true,
+    }
+}
+
+// ---------------------------------------------------------------- file deletion
+
+const PENDING_DELETE_KEY: &str = "download.pending_delete";
+
+/// Delete files; returns those that exist but could not be deleted.
+fn delete_files_now(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut failed = Vec::new();
+    for f in files {
+        match std::fs::remove_file(f) {
+            Ok(()) => tracing::info!("deleted {}", f.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("could not delete {}: {e}", f.display());
+                failed.push(f.clone());
+            }
+        }
+    }
+    failed
+}
+
+fn remove_empty_parents(f: &Path, media_dir: &Path) {
+    let mut dir = f.parent();
+    while let Some(d) = dir {
+        if !d.starts_with(media_dir) || d == media_dir || std::fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+}
+
+fn pending_deletes(app: &App) -> Vec<String> {
+    app.db
+        .kv_get(PENDING_DELETE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default()
+}
+
+fn add_pending_deletes(app: &App, files: &[PathBuf]) {
+    let mut list = pending_deletes(app);
+    for f in files {
+        let s = f.to_string_lossy().into_owned();
+        if !list.contains(&s) {
+            list.push(s);
+        }
+        schedule_delete_on_reboot(f);
+    }
+    let _ = app.db.kv_set(
+        PENDING_DELETE_KEY,
+        &serde_json::to_string(&list).unwrap_or_default(),
+    );
+}
+
+/// Retry deleting files that were in use. Never deletes a path another item now uses.
+async fn retry_pending_deletes(app: &Arc<App>) {
+    let list = pending_deletes(app);
+    if list.is_empty() {
+        return;
+    }
+    let mut todo = Vec::new();
+    for p in &list {
+        let none = ItemRef {
+            server_id: String::new(),
+            rating_key: String::new(),
+        };
+        if !path_referenced_elsewhere(app, &none, Path::new(p)).unwrap_or(true) {
+            todo.push(PathBuf::from(p));
+        }
+    }
+    let media_dir = PathBuf::from(app.settings().media_dir);
+    let left = tokio::task::spawn_blocking(move || {
+        let failed = delete_files_now(&todo);
+        for f in &todo {
+            if !failed.contains(f) {
+                remove_empty_parents(f, &media_dir);
+            }
+        }
+        failed
+    })
+    .await
+    .unwrap_or_default();
+    let left: Vec<String> = left
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let _ = app.db.kv_set(
+        PENDING_DELETE_KEY,
+        &serde_json::to_string(&left).unwrap_or_default(),
+    );
+}
+
+#[cfg(windows)]
+fn schedule_delete_on_reboot(p: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+    let w: Vec<u16> = p
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: valid NUL-terminated wide string; NULL target = delete. Needs admin rights;
+    // failure is fine (we keep retrying while the app runs).
+    unsafe {
+        MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+#[cfg(not(windows))]
+fn schedule_delete_on_reboot(_p: &Path) {}
+
+/// Normalized key for comparing paths the way NTFS does (case-insensitive).
+fn path_cmp_key(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// All paths reserved/used by items other than `r` (local files + in-progress reservations).
+fn paths_of_others(c: &rusqlite::Connection, r: &ItemRef) -> rusqlite::Result<HashSet<String>> {
+    let mine = path_key(r);
+    let mut set = HashSet::new();
+    let mut st = c.prepare("SELECT key, value FROM kv WHERE key LIKE 'download.path.%'")?;
+    for row in st.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (k, v) = row?;
+        if k != mine {
+            set.insert(path_cmp_key(&v));
+        }
+    }
+    let mut st = c.prepare(
+        "SELECT local_path FROM items WHERE local_path IS NOT NULL AND NOT (server_id=?1 AND rating_key=?2)",
+    )?;
+    for row in st.query_map(params![r.server_id, r.rating_key], |row| {
+        row.get::<_, String>(0)
+    })? {
+        set.insert(path_cmp_key(&row?));
+    }
+    let mut st = c.prepare(
+        "SELECT local_thumb FROM items WHERE local_thumb IS NOT NULL AND NOT (server_id=?1 AND rating_key=?2)",
+    )?;
+    for row in st.query_map(params![r.server_id, r.rating_key], |row| {
+        row.get::<_, String>(0)
+    })? {
+        set.insert(path_cmp_key(&row?));
+    }
+    Ok(set)
+}
+
+fn path_referenced_elsewhere(app: &App, r: &ItemRef, p: &Path) -> Result<bool> {
+    let key = path_cmp_key(&p.to_string_lossy());
+    let others = app.db.with(|c| paths_of_others(c, r))?;
+    let part_key = path_cmp_key(&naming::part_path(p).to_string_lossy());
+    Ok(others.contains(&key) || others.iter().any(|o| *o == part_key))
 }
 
 // ---------------------------------------------------------------- scheduler
 
-async fn scheduler(app: Arc<App>, inner: Arc<Inner>) {
+/// Failed downloads are retried automatically after this long (servers come back, files get
+/// restored, permissions get fixed).
+const FAILED_AUTO_RETRY_MS: i64 = 3 * 3600 * 1000;
+
+async fn scheduler(app: Arc<App>, inner: Arc<Inner>, mut reconciled: bool) {
     let mut events = app.events.subscribe();
     let mut last_space_check: Option<Instant> = None;
+    let mut last_reconcile = Instant::now();
+    let mut last_maintenance: Option<Instant> = None;
     loop {
         if app.shutdown.is_cancelled() {
             break;
@@ -751,6 +979,9 @@ async fn scheduler(app: Arc<App>, inner: Arc<Inner>) {
         inner
             .limiter
             .set_rate(s.bandwidth_limit_kbps.saturating_mul(1024));
+        inner
+            .yield_enabled
+            .store(s.yield_to_browsing, Ordering::Relaxed);
         inner.min_free.store(
             s.min_free_space_mb.saturating_mul(1024 * 1024),
             Ordering::Relaxed,
@@ -760,7 +991,19 @@ async fn scheduler(app: Arc<App>, inner: Arc<Inner>) {
             .unwrap_or(true)
         {
             last_space_check = Some(Instant::now());
-            resume_low_space(&app, &s);
+            resume_low_space(&app, &s).await;
+        }
+        if !reconciled && last_reconcile.elapsed() >= Duration::from_secs(60) {
+            last_reconcile = Instant::now();
+            reconciled = run_reconcile(&app).await;
+        }
+        if last_maintenance
+            .map(|t| t.elapsed() >= Duration::from_secs(300))
+            .unwrap_or(true)
+        {
+            last_maintenance = Some(Instant::now());
+            retry_pending_deletes(&app).await;
+            retry_failed(&app);
         }
         let next_wake = match schedule(&app, &inner, &s) {
             Ok(w) => w,
@@ -793,10 +1036,39 @@ async fn scheduler(app: Arc<App>, inner: Arc<Inner>) {
     // Child tokens of app.shutdown stop the transfers; they requeue themselves.
 }
 
-/// Auto-resume downloads paused for low disk space once space is available again.
-fn resume_low_space(app: &Arc<App>, s: &Settings) {
+/// Re-queue downloads that failed long enough ago.
+fn retry_failed(app: &Arc<App>) {
     let Ok(all) = app.db.downloads() else { return };
+    for d in all {
+        if d.state == DownloadState::Failed && now_ms() - d.updated_at >= FAILED_AUTO_RETRY_MS {
+            tracing::info!("download {}: retrying after earlier failure", d.id);
+            if set_state_if(
+                app,
+                d.id,
+                &[DownloadState::Failed],
+                DownloadState::Queued,
+                d.error.as_deref(),
+            ) {
+                emit_state_id(app, d.id);
+            }
+        }
+    }
+}
+
+/// Auto-resume downloads paused for low disk space once space is available again.
+async fn resume_low_space(app: &Arc<App>, s: &Settings) {
+    let Ok(all) = app.db.downloads() else { return };
+    if !all.iter().any(|d| {
+        d.state == DownloadState::Paused
+            && d.error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with(LOW_SPACE_PREFIX)
+    }) {
+        return;
+    }
     let min_free = s.min_free_space_mb.saturating_mul(1024 * 1024);
+    let free_now = transfer::free_space_cached(Path::new(&s.media_dir)).await;
     for d in all {
         if d.state != DownloadState::Paused
             || !d
@@ -807,7 +1079,7 @@ fn resume_low_space(app: &Arc<App>, s: &Settings) {
         {
             continue;
         }
-        let ok = match crate::app::system::free_space(Path::new(&s.media_dir)) {
+        let ok = match free_now {
             Some(free) => {
                 let remaining = d
                     .bytes_total
@@ -858,6 +1130,38 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
             next_wake = next_wake.min(u - now);
             continue;
         }
+        // One file per show/group at a time: E01 gets all the bandwidth and is watchable
+        // first. An earlier episode arriving while a later one runs takes its place.
+        let group = group_of(d.priority);
+        let same_group = {
+            let running = lock(&inner.running);
+            running
+                .iter()
+                .filter(|(_, r)| group_of(r.priority) == group)
+                .map(|(id, r)| (*id, r.priority, r.cancel.clone()))
+                .max_by_key(|x| x.1)
+        };
+        if let Some((vid, vprio, vcancel)) = same_group {
+            let has_history = lock(&inner.server_backoff).contains_key(&d.server_id)
+                || lock(&inner.item_backoff).contains_key(&d.id);
+            if vprio > d.priority
+                && !has_history
+                && set_state_if(
+                    app,
+                    vid,
+                    &[DownloadState::Downloading],
+                    DownloadState::Queued,
+                    None,
+                )
+            {
+                tracing::info!("download {vid}: yielding to earlier episode {}", d.id);
+                vcancel.cancel();
+                emit_state_id(app, vid);
+            }
+            // Start it once the other file of its group has stopped; meanwhile the slot goes
+            // to the next group.
+            continue;
+        }
         let active = lock(&inner.running).len();
         if active >= max {
             // Preempt a lower-priority transfer so the queue runs in order (its .part is kept).
@@ -894,16 +1198,8 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
             }
             break;
         }
-        if !set_state_if(
-            app,
-            d.id,
-            &[DownloadState::Queued],
-            DownloadState::Downloading,
-            None,
-        ) {
-            continue;
-        }
-        emit_state_id(app, d.id);
+        // Register the cancel token BEFORE the state change, so a pause/remove racing with
+        // us either prevents the start (state no longer queued) or finds the token.
         let cancel = app.shutdown.child_token();
         let finished = CancellationToken::new();
         lock(&inner.running).insert(
@@ -915,12 +1211,26 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
                 server_id: d.server_id.clone(),
             },
         );
+        if !set_state_if(
+            app,
+            d.id,
+            &[DownloadState::Queued],
+            DownloadState::Downloading,
+            None,
+        ) || cancel.is_cancelled()
+        {
+            lock(&inner.running).remove(&d.id);
+            finished.cancel();
+            continue;
+        }
+        emit_state_id(app, d.id);
         let (app2, inner2) = (app.clone(), inner.clone());
         tokio::spawn(async move {
             let id = d.id;
             let outcome = process(&app2, &inner2, d, &cancel).await;
             handle_outcome(&app2, &inner2, id, outcome, &cancel);
             lock(&inner2.running).remove(&id);
+            lock(&inner2.live).remove(&id);
             finished.cancel();
             inner2.notify.notify_one();
         });
@@ -937,8 +1247,23 @@ enum Outcome {
         server: bool,
         msg: String,
     },
+    /// Probably-transient but slow-to-heal condition (file missing on a sleeping server disk,
+    /// access denied during token rotation, file locked by antivirus): retry after minutes to
+    /// hours instead of failing for good.
+    LongRetry(String),
     Failed(String),
     LowSpace(String),
+}
+
+fn fmt_delay(d: Duration) -> String {
+    let s = d.as_secs().max(1);
+    if s < 120 {
+        format!("{s}s")
+    } else if s < 7200 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{} h", s / 3600)
+    }
 }
 
 fn bump_backoff<K: std::hash::Hash + Eq>(
@@ -1001,6 +1326,43 @@ fn handle_outcome(
             };
             let text = format!("{msg} (retrying in {}s)", delay.as_secs().max(1));
             tracing::info!("download {id}: {text}");
+            if set_state_if(
+                app,
+                id,
+                &[DownloadState::Downloading],
+                DownloadState::Queued,
+                Some(&text),
+            ) {
+                emit_state_id(app, id);
+            }
+        }
+        Outcome::LongRetry(msg) => {
+            if cancel.is_cancelled() {
+                set_state_if(
+                    app,
+                    id,
+                    &[DownloadState::Downloading],
+                    DownloadState::Queued,
+                    None,
+                );
+                return;
+            }
+            let _ = app.db.bump_download_attempts(id);
+            let delay = {
+                let mut m = lock(&inner.item_backoff);
+                let failures = m.get(&id).map(|b| b.failures).unwrap_or(0) + 1;
+                let d = cfg.long_backoff(failures);
+                m.insert(
+                    id,
+                    Backoff {
+                        failures,
+                        until: Instant::now() + d,
+                    },
+                );
+                d
+            };
+            let text = format!("{msg} (retrying in {})", fmt_delay(delay));
+            tracing::warn!("download {id}: {text}");
             if set_state_if(
                 app,
                 id,
@@ -1077,7 +1439,8 @@ impl Observer for DbObserver {
             tracing::info!("download {}: resuming at {offset} of {total}", self.id);
         }
     }
-    fn progress(&self, done: u64, total: u64, speed_bps: u64) {
+    fn progress(&self, done: u64, received: u64, total: u64, speed_bps: u64) {
+        lock(&self.inner.live).insert(self.id, (received, speed_bps));
         self.app.emit(AppEvent::DownloadProgress {
             id: self.id,
             server_id: self.r.server_id.clone(),
@@ -1085,6 +1448,7 @@ impl Observer for DbObserver {
             bytes_done: done as i64,
             bytes_total: Some(total as i64),
             speed_bps,
+            bytes_received: received as i64,
         });
     }
     fn checkpoint(&self, durable: u64, total: u64) {
@@ -1137,7 +1501,22 @@ async fn benchmark_routes(
     part_key: &str,
     part_size: Option<u64>,
 ) -> Option<RouteEntry> {
-    let candidates = route_candidates(app, server_id, &ep.base_url);
+    // Leave out routes that failed recently (unless nothing else is left).
+    let all = route_candidates(app, server_id, &ep.base_url);
+    let ttl = lock(&inner.bench_cfg).bad_route_ttl;
+    let candidates: Vec<String> = {
+        let bad = lock(&inner.bad_routes);
+        let ok: Vec<String> = all
+            .iter()
+            .filter(|b| bad.get(*b).is_none_or(|t| t.elapsed() >= ttl))
+            .cloned()
+            .collect();
+        if ok.is_empty() {
+            all
+        } else {
+            ok
+        }
+    };
     let headers = vec![
         ("X-Plex-Token".to_string(), ep.token.clone()),
         ("X-Plex-Client-Identifier".to_string(), ep.client_id.clone()),
@@ -1168,11 +1547,22 @@ async fn benchmark_routes(
             ),
         })
         .collect();
+    {
+        let mut bad = lock(&inner.bad_routes);
+        for smp in &samples {
+            if smp.bps.is_none() {
+                bad.insert(smp.base.clone(), Instant::now());
+            } else {
+                bad.remove(&smp.base);
+            }
+        }
+    }
     let best = route::best(&samples)?;
     let entry = RouteEntry {
         base: best.base.clone(),
         bps: best.bps.unwrap_or(0),
         at: Instant::now(),
+        benched_at: Some(Instant::now()),
     };
     tracing::info!(
         "download route for {server_id}: {} ({} KiB/s); measured: {}",
@@ -1215,6 +1605,7 @@ async fn choose_route(
         base: ep.base_url.clone(),
         bps: 0,
         at: Instant::now(),
+        benched_at: Some(Instant::now()),
     };
     if candidates.len() <= 1 {
         lock(&inner.routes).insert(server_id.to_string(), fallback.clone());
@@ -1241,6 +1632,7 @@ async fn choose_route(
                 base: uri,
                 bps,
                 at: Instant::now() - ROUTE_TTL + Duration::from_secs(120),
+                benched_at: None,
             };
             lock(&inner.routes).insert(server_id.to_string(), e.clone());
             let (app2, inner2, ep2) = (app.clone(), inner.clone(), ep.clone());
@@ -1262,47 +1654,89 @@ async fn choose_route(
 }
 
 /// Mark the server's route stale so the next transfer re-benchmarks.
-fn forget_route(inner: &Inner, server_id: &str) {
+/// Mark the server's route stale so the next transfer re-benchmarks. Soft failures (drops,
+/// stalls, slowness) re-benchmark at most every `BenchConfig::min_rebench_interval`; when `failed_base` could
+/// not be connected to at all, re-pick right away and avoid that route for a while.
+fn forget_route(inner: &Inner, server_id: &str, failed_base: Option<&str>) {
+    if let Some(b) = failed_base {
+        lock(&inner.bad_routes).insert(b.to_string(), Instant::now());
+    }
     if let Some(e) = lock(&inner.routes).get_mut(server_id) {
-        e.at = Instant::now()
-            .checked_sub(ROUTE_TTL + Duration::from_secs(1))
-            .unwrap_or(e.at);
+        let min = lock(&inner.bench_cfg).min_rebench_interval;
+        let recently = e.benched_at.is_some_and(|t| t.elapsed() < min);
+        if failed_base.is_some() || !recently {
+            e.at = Instant::now()
+                .checked_sub(ROUTE_TTL + Duration::from_secs(1))
+                .unwrap_or(e.at);
+        }
     }
 }
 
-/// Final path for an item: remembered from the first attempt (so metadata or media_dir changes
-/// don't orphan a .part), else computed; disambiguated if another item already uses it.
+/// Final path for an item: reserved on the first attempt (so metadata or media_dir changes
+/// don't orphan a .part) and unique among all items, completed or in progress. The check and
+/// the reservation happen in one transaction, comparing case-insensitively like NTFS. Two
+/// items with the same name (same movie on two servers, "Movies" + "4K Movies") get
+/// " [<ratingKey>]" (then also a short server id) appended.
 fn target_path(app: &App, item: &Item) -> Result<PathBuf> {
     let r = item.item_ref();
     if let Some(p) = &item.local_path {
         return Ok(PathBuf::from(p));
     }
-    if let Some(p) = app.db.kv_get(&path_key(&r))? {
-        return Ok(PathBuf::from(p));
-    }
-    let mut p = naming::final_path(Path::new(&app.settings().media_dir), item);
-    let taken: bool = app.db.with(|c| {
-        c.query_row(
-            "SELECT 1 FROM items WHERE local_path=?1 AND NOT (server_id=?2 AND rating_key=?3) LIMIT 1",
-            params![p.to_string_lossy(), r.server_id, r.rating_key],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|o| o.is_some())
+    let base = naming::final_path(Path::new(&app.settings().media_dir), item);
+    let key = path_key(&r);
+    let path = app.db.with(|c| {
+        let tx = c.unchecked_transaction()?;
+        let taken = paths_of_others(&tx, &r)?;
+        let mine: Option<String> = tx
+            .query_row("SELECT value FROM kv WHERE key=?1", [&key], |row| row.get(0))
+            .optional()?;
+        if let Some(m) = &mine {
+            if !taken.contains(&path_cmp_key(m)) {
+                return Ok(m.clone());
+            }
+            tracing::warn!("download path {m} is also used by another item; choosing a new one");
+        }
+        let chosen = unique_path(&base, item, &taken);
+        tx.execute(
+            "INSERT INTO kv(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, chosen],
+        )?;
+        tx.commit()?;
+        Ok(chosen)
     })?;
-    if taken {
-        let stem = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let ext = naming::extension(item);
-        p.set_file_name(format!(
-            "{stem} [{}].{ext}",
-            naming::sanitize_component(&r.rating_key, 20)
-        ));
+    Ok(PathBuf::from(path))
+}
+
+/// First of `base`, `base [rk]`, `base [rk-server]`, `base [rk-server-N]` not in `taken`.
+fn unique_path(base: &Path, item: &Item, taken: &HashSet<String>) -> String {
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = naming::extension(item);
+    let rk = naming::sanitize_component(&item.rating_key, 20);
+    let sid: String = item
+        .server_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let free = |p: &Path| !taken.contains(&path_cmp_key(&p.to_string_lossy()));
+    if free(base) {
+        return base.to_string_lossy().into_owned();
     }
-    app.db.kv_set(&path_key(&r), &p.to_string_lossy())?;
-    Ok(p)
+    for n in 0.. {
+        let suffix = match n {
+            0 => format!(" [{rk}]"),
+            1 => format!(" [{rk}-{sid}]"),
+            n => format!(" [{rk}-{sid}-{n}]"),
+        };
+        let p = base.with_file_name(format!("{stem}{suffix}.{ext}"));
+        if free(&p) {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    unreachable!()
 }
 
 async fn refresh_item(app: &Arc<App>, backend: &Arc<dyn Backend>, r: &ItemRef) -> Result<Item> {
@@ -1368,7 +1802,7 @@ async fn process(
 
         // Already there (e.g. finished just before a crash).
         if let (Some(exp), Ok(m)) = (expected, tokio::fs::metadata(&fin).await) {
-            if m.len() == exp && !part.exists() {
+            if m.len() == exp && !tokio::fs::try_exists(&part).await.unwrap_or(false) {
                 return finish(app, inner, &d, &item, &fin, exp).await;
             }
         }
@@ -1385,6 +1819,26 @@ async fn process(
         };
         let route = choose_route(app, inner, &ep, &r.server_id, &part_key, expected).await;
         let cur = app.db.download(d.id).ok().flatten().unwrap_or(d.clone());
+        // A .part we have no validators for, longer than what this download checkpointed,
+        // was not written by this download (e.g. a name collision from an older version):
+        // never resume it.
+        if cur.etag.is_none() && cur.last_modified.is_none() {
+            let done = cur.bytes_done.max(0) as u64;
+            if let Ok(m) = tokio::fs::metadata(&part).await {
+                if m.len() > done {
+                    tracing::warn!(
+                        "download {}: discarding unverifiable partial file {}",
+                        d.id,
+                        part.display()
+                    );
+                    let f = tokio::fs::OpenOptions::new().write(true).open(&part).await;
+                    if let Ok(f) = f {
+                        let _ = f.set_len(done).await;
+                        let _ = f.sync_all().await;
+                    }
+                }
+            }
+        }
         let job = TransferJob {
             url: part_url(&route.base, &part_key),
             headers: vec![
@@ -1431,7 +1885,7 @@ async fn process(
             Err(TransferError::Cancelled) => return Outcome::Cancelled,
             Err(TransferError::Slow(m)) => {
                 tracing::info!("download {}: {m}; re-checking routes", d.id);
-                forget_route(inner, &r.server_id);
+                forget_route(inner, &r.server_id, None);
                 reroutes += 1;
                 if reroutes > 3 {
                     return Outcome::Retry {
@@ -1442,7 +1896,8 @@ async fn process(
                 continue;
             }
             Err(TransferError::Connect(m)) => {
-                forget_route(inner, &r.server_id);
+                // This route could not even be connected to: re-pick now, avoid it for a while.
+                forget_route(inner, &r.server_id, Some(&route.base));
                 backend.invalidate(app, &r.server_id);
                 return Outcome::Retry {
                     server: true,
@@ -1450,7 +1905,7 @@ async fn process(
                 };
             }
             Err(TransferError::Retry(m)) => {
-                forget_route(inner, &r.server_id);
+                forget_route(inner, &r.server_id, None);
                 backend.invalidate(app, &r.server_id);
                 return Outcome::Retry {
                     server: false,
@@ -1467,7 +1922,10 @@ async fn process(
                     .map(|x| x.attempts)
                     .unwrap_or(0);
                 if attempts >= 10 {
-                    return Outcome::Failed(format!("Cannot write file {}: {m}", part.display()));
+                    return Outcome::LongRetry(format!(
+                        "Cannot write file {}: {m}",
+                        part.display()
+                    ));
                 }
                 return Outcome::Retry {
                     server: false,
@@ -1488,7 +1946,7 @@ async fn process(
                     .map(|x| x.attempts)
                     .unwrap_or(0);
                 if attempts >= 8 {
-                    return Outcome::Failed(format!("Access denied by server ({e})"));
+                    return Outcome::LongRetry(format!("Access denied by server ({e})"));
                 }
                 return Outcome::Retry {
                     server: true,
@@ -1505,11 +1963,12 @@ async fn process(
                     }
                 );
                 if refreshed {
-                    return Outcome::Failed(if is_gone {
-                        missing_file_message(app, &backend, &r, &e).await
+                    return if is_gone {
+                        // May be a sleeping/unmounted server disk: keep retrying, slowly.
+                        Outcome::LongRetry(missing_file_message(app, &backend, &r, &e).await)
                     } else {
-                        e.to_string()
-                    });
+                        Outcome::Failed(e.to_string())
+                    };
                 }
                 refreshed = true;
                 let fresh = match refresh_item(app, &backend, &r).await {
@@ -1525,11 +1984,11 @@ async fn process(
                     || matches!(e, TransferError::SizeMismatch { .. });
                 let key_changed = fresh.part_key != item.part_key;
                 if !size_changed && !key_changed {
-                    return Outcome::Failed(if is_gone {
-                        missing_file_message(app, &backend, &r, &e).await
+                    return if is_gone {
+                        Outcome::LongRetry(missing_file_message(app, &backend, &r, &e).await)
                     } else {
-                        e.to_string()
-                    });
+                        Outcome::Failed(e.to_string())
+                    };
                 }
                 if size_changed {
                     tracing::warn!("download {}: remote file changed, restarting", d.id);

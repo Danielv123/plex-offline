@@ -57,6 +57,7 @@ fn req(it: Item) -> PlayRequest {
         subs: vec![],
         sub_prefs: vec!["en".into()],
         osd: None,
+        watched_threshold: 0.9,
     }
 }
 
@@ -676,4 +677,221 @@ fn live_stream_real_server() {
     a.quit();
     assert!(a.wait(Duration::from_secs(10)));
     println!("{:?}", rec.calls());
+}
+
+// ---------- early end-of-file (truncated file / lost connection) ----------
+
+/// A local file that ends long before its known duration: real position recorded, warning
+/// notice, no autoplay.
+#[test]
+#[ignore]
+fn smoke_local_truncated_file() {
+    let lib = load_lib();
+    let rec = Arc::new(Recorder::default());
+    rec.next
+        .lock()
+        .unwrap()
+        .push(req(item("2", &lavfi(2), 2000, 2)));
+    // Plex says 30 s; the "file" ends after 3 s.
+    let a = session::start(
+        &lib,
+        &headless_opts(),
+        req(item("1", &lavfi(3), 30_000, 1)),
+        rec.clone(),
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(a.wait(Duration::from_secs(20)));
+    let calls = rec.calls();
+    println!("{calls:#?}");
+    let (p, _) = calls
+        .iter()
+        .find_map(|c| match c {
+            Call::Stopped(k, p, d) if k == "1" => Some((*p, *d)),
+            _ => None,
+        })
+        .expect("stop reported");
+    assert!(
+        (2000..=3500).contains(&p),
+        "actual position recorded, not the duration: {p}"
+    );
+    assert!(calls
+        .iter()
+        .any(|c| matches!(c, Call::Notice(m) if m.contains("ended early"))));
+    assert_eq!(
+        rec.next.lock().unwrap().len(),
+        1,
+        "no autoplay after an early end"
+    );
+}
+
+/// Serves a 40 s WAV. The first `cut_requests` media requests end after 4 s of audio (claiming
+/// that's the whole file, like a dropped connection would look); later requests get everything.
+/// Requests starting past the cut while cutting get 416. Returns (base url, media request count).
+async fn mock_flaky_media(cut_requests: usize) -> (String, Arc<AtomicU64>) {
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::Response;
+    let media = Arc::new(wav(40));
+    let cut = 44 + 4 * 16_000;
+    let count = Arc::new(AtomicU64::new(0));
+    let c2 = count.clone();
+    let handler = move |headers: HeaderMap| {
+        let media = media.clone();
+        let count = c2.clone();
+        async move {
+            let n = count.fetch_add(1, Ordering::SeqCst) as usize;
+            let end = if n < cut_requests { cut } else { media.len() };
+            let start = headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|r| r.split('-').next())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if start >= end {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{end}"))
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            let mut b = Response::builder()
+                .header(header::CONTENT_TYPE, "audio/wav")
+                .header(header::ACCEPT_RANGES, "bytes");
+            if headers.contains_key(header::RANGE) {
+                b = b.status(StatusCode::PARTIAL_CONTENT).header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{}/{end}", end - 1),
+                );
+            }
+            b.body(Body::from(media[start..end].to_vec())).unwrap()
+        }
+    };
+    let router =
+        axum::Router::new().route("/library/parts/1/2/file.wav", axum::routing::get(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{addr}"), count)
+}
+
+/// Headless and 4x speed (the 40 s test file plays in ~10 s).
+fn fast_opts() -> Vec<(String, String)> {
+    let mut o = headless_opts();
+    o.push(("speed".into(), "4".into()));
+    o
+}
+
+fn stream_req(base: &str) -> PlayRequest {
+    let mut r = req(item(
+        "1",
+        &format!("{base}/library/parts/1/2/file.wav?download=0"),
+        40_000,
+        1,
+    ));
+    r.source = Source::Stream;
+    r.headers = Some(logic::http_header_fields("tok", "cid", "Plex Offline"));
+    r
+}
+
+/// The connection never recovers: reconnect attempts, then the real position is recorded
+/// (not "watched"), a "Connection lost at 0:0x" notice, and no autoplay.
+#[test]
+#[ignore]
+fn smoke_stream_connection_lost() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (base, count) = rt.block_on(mock_flaky_media(usize::MAX));
+    let rec = Arc::new(Recorder::default());
+    rec.next
+        .lock()
+        .unwrap()
+        .push(req(item("2", &lavfi(2), 2000, 2)));
+    let a = session::start(
+        &load_lib(),
+        &fast_opts(),
+        stream_req(&base),
+        rec.clone(),
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(a.wait(Duration::from_secs(60)), "session did not finish");
+    let calls = rec.calls();
+    println!(
+        "{calls:#?} media requests: {}",
+        count.load(Ordering::SeqCst)
+    );
+    let stops: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Stopped(_, p, _) => Some(*p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops.len(), 1, "one stop, after giving up: {stops:?}");
+    assert!(
+        (1500..=5000).contains(&stops[0]),
+        "real position, not the duration: {stops:?}"
+    );
+    assert!(calls
+        .iter()
+        .any(|c| matches!(c, Call::Notice(m) if m.contains("Connection lost at 0:0"))));
+    assert_eq!(
+        rec.next.lock().unwrap().len(),
+        1,
+        "no autoplay after a lost connection"
+    );
+    assert!(
+        count.load(Ordering::SeqCst) >= 3,
+        "reconnects were attempted"
+    );
+}
+
+/// The connection drops once and comes back: playback resumes from where it stopped and
+/// reaches the real end (counted as watched, autoplay proceeds).
+#[test]
+#[ignore]
+fn smoke_stream_reconnects() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (base, _count) = rt.block_on(mock_flaky_media(1));
+    let rec = Arc::new(Recorder::default());
+    rec.next
+        .lock()
+        .unwrap()
+        .push(req(item("2", &lavfi(1), 1000, 2)));
+    let a = session::start(
+        &load_lib(),
+        &fast_opts(),
+        stream_req(&base),
+        rec.clone(),
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(a.wait(Duration::from_secs(60)), "session did not finish");
+    let calls = rec.calls();
+    println!("{calls:#?}");
+    // While reconnecting, progress was saved at the drop point (~4 s); no stop for item 1 then.
+    assert!(calls
+        .iter()
+        .any(|c| matches!(c, Call::Progress(k, p, _, _) if k == "1" && (1500..=5000).contains(p))));
+    let stops1: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Stopped(k, p, d) if k == "1" => Some((*p, *d)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops1.len(), 1, "{stops1:?}");
+    assert!(
+        stops1[0].0 >= 39_000,
+        "reached the real end after reconnecting: {stops1:?}"
+    );
+    assert!(rec.next.lock().unwrap().is_empty(), "autoplay proceeded");
+    assert!(
+        !calls.iter().any(|c| matches!(c, Call::Notice(_))),
+        "{calls:?}"
+    );
 }

@@ -1,5 +1,6 @@
 //! `ServerConn`: Plex Media Server API (library browsing, metadata, downloads,
 //! timeline/scrobble, subtitles).
+use super::errors::{request_error, send_retry, with_retry};
 use super::json::{self, container, v_arr, v_i32, v_i64, v_str};
 use super::*;
 use anyhow::{anyhow, Result};
@@ -55,32 +56,62 @@ impl ServerConn {
         )
     }
 
-    async fn send(&self, rb: reqwest::RequestBuilder, what: String) -> Result<reqwest::Response> {
-        let resp = rb.send().await.map_err(|e| {
-            anyhow!(e.without_url()).context(format!("{what} on {} failed", self.server_name))
-        })?;
+    /// Send + status check. `retries`: extra attempts on stale pooled connections
+    /// (only for idempotent requests).
+    async fn send(
+        &self,
+        rb: reqwest::RequestBuilder,
+        what: String,
+        retries: u32,
+    ) -> Result<reqwest::Response> {
+        let resp = send_retry(rb, retries)
+            .await
+            .map_err(|e| request_error(e, &self.server_name, &what))?;
         super::check_status(resp, &what).await
     }
 
+    /// Idempotent GET returning the full body; the request and the body read are retried
+    /// together on stale-connection errors.
+    async fn get_body(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        timeout: Duration,
+    ) -> Result<bytes::Bytes> {
+        let bare = path.split('?').next().unwrap_or(path).to_string();
+        let what = format!("GET {bare}");
+        with_retry(2, || async {
+            let rb = self.req(Method::GET, path).query(query).timeout(timeout);
+            let resp = self.send(rb, what.clone(), 0).await?;
+            resp.bytes()
+                .await
+                .map_err(|e| request_error(e, &self.server_name, &what))
+        })
+        .await
+    }
+
     async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
-        let rb = self
-            .req(Method::GET, path)
-            .query(query)
-            .timeout(META_TIMEOUT);
-        let resp = self.send(rb, format!("GET {path}")).await?;
-        let bytes = resp.bytes().await?;
+        let bytes = self.get_body(path, query, META_TIMEOUT).await?;
         if bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&bytes).map_err(|e| anyhow!("invalid JSON from {path}: {e}"))
     }
 
-    async fn simple(&self, method: Method, path: &str, query: &[(&str, String)]) -> Result<()> {
+    async fn simple(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        retries: u32,
+    ) -> Result<()> {
         let rb = self
             .req(method.clone(), path)
             .query(query)
             .timeout(META_TIMEOUT);
-        self.send(rb, format!("{method} {path}")).await.map(|_| ())
+        self.send(rb, format!("{method} {path}"), retries)
+            .await
+            .map(|_| ())
     }
 
     /// Quick reachability check (`/identity`), verifying the machine identifier.
@@ -214,7 +245,33 @@ impl ServerConn {
 
     /// Watch state for many items (batched `/library/metadata/a,b,c`). Missing items are omitted.
     pub async fn watch_states(&self, rating_keys: &[String]) -> Result<Vec<RemoteWatch>> {
-        let mut out = Vec::with_capacity(rating_keys.len());
+        Ok(self
+            .metadata_batch(rating_keys)
+            .await?
+            .iter()
+            .filter_map(json::map_remote_watch)
+            .collect())
+    }
+
+    /// Browse entries for many items (batched), in the order of `rating_keys`.
+    /// Items that no longer exist are omitted.
+    pub async fn metadata_entries(&self, rating_keys: &[String]) -> Result<Vec<Entry>> {
+        let mut by_key: std::collections::HashMap<String, Entry> = self
+            .metadata_batch(rating_keys)
+            .await?
+            .iter()
+            .filter_map(|m| json::map_entry(&self.server_id, m))
+            .map(|e| (e.rating_key.clone(), e))
+            .collect();
+        Ok(rating_keys
+            .iter()
+            .filter_map(|k| by_key.remove(k.trim()))
+            .collect())
+    }
+
+    /// `Metadata` elements for many keys via `/library/metadata/a,b,c` (chunks of 50).
+    async fn metadata_batch(&self, rating_keys: &[String]) -> Result<Vec<Value>> {
+        let mut out: Vec<Value> = Vec::with_capacity(rating_keys.len());
         for chunk in rating_keys.chunks(50) {
             let keys: Vec<&str> = chunk
                 .iter()
@@ -231,11 +288,7 @@ impl ServerConn {
                 Err(e) if http_status(&e) == Some(404) && keys.len() > 1 => {
                     for k in keys {
                         match self.get_json(&format!("/library/metadata/{k}"), &[]).await {
-                            Ok(v) => out.extend(
-                                v_arr(container(&v), "Metadata")
-                                    .iter()
-                                    .filter_map(json::map_remote_watch),
-                            ),
+                            Ok(v) => out.extend(v_arr(container(&v), "Metadata").iter().cloned()),
                             Err(e) if http_status(&e) == Some(404) => {}
                             Err(e) => return Err(e),
                         }
@@ -245,11 +298,7 @@ impl ServerConn {
                 Err(e) if http_status(&e) == Some(404) => continue,
                 Err(e) => return Err(e),
             };
-            out.extend(
-                v_arr(container(&v), "Metadata")
-                    .iter()
-                    .filter_map(json::map_remote_watch),
-            );
+            out.extend(v_arr(container(&v), "Metadata").iter().cloned());
         }
         Ok(out)
     }
@@ -272,19 +321,12 @@ impl ServerConn {
             rb = rb.header("Range", format!("bytes={start}-"));
         }
         // No total timeout (huge files); the client's read timeout catches stalls.
-        self.send(rb, format!("GET {bare}")).await
+        self.send(rb, format!("GET {bare}"), 2).await
     }
 
     /// Download a small resource fully (thumbs, subtitle files).
     pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let rb = self.req(Method::GET, path).timeout(BYTES_TIMEOUT);
-        let bare = path.split('?').next().unwrap_or(path).to_string();
-        let resp = self.send(rb, format!("GET {bare}")).await?;
-        Ok(resp
-            .bytes()
-            .await
-            .map_err(|e| anyhow!(e.without_url()))?
-            .to_vec())
+        Ok(self.get_body(path, &[], BYTES_TIMEOUT).await?.to_vec())
     }
 
     /// Report playback progress (`/:/timeline`).
@@ -303,7 +345,7 @@ impl ServerConn {
             ("time", time_ms.max(0).to_string()),
             ("duration", duration_ms.max(0).to_string()),
         ];
-        self.simple(Method::GET, "/:/timeline", &q).await
+        self.simple(Method::GET, "/:/timeline", &q, 1).await
     }
 
     /// Set the resume point without playback session (`/:/progress`).
@@ -314,7 +356,7 @@ impl ServerConn {
             ("time", time_ms.max(0).to_string()),
             ("state", "stopped".to_string()),
         ];
-        self.simple(Method::GET, "/:/progress", &q).await
+        self.simple(Method::GET, "/:/progress", &q, 1).await
     }
 
     pub async fn scrobble(&self, rating_key: &str) -> Result<()> {
@@ -325,6 +367,8 @@ impl ServerConn {
                 ("identifier", LIBRARY_ID.into()),
                 ("key", rating_key.to_string()),
             ],
+            // Not idempotent (increments viewCount): never retried.
+            0,
         )
         .await
     }
@@ -337,6 +381,7 @@ impl ServerConn {
                 ("identifier", LIBRARY_ID.into()),
                 ("key", rating_key.to_string()),
             ],
+            1,
         )
         .await
     }
@@ -348,12 +393,15 @@ impl ServerConn {
         language: &str,
     ) -> Result<Vec<SubtitleCandidate>> {
         let path = format!("/library/metadata/{rating_key}/subtitles");
-        let rb = self
-            .req(Method::GET, &path)
-            .query(&[("language", language)])
-            .timeout(SUBTITLE_TIMEOUT);
-        let resp = self.send(rb, format!("GET {path}")).await?;
-        let v: Value = resp.json().await.map_err(|e| anyhow!(e.without_url()))?;
+        let body = self
+            .get_body(
+                &path,
+                &[("language", language.to_string())],
+                SUBTITLE_TIMEOUT,
+            )
+            .await?;
+        let v: Value =
+            serde_json::from_slice(&body).map_err(|e| anyhow!("invalid JSON from {path}: {e}"))?;
         let mut c: Vec<SubtitleCandidate> = v_arr(container(&v), "Stream")
             .iter()
             .filter(|s| v_i32(s.get("streamType")).map_or(true, |t| t == 3))
@@ -403,7 +451,7 @@ impl ServerConn {
             .req(Method::PUT, &path)
             .query(&q)
             .timeout(SUBTITLE_TIMEOUT);
-        self.send(rb, format!("PUT {path}")).await?;
+        self.send(rb, format!("PUT {path}"), 0).await?;
 
         // The server attaches the subtitle as a sidecar stream; it normally shows up at once.
         let lang = cand.language_code.as_deref().map(str::to_ascii_lowercase);

@@ -16,6 +16,12 @@ const EMIT_EVERY: Duration = Duration::from_secs(2);
 const WAIT_TIMEOUT_S: f64 = 0.25;
 /// Start working out the next episode this long before the end.
 const PREFETCH_BEFORE_END_S: f64 = 60.0;
+/// Reconnect attempts after a stream ends early (connection lost).
+const MAX_STREAM_RETRIES: u32 = 2;
+/// Pause before each reconnect attempt.
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Playing this far past the reconnect point counts as recovered (retry budget resets).
+const RETRY_RESET_S: f64 = 60.0;
 
 /// What to play.
 #[derive(Debug, Clone)]
@@ -33,6 +39,8 @@ pub struct PlayRequest {
     pub sub_prefs: Vec<String>,
     /// OSD message to show once loaded (e.g. "Next: S01E03 - ...").
     pub osd: Option<String>,
+    /// Fraction of the duration after which an early end-of-file still counts as finished.
+    pub watched_threshold: f64,
 }
 
 /// Where the session sends its observations.
@@ -165,6 +173,9 @@ struct Current {
     dur_s: f64,
     paused: bool,
     prefetched: bool,
+    /// Reconnect attempts so far for this item, and the position the last one resumed from.
+    retries: u32,
+    retry_from_s: f64,
 }
 
 impl Current {
@@ -179,13 +190,18 @@ impl Current {
             dur_s,
             paused: false,
             prefetched: false,
+            retries: 0,
+            retry_from_s: 0.0,
         }
     }
     fn pos_ms(&self) -> i64 {
         (self.pos_s * 1000.0).round().max(0.0) as i64
     }
+    /// Duration: the larger of mpv's and Plex's. A truncated file or a dropped stream can make
+    /// mpv report a shortened duration, which would make a partial view look complete.
     fn dur_ms(&self) -> i64 {
-        (self.dur_s * 1000.0).round().max(0.0) as i64
+        let mpv = (self.dur_s * 1000.0).round().max(0.0) as i64;
+        mpv.max(self.req.item.duration_ms.unwrap_or(0))
     }
 }
 
@@ -379,50 +395,160 @@ impl Session {
             return;
         };
         let r = c.req.item.item_ref();
-        if c.loaded && c.pos_known {
-            let pos = if reason == EndReason::Eof && c.dur_ms() > 0 {
-                c.dur_ms()
-            } else {
-                c.pos_ms()
-            };
-            self.rep.stopped(&r, pos, c.dur_ms());
-        } else if reason == EndReason::Error {
-            let msg = format!(
-                "Could not play {}: {}",
-                c.req.item.display_name(),
-                error.unwrap_or_else(|| "unknown error".into())
-            );
-            tracing::warn!("player: {msg}");
-            self.rep.notice("error", msg);
+        let name = c.req.item.display_name();
+        let is_stream = c.req.source == Source::Stream;
+        // Recovered since the last reconnect? Then a new drop gets a fresh retry budget.
+        let retries = if c.pos_s - c.retry_from_s > RETRY_RESET_S {
+            0
+        } else {
+            c.retries
+        };
+
+        if !c.loaded || !c.pos_known {
+            // Nothing played (load failed). A failed reconnect retries; otherwise report.
+            if retries > 0 && !self.quitting {
+                let pos_ms = c.req.start_ms;
+                if retries < MAX_STREAM_RETRIES && self.retry_stream(&c, retries, pos_ms) {
+                    return;
+                }
+                self.rep.stopped(&r, pos_ms, c.dur_ms());
+                self.connection_lost(&name, pos_ms);
+            } else if reason == EndReason::Error {
+                let msg = format!(
+                    "Could not play {name}: {}",
+                    error.unwrap_or_else(|| "unknown error".into())
+                );
+                tracing::warn!("player: {msg}");
+                self.rep.notice("error", msg);
+            }
+            if !self.quitting {
+                self.quit();
+            }
+            return;
         }
-        if reason == EndReason::Eof && !self.quitting {
-            if let Some(mut next) = self.rep.next(&c.req) {
-                if next.osd.is_none() {
-                    next.osd = Some(format!("Next: {}", logic::short_episode_name(&next.item)));
+
+        let pos = c.pos_ms();
+        let expected = c.dur_ms();
+        let ended_early = matches!(reason, EndReason::Eof | EndReason::Error)
+            && !self.quitting
+            && !logic::reached_real_end(pos, expected, c.req.watched_threshold);
+
+        if reason == EndReason::Eof && !ended_early {
+            // Real end: report the full duration so it counts as watched, then autoplay.
+            let dur = c.dur_ms();
+            self.rep
+                .stopped(&r, if dur > 0 { dur.max(pos) } else { pos }, dur);
+            if !self.quitting && self.autoplay(&c.req) {
+                return;
+            }
+        } else if ended_early && is_stream {
+            tracing::warn!(
+                "player: stream of {name} ended early at {} of {} ({reason:?} {error:?})",
+                logic::clock(pos),
+                logic::clock(expected)
+            );
+            if retries < MAX_STREAM_RETRIES {
+                // Keep the resume point current while reconnecting (not a stop).
+                self.rep.progress(&r, pos, c.dur_ms(), false);
+                if self.retry_stream(&c, retries, pos) {
+                    return;
                 }
-                match load(&self.mpv, &next) {
-                    Ok(()) => {
-                        tracing::info!("player: autoplay {}", next.item.display_name());
-                        {
-                            let mut st = self.status.lock().unwrap();
-                            st.playing = Some(next.item.item_ref());
-                            st.source = Some(next.source.as_str().into());
-                            st.title = Some(next.item.display_name());
-                            st.position_ms = next.start_ms;
-                            st.duration_ms = next.item.duration_ms.unwrap_or(0);
-                            st.paused = false;
-                        }
-                        self.cur = Some(Current::new(next));
-                        self.last_report = Instant::now();
-                        self.emit();
-                        return;
-                    }
-                    Err(e) => self.rep.notice("error", format!("Autoplay failed: {e:#}")),
-                }
+            }
+            self.rep.stopped(&r, pos, c.dur_ms());
+            self.connection_lost(&name, pos);
+        } else {
+            self.rep.stopped(&r, pos, c.dur_ms());
+            if ended_early {
+                let msg = format!(
+                    "Playback of {name} ended early at {} of {}: the file may be incomplete \
+                     or damaged.",
+                    logic::clock(pos),
+                    logic::clock(expected)
+                );
+                tracing::warn!("player: {msg} ({reason:?} {error:?})");
+                self.rep.notice("warning", msg);
             }
         }
         if !self.quitting {
             self.quit();
+        }
+    }
+
+    /// Reload the stream from `pos_ms` after a drop. False if the load couldn't be issued.
+    fn retry_stream(&mut self, c: &Current, retries: u32, pos_ms: i64) -> bool {
+        if self.rep.shutting_down() {
+            return false;
+        }
+        std::thread::sleep(RETRY_DELAY);
+        let mut req = c.req.clone();
+        req.start_ms = pos_ms;
+        req.osd = Some(format!(
+            "Connection lost at {} \u{2014} reconnecting\u{2026}",
+            logic::clock(pos_ms)
+        ));
+        tracing::info!(
+            "player: reconnecting {} at {} (attempt {})",
+            req.item.display_name(),
+            logic::clock(pos_ms),
+            retries + 1
+        );
+        match load(&self.mpv, &req) {
+            Ok(()) => {
+                let mut cur = Current::new(req);
+                cur.retries = retries + 1;
+                cur.retry_from_s = pos_ms as f64 / 1000.0;
+                cur.prefetched = c.prefetched;
+                self.cur = Some(cur);
+                self.last_report = Instant::now();
+                self.emit();
+                true
+            }
+            Err(e) => {
+                tracing::warn!("player: reconnect failed: {e:#}");
+                false
+            }
+        }
+    }
+
+    fn connection_lost(&mut self, name: &str, pos_ms: i64) {
+        let msg = format!(
+            "Connection lost at {} while streaming {name}. Your position was saved.",
+            logic::clock(pos_ms)
+        );
+        tracing::warn!("player: {msg}");
+        let _ = self.mpv.command(&["show-text", &msg, "5000"]);
+        self.rep.notice("warning", msg);
+    }
+
+    /// Start the next episode if there is one. True if something is now loading.
+    fn autoplay(&mut self, finished: &PlayRequest) -> bool {
+        let Some(mut next) = self.rep.next(finished) else {
+            return false;
+        };
+        if next.osd.is_none() {
+            next.osd = Some(format!("Next: {}", logic::short_episode_name(&next.item)));
+        }
+        match load(&self.mpv, &next) {
+            Ok(()) => {
+                tracing::info!("player: autoplay {}", next.item.display_name());
+                {
+                    let mut st = self.status.lock().unwrap();
+                    st.playing = Some(next.item.item_ref());
+                    st.source = Some(next.source.as_str().into());
+                    st.title = Some(next.item.display_name());
+                    st.position_ms = next.start_ms;
+                    st.duration_ms = next.item.duration_ms.unwrap_or(0);
+                    st.paused = false;
+                }
+                self.cur = Some(Current::new(next));
+                self.last_report = Instant::now();
+                self.emit();
+                true
+            }
+            Err(e) => {
+                self.rep.notice("error", format!("Autoplay failed: {e:#}"));
+                false
+            }
         }
     }
 

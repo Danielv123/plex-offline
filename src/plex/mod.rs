@@ -15,14 +15,22 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod errors;
 mod extra;
 pub mod json;
 #[cfg(test)]
 mod live_tests;
 mod server;
 mod ui_meta;
+mod watchlist;
 
-use json::{v_arr, v_bool, v_i32, v_i64, v_str};
+#[allow(unused_imports)] // API for other modules
+pub use errors::{
+    is_stale_connection_error, user_message, FriendlyError, RequestError, UnreachableError,
+};
+use errors::{request_error, send_retry};
+
+use json::{v_arr, v_bool, v_i64, v_str};
 
 /// Product name sent in X-Plex-Product.
 pub const PRODUCT: &str = "Plex Offline";
@@ -48,8 +56,9 @@ pub struct Plex {
     pub client_id: String,
     pub http: reqwest::Client,
     conns: Mutex<HashMap<String, (ServerConn, Instant)>>,
-    fails: Mutex<HashMap<String, (Instant, String)>>,
+    fails: Mutex<HashMap<String, (Instant, UnreachableError)>>,
     connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    watchlist_cache: watchlist::SharedWatchlistCache,
 }
 
 /// A connected handle to one server (base URL chosen by probing). Cheap to clone.
@@ -208,7 +217,7 @@ pub fn is_network_error(e: &anyhow::Error) -> bool {
         if let Some(r) = c.downcast_ref::<reqwest::Error>() {
             return r.is_connect() || r.is_timeout() || r.is_request() || r.is_body();
         }
-        c.downcast_ref::<std::io::Error>().is_some() || c.to_string().contains("unreachable")
+        c.is::<std::io::Error>() || c.is::<UnreachableError>()
     })
 }
 
@@ -276,6 +285,30 @@ fn error_message(body: &str) -> Option<String> {
     Some(t.chars().take(200).collect())
 }
 
+/// Friendly sign-in errors on top of the `HttpStatusError` (kept for programmatic checks).
+fn sign_in_error(e: anyhow::Error, had_otp: bool) -> anyhow::Error {
+    let Some(h) = e.downcast_ref::<HttpStatusError>() else {
+        return e;
+    };
+    let msg = h.message.clone().unwrap_or_default().to_ascii_lowercase();
+    let friendly = match h.status {
+        _ if msg.contains("verification code")
+            || msg.contains("two-factor")
+            || msg.contains("2fa") =>
+        {
+            if had_otp {
+                "Wrong two-factor code — try the current 6-digit code"
+            } else {
+                "This account uses two-factor authentication — enter the 6-digit code"
+            }
+        }
+        401 | 422 => "Wrong email/username or password",
+        429 => "Too many sign-in attempts — wait a minute and try again",
+        _ => return e,
+    };
+    e.context(FriendlyError(friendly.to_string()))
+}
+
 fn map_account(v: &Value) -> Account {
     Account {
         username: v_str(v.get("username"))
@@ -321,6 +354,7 @@ impl Plex {
             conns: Mutex::new(HashMap::new()),
             fails: Mutex::new(HashMap::new()),
             connect_locks: Mutex::new(HashMap::new()),
+            watchlist_cache: Default::default(),
         })
     }
 
@@ -358,13 +392,14 @@ impl Plex {
                 &format!("{PLEX_TV}/api/v2/users/signin"),
                 None,
             )
-            .form(&form)
-            .send()
+            .form(&form);
+        let resp = send_retry(resp, 0)
             .await
-            .context("Plex sign-in request failed")?;
-        // Error reads e.g. "HTTP 401 for Plex sign-in: User could not be authenticated"
-        // (2FA accounts without code: "Please enter the verification code").
-        let resp = check_status(resp, "Plex sign-in").await?;
+            .map_err(|e| request_error(e, "plex.tv", "Plex sign-in"))?;
+        let has_otp = form.iter().any(|(k, _)| *k == "verificationCode");
+        let resp = check_status(resp, "Plex sign-in")
+            .await
+            .map_err(|e| sign_in_error(e, has_otp))?;
         let v: Value = resp.json().await.context("invalid sign-in response")?;
         let token = v_str(v.get("authToken"))
             .ok_or_else(|| anyhow!("sign-in response contained no token"))?;
@@ -375,15 +410,14 @@ impl Plex {
 
     /// Start a plex.tv/link PIN flow.
     pub async fn pin_start(&self) -> Result<Pin> {
-        let resp = self
-            .tv(
-                reqwest::Method::POST,
-                &format!("{PLEX_TV}/api/v2/pins?strong=true"),
-                None,
-            )
-            .send()
+        let resp = self.tv(
+            reqwest::Method::POST,
+            &format!("{PLEX_TV}/api/v2/pins?strong=true"),
+            None,
+        );
+        let resp = send_retry(resp, 0)
             .await
-            .context("PIN request failed")?;
+            .map_err(|e| request_error(e, "plex.tv", "PIN create"))?;
         let v: Value = check_status(resp, "plex.tv PIN create")
             .await?
             .json()
@@ -406,15 +440,14 @@ impl Plex {
 
     /// Poll a PIN; on success stores the token and returns the account.
     pub async fn pin_check(&self, id: i64) -> Result<Option<Account>> {
-        let resp = self
-            .tv(
-                reqwest::Method::GET,
-                &format!("{PLEX_TV}/api/v2/pins/{id}"),
-                None,
-            )
-            .send()
+        let resp = self.tv(
+            reqwest::Method::GET,
+            &format!("{PLEX_TV}/api/v2/pins/{id}"),
+            None,
+        );
+        let resp = send_retry(resp, 2)
             .await
-            .context("PIN check failed")?;
+            .map_err(|e| request_error(e, "plex.tv", "PIN check"))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             bail!("PIN expired or unknown; start again");
         }
@@ -440,15 +473,14 @@ impl Plex {
         let Some(token) = self.db.account_token()?.filter(|t| !t.is_empty()) else {
             return Ok(None);
         };
-        let resp = self
-            .tv(
-                reqwest::Method::GET,
-                &format!("{PLEX_TV}/api/v2/user"),
-                Some(&token),
-            )
-            .send()
+        let resp = self.tv(
+            reqwest::Method::GET,
+            &format!("{PLEX_TV}/api/v2/user"),
+            Some(&token),
+        );
+        let resp = send_retry(resp, 2)
             .await
-            .context("plex.tv account request failed")?;
+            .map_err(|e| request_error(e, "plex.tv", "GET user"))?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Ok(None);
         }
@@ -464,6 +496,7 @@ impl Plex {
     fn reset_caches(&self) {
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.fails.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.clear_watchlist_cache();
     }
 
     // ----- servers -----
@@ -471,11 +504,7 @@ impl Plex {
     pub async fn refresh_servers(&self) -> Result<Vec<ServerInfo>> {
         let token = self.account_token()?;
         let url = format!("{PLEX_TV}/api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=0");
-        let resp = match self
-            .tv(reqwest::Method::GET, &url, Some(&token))
-            .send()
-            .await
-        {
+        let resp = match send_retry(self.tv(reqwest::Method::GET, &url, Some(&token)), 2).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("plex.tv unreachable, using stored server list: {e}");
@@ -529,14 +558,14 @@ impl Plex {
         if let Some(c) = self.cached(server_id) {
             return Ok(c);
         }
-        if let Some((at, msg)) = self
+        if let Some((at, err)) = self
             .fails
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(server_id)
         {
             if at.elapsed() < FAIL_TTL {
-                bail!("{msg}");
+                return Err(err.clone().into());
             }
         }
         let res = self.connect_uncached(server_id).await;
@@ -555,10 +584,12 @@ impl Plex {
                 }
             }
             Err(e) => {
-                self.fails
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(server_id.to_string(), (Instant::now(), format!("{e:#}")));
+                if let Some(u) = e.downcast_ref::<UnreachableError>() {
+                    self.fails
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(server_id.to_string(), (Instant::now(), u.clone()));
+                }
             }
         }
         res
@@ -624,10 +655,11 @@ impl Plex {
             }
         }
         if cands.is_empty() {
-            bail!(
-                "server {} unreachable (no other connections known)",
-                info.name
-            );
+            return Err(UnreachableError {
+                server: info.name.clone(),
+                details: "no other connections known".into(),
+            }
+            .into());
         }
         let mut pending = [0usize; 3];
         let mut futs = FuturesUnordered::new();
@@ -672,7 +704,11 @@ impl Plex {
                 tracing::info!("connected to {} via {}", info.name, conn.base_url);
                 Ok(conn)
             }
-            None => bail!("server {} unreachable ({})", info.name, errors.join("; ")),
+            None => Err(UnreachableError {
+                server: info.name.clone(),
+                details: errors.join("; "),
+            }
+            .into()),
         }
     }
 
@@ -686,71 +722,6 @@ impl Plex {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(server_id);
-    }
-
-    /// Items on the user's plex.tv Watchlist, resolved to items on the given server.
-    /// Items not available on the server are skipped. Order follows the watchlist.
-    pub async fn watchlist(&self, conn: &ServerConn) -> Result<Vec<Entry>> {
-        let token = self.account_token()?;
-        let mut raw: Vec<Value> = Vec::new();
-        let page = 100usize;
-        loop {
-            let url = format!(
-                "{DISCOVER}/library/sections/watchlist/all?X-Plex-Container-Start={}&X-Plex-Container-Size={page}",
-                raw.len()
-            );
-            let resp = self
-                .tv(reqwest::Method::GET, &url, Some(&token))
-                .send()
-                .await
-                .context("watchlist request failed")?;
-            let v: Value = check_status(resp, "plex.tv watchlist")
-                .await?
-                .json()
-                .await?;
-            let c = json::container(&v);
-            let items = v_arr(c, "Metadata");
-            let n = items.len();
-            raw.extend(items.iter().cloned());
-            let total = v_i64(c.get("totalSize")).map(|t| t as usize);
-            if n < page || total.is_some_and(|t| raw.len() >= t) || raw.len() > 5000 {
-                break;
-            }
-        }
-        // Owned tuples first: closures over borrowed `&Value` make the future non-Send.
-        let wanted: Vec<(Option<String>, String, String, Option<i32>)> = raw
-            .iter()
-            .map(|m| {
-                (
-                    v_str(m.get("guid")),
-                    v_str(m.get("type")).unwrap_or_default(),
-                    v_str(m.get("title")).unwrap_or_default(),
-                    v_i32(m.get("year")),
-                )
-            })
-            .collect();
-        drop(raw);
-        let resolved: Vec<Option<Entry>> = futures::stream::iter(wanted.into_iter().map(
-            |(guid, kind, title, year)| async move {
-                match conn.resolve(guid.as_deref(), &kind, &title, year).await {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::debug!("watchlist: could not resolve '{title}': {e:#}");
-                        None
-                    }
-                }
-            },
-        ))
-        .buffered(6)
-        .collect()
-        .await;
-        let mut out: Vec<Entry> = Vec::new();
-        for e in resolved.into_iter().flatten() {
-            if !out.iter().any(|x| x.rating_key == e.rating_key) {
-                out.push(e);
-            }
-        }
-        Ok(out)
     }
 }
 

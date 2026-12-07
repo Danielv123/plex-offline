@@ -108,7 +108,7 @@ pub(super) async fn run_segmented(
             return Err(TransferError::Retry("remote file keeps changing".into()));
         }
         let part_len = file_len(&job.part_path).await?;
-        let mut offset = resume_offset(part_len, hint.take(), cfg.sync_bytes);
+        let mut offset = resume_offset(part_len, hint.take(), cfg.resume_window());
         if offset > total {
             obs.restarted("partial file larger than remote file");
             offset = 0;
@@ -118,7 +118,7 @@ pub(super) async fn run_segmented(
             }
             return finalize(job, total).await;
         }
-        check_space(&dir, cfg.min_free_bytes, total - offset)?;
+        check_space(&dir, cfg.min_free_bytes, total - offset).await?;
 
         let file = tokio::fs::OpenOptions::new()
             .create(true)
@@ -226,6 +226,15 @@ async fn write_loop(
             done += b.len() as u64;
             since_sync += b.len() as u64;
             lock(&sh.st).write_pos = done;
+            // Bound unsynced data to ~sync_bytes + one piece even when many pieces are ready.
+            if since_sync >= sh.cfg.sync_bytes {
+                if let Err(e) = sync(w).await {
+                    return Err(Fatal::Err(e));
+                }
+                sh.obs.checkpoint(done, total);
+                since_sync = 0;
+                last_sync = Instant::now();
+            }
         }
         if since_sync > 0
             && (since_sync >= sh.cfg.sync_bytes || last_sync.elapsed() >= sh.cfg.sync_interval)
@@ -242,7 +251,9 @@ async fn write_loop(
                     .unwrap_or(Path::new(".")),
                 sh.cfg.min_free_bytes,
                 0,
-            ) {
+            )
+            .await
+            {
                 fail!(Fatal::Err(e));
             }
         }
@@ -255,7 +266,8 @@ async fn write_loop(
             } else {
                 speed * 0.6 + inst * 0.4
             };
-            sh.obs.progress(done, total, speed as u64);
+            sh.obs
+                .progress(done, received_upto(sh, done), total, speed as u64);
             last_progress = Instant::now();
             last_recv = recv;
             if let Some(m) = guard.check(recv) {
@@ -267,7 +279,8 @@ async fn write_loop(
                 return Err(Fatal::Err(e));
             }
             sh.obs.checkpoint(done, total);
-            sh.obs.progress(done, total, speed as u64);
+            sh.obs
+                .progress(done, received_upto(sh, done), total, speed as u64);
             return Ok(());
         }
         let fatal = lock(&sh.st).fatal.take();
@@ -281,6 +294,13 @@ async fn write_loop(
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     }
+}
+
+/// Bytes fetched so far (written + buffered + partial), as an absolute file offset.
+fn received_upto(sh: &Shared<'_>, done: u64) -> u64 {
+    (sh.start_offset + sh.received.load(Ordering::Relaxed))
+        .max(done)
+        .min(sh.total)
 }
 
 enum Pick {

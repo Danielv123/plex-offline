@@ -62,11 +62,18 @@ fn same_watch(a: &WatchState, b: &WatchState) -> bool {
 }
 
 /// Merge the local state (if any) of an item on `server_id` with what Plex reports.
+///
+/// `unwatch_intent`: the user explicitly marked the item unwatched locally and that has not
+/// been pushed yet. Only then may the local side lower Plex's watched flag / view count.
+/// A local `watched == false` from mere playback progress is *not* an intent: it is usually just
+/// stale (e.g. the item was watched on another device while we were offline), so when the
+/// remote is watched the winning local state keeps `watched` and the larger view count.
 pub fn merge(
     server_id: &str,
     local: Option<&WatchState>,
     remote: &RemoteWatch,
     now: Millis,
+    unwatch_intent: bool,
 ) -> Decision {
     let adopted = from_remote(server_id, remote, now);
     let Some(local) = local else {
@@ -81,12 +88,17 @@ pub fn merge(
     }
     let remote_lva = remote.last_viewed_at.map(ts_to_ms);
     let remote_newer = matches!(remote_lva, Some(r) if r > local.local_updated_at);
+    let mut ws = local.clone();
     if !remote_newer {
-        return Decision::Push(local.clone());
+        if remote.view_count > 0 && !(unwatch_intent && !local.watched) {
+            // Never lower the remote watched flag / view count without an explicit unwatch.
+            ws.watched = true;
+            ws.view_count = ws.view_count.max(remote.view_count);
+        }
+        return Decision::Push(ws);
     }
     if local.watched && local.view_count > remote.view_count {
         // Keep the unpushed offline view, take the newer remote resume point.
-        let mut ws = local.clone();
         ws.view_offset_ms = remote.view_offset_ms.max(0);
         ws.last_viewed_at = match (local.last_viewed_at, remote_lva) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -98,23 +110,44 @@ pub fn merge(
     Decision::Adopt(adopted)
 }
 
-/// The state to use for planning: the local view merged with the remote one, without
-/// touching the database (offline-watched episodes advance windows immediately).
+/// Display helper (used outside sync) without access to the persisted unwatch intent: a dirty,
+/// unwatched local state with no resume point is what an explicit "mark unwatched" produces,
+/// so it is treated as one. Sync itself uses [`effective_with_intent`].
 pub fn effective(
     server_id: &str,
     local: Option<&WatchState>,
     remote: Option<&RemoteWatch>,
     now: Millis,
 ) -> Option<WatchState> {
+    let intent = local.is_some_and(|l| l.dirty && !l.watched && l.view_offset_ms == 0);
+    effective_with_intent(server_id, local, remote, now, intent)
+}
+
+/// The state to use for planning: the local view merged with the remote one, without
+/// touching the database (offline-watched episodes advance windows immediately).
+pub fn effective_with_intent(
+    server_id: &str,
+    local: Option<&WatchState>,
+    remote: Option<&RemoteWatch>,
+    now: Millis,
+    unwatch_intent: bool,
+) -> Option<WatchState> {
     match (local, remote) {
         (None, None) => None,
         (Some(l), None) => Some(l.clone()),
-        (l, Some(r)) => Some(match merge(server_id, l, r, now) {
+        (l, Some(r)) => Some(match merge(server_id, l, r, now, unwatch_intent) {
             Decision::Unchanged => l.cloned().unwrap_or_else(|| from_remote(server_id, r, now)),
             Decision::Adopt(ws) | Decision::Push(ws) => ws,
         }),
     }
 }
+
+/// Plex ignores `/:/progress` (and timeline) offsets below about 60 s (verified live: 11 s and
+/// 45 s ignored, 90 s stored). Smaller local offsets are not pushed: the push still counts as
+/// done (dirty cleared), and the next pull adopts whatever Plex has, once, so there is no
+/// re-push loop and no flapping. A < 60 s resume point is therefore not synced (same as Plex
+/// clients).
+pub const PLEX_MIN_PROGRESS_MS: i64 = 60_000;
 
 /// What has to be sent to Plex to make it match a winning local state.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -126,7 +159,19 @@ pub struct PushPlan {
 }
 
 /// Decide the Plex calls for a winning local state given the current remote state.
-pub fn push_plan(local: &WatchState, remote: Option<&RemoteWatch>) -> PushPlan {
+///
+/// - `unscrobble` only for an explicit user "mark unwatched" (`unwatch_intent`); it is the only
+///   call that lowers Plex's view count. Plex's unscrobble also clears the resume point and
+///   lastViewedAt, so a local resume point is set again afterwards (caller order: unscrobble,
+///   scrobble, progress).
+/// - `scrobble` only for a view the remote does not show yet; never lowers the count.
+/// - progress only when >= [`PLEX_MIN_PROGRESS_MS`] and different from the remote (or after an
+///   unscrobble/scrobble reset it). Plex keeps a viewOffset on watched items (rewatch).
+pub fn push_plan(
+    local: &WatchState,
+    remote: Option<&RemoteWatch>,
+    unwatch_intent: bool,
+) -> PushPlan {
     let (r_count, r_offset, r_lva) = match remote {
         Some(r) => (
             r.view_count,
@@ -142,17 +187,13 @@ pub fn push_plan(local: &WatchState, remote: Option<&RemoteWatch>) -> PushPlan {
         // Scrobble unless the remote already shows this (or a newer) view.
         p.scrobble = !remote_watched
             || (local.view_count > r_count && r_lva.map_or(true, |r| r < local_view_at));
-        if local.view_offset_ms > 0 && (p.scrobble || local.view_offset_ms != r_offset) {
-            p.progress_ms = Some(local.view_offset_ms);
-        }
-    } else {
-        // Plex /:/unscrobble clears viewCount, the resume point and lastViewedAt. It is used
-        // for "unwatched" and to clear a remote resume point; a local resume point is then
-        // set again afterwards (the caller runs unscrobble before progress).
-        p.unscrobble = remote_watched || (local.view_offset_ms == 0 && r_offset > 0);
-        if local.view_offset_ms > 0 && (p.unscrobble || local.view_offset_ms != r_offset) {
-            p.progress_ms = Some(local.view_offset_ms);
-        }
+    } else if unwatch_intent {
+        p.unscrobble = remote_watched || r_offset > 0;
+    }
+    let reset = p.scrobble || p.unscrobble;
+    let off = local.view_offset_ms;
+    if off >= PLEX_MIN_PROGRESS_MS && (reset || off != r_offset) {
+        p.progress_ms = Some(off);
     }
     p
 }
@@ -200,7 +241,7 @@ mod tests {
 
     #[test]
     fn no_local_adopts_remote() {
-        let d = merge(S, None, &remote(5000, 1, Some(1_700_000_000)), 42);
+        let d = merge(S, None, &remote(5000, 1, Some(1_700_000_000)), 42, false);
         match d {
             Decision::Adopt(ws) => {
                 assert!(ws.watched);
@@ -217,7 +258,13 @@ mod tests {
     fn clean_local_equal_is_unchanged() {
         let l = local(5000, false, 0, Some(1_700_000_000_000), 1, false);
         assert_eq!(
-            merge(S, Some(&l), &remote(5000, 0, Some(1_700_000_000)), 99),
+            merge(
+                S,
+                Some(&l),
+                &remote(5000, 0, Some(1_700_000_000)),
+                99,
+                false
+            ),
             Decision::Unchanged
         );
     }
@@ -225,7 +272,13 @@ mod tests {
     #[test]
     fn clean_local_adopts_remote_progress_without_lva_change() {
         let l = local(5000, false, 0, Some(1_700_000_000_000), 1, false);
-        match merge(S, Some(&l), &remote(9000, 0, Some(1_700_000_000)), 99) {
+        match merge(
+            S,
+            Some(&l),
+            &remote(9000, 0, Some(1_700_000_000)),
+            99,
+            false,
+        ) {
             Decision::Adopt(ws) => assert_eq!(ws.view_offset_ms, 9000),
             other => panic!("{other:?}"),
         }
@@ -234,7 +287,7 @@ mod tests {
     #[test]
     fn clean_local_adopts_remote_unwatch() {
         let l = local(0, true, 2, Some(1_700_000_000_000), 1, false);
-        match merge(S, Some(&l), &remote(0, 0, Some(1_700_000_000)), 99) {
+        match merge(S, Some(&l), &remote(0, 0, Some(1_700_000_000)), 99, false) {
             Decision::Adopt(ws) => {
                 assert!(!ws.watched);
                 assert_eq!(ws.view_count, 0)
@@ -255,7 +308,13 @@ mod tests {
             true,
         );
         assert_eq!(
-            merge(S, Some(&l), &remote(30_000, 0, Some(1_700_000_000)), 0),
+            merge(
+                S,
+                Some(&l),
+                &remote(30_000, 0, Some(1_700_000_000)),
+                0,
+                false
+            ),
             Decision::Push(l)
         );
     }
@@ -264,7 +323,7 @@ mod tests {
     fn dirty_local_wins_against_remote_without_lva() {
         let l = local(0, true, 1, Some(5), 5, true);
         assert_eq!(
-            merge(S, Some(&l), &remote(0, 0, None), 0),
+            merge(S, Some(&l), &remote(0, 0, None), 0, false),
             Decision::Push(l)
         );
     }
@@ -281,7 +340,7 @@ mod tests {
             true,
         );
         assert!(matches!(
-            merge(S, Some(&l), &remote(1, 0, Some(1_700_000_000)), 0),
+            merge(S, Some(&l), &remote(1, 0, Some(1_700_000_000)), 0, false),
             Decision::Push(_)
         ));
     }
@@ -298,7 +357,13 @@ mod tests {
         );
         // Remote offset changed but lastViewedAt is older than our change.
         assert!(matches!(
-            merge(S, Some(&l), &remote(500_000, 0, Some(1_700_000_050)), 0),
+            merge(
+                S,
+                Some(&l),
+                &remote(500_000, 0, Some(1_700_000_050)),
+                0,
+                false
+            ),
             Decision::Push(_)
         ));
     }
@@ -307,7 +372,7 @@ mod tests {
     fn newer_remote_view_beats_dirty_local_no_double_count() {
         // Local watched offline (count 1 -> 2) but remote later counted a newer view too (count 2).
         let l = local(0, true, 2, Some(1_700_000_000_000), 1_700_000_000_000, true);
-        match merge(S, Some(&l), &remote(0, 2, Some(1_700_000_500)), 7) {
+        match merge(S, Some(&l), &remote(0, 2, Some(1_700_000_500)), 7, false) {
             Decision::Adopt(ws) => {
                 assert_eq!(ws.view_count, 2);
                 assert!(!ws.dirty);
@@ -319,7 +384,13 @@ mod tests {
     #[test]
     fn newer_remote_unwatch_beats_older_local_progress() {
         let l = local(10_000, false, 0, None, 1_700_000_000_000, true);
-        match merge(S, Some(&l), &remote(70_000, 0, Some(1_700_000_900)), 7) {
+        match merge(
+            S,
+            Some(&l),
+            &remote(70_000, 0, Some(1_700_000_900)),
+            7,
+            false,
+        ) {
             Decision::Adopt(ws) => assert_eq!(ws.view_offset_ms, 70_000),
             other => panic!("{other:?}"),
         }
@@ -329,7 +400,7 @@ mod tests {
     fn offline_view_kept_when_remote_newer_but_lacks_it() {
         // Watched offline at t=1000s; someone else started it on TV at t=2000s (5 min in).
         let l = local(0, true, 1, Some(1_000_000), 1_000_000, true);
-        match merge(S, Some(&l), &remote(300_000, 0, Some(2000)), 7) {
+        match merge(S, Some(&l), &remote(300_000, 0, Some(2000)), 7, false) {
             Decision::Push(ws) => {
                 assert!(ws.watched);
                 assert_eq!(ws.view_count, 1);
@@ -344,76 +415,153 @@ mod tests {
     #[test]
     fn effective_prefers_dirty_local() {
         let l = local(0, true, 1, Some(1_700_000_100_000), 1_700_000_100_000, true);
-        let e = effective(S, Some(&l), Some(&remote(0, 0, Some(1_700_000_000))), 0).unwrap();
+        let e = effective_with_intent(
+            S,
+            Some(&l),
+            Some(&remote(0, 0, Some(1_700_000_000))),
+            0,
+            false,
+        )
+        .unwrap();
         assert!(e.watched);
-        let e = effective(S, None, Some(&remote(0, 1, Some(1_700_000_000))), 0).unwrap();
+        let e = effective_with_intent(S, None, Some(&remote(0, 1, Some(1_700_000_000))), 0, false)
+            .unwrap();
         assert!(e.watched);
+    }
+
+    fn plan(scrobble: bool, unscrobble: bool, progress_ms: Option<i64>) -> PushPlan {
+        PushPlan {
+            scrobble,
+            unscrobble,
+            progress_ms,
+        }
     }
 
     #[test]
     fn push_plan_scrobbles_new_view() {
         let l = local(0, true, 1, Some(1_700_000_100_000), 1_700_000_100_000, true);
-        let p = push_plan(&l, Some(&remote(30_000, 0, Some(1_700_000_000))));
-        assert_eq!(
-            p,
-            PushPlan {
-                scrobble: true,
-                unscrobble: false,
-                progress_ms: None
-            }
-        );
+        let p = push_plan(&l, Some(&remote(30_000, 0, Some(1_700_000_000))), false);
+        assert_eq!(p, plan(true, false, None));
     }
 
     #[test]
     fn push_plan_no_double_scrobble() {
         let l = local(0, true, 1, Some(1_700_000_000_000), 1_700_000_000_000, true);
-        let p = push_plan(&l, Some(&remote(0, 1, Some(1_700_000_200))));
-        assert!(!p.scrobble);
+        assert!(!push_plan(&l, Some(&remote(0, 1, Some(1_700_000_200))), false).scrobble);
     }
 
     #[test]
     fn push_plan_rewatch_counts_again() {
         let l = local(0, true, 2, Some(1_700_000_900_000), 1_700_000_900_000, true);
-        assert!(push_plan(&l, Some(&remote(0, 1, Some(1_700_000_000)))).scrobble);
+        assert!(push_plan(&l, Some(&remote(0, 1, Some(1_700_000_000))), false).scrobble);
+    }
+
+    /// Reviewer scenario: synced while unwatched, watched fully on the TV while the laptop was
+    /// offline, then 2 minutes played offline on the laptop. Must NOT unscrobble.
+    #[test]
+    fn offline_partial_play_of_item_watched_elsewhere_keeps_remote_watched() {
+        let tv_watched_at_s = 1_700_000_000; // TV finished it
+        let laptop_change = 1_700_000_500_000; // later, offline, 2 min in
+        let l = local(120_000, false, 0, Some(laptop_change), laptop_change, true);
+        let rem = remote(0, 1, Some(tv_watched_at_s));
+        let ws = match merge(S, Some(&l), &rem, laptop_change + 10, false) {
+            Decision::Push(ws) => ws,
+            other => panic!("{other:?}"),
+        };
+        assert!(ws.watched, "stays watched");
+        assert_eq!(ws.view_count, 1);
+        assert_eq!(ws.view_offset_ms, 120_000);
+        let p = push_plan(&ws, Some(&rem), false);
+        // Rewatch in progress: only the resume point is pushed, count untouched.
+        assert_eq!(p, plan(false, false, Some(120_000)));
+        // The planner sees it as watched (no re-download).
+        assert!(
+            effective_with_intent(S, Some(&l), Some(&rem), 0, false)
+                .unwrap()
+                .watched
+        );
+        // Even the raw stale local state never produces an unscrobble without intent.
+        assert!(!push_plan(&l, Some(&rem), false).unscrobble);
     }
 
     #[test]
-    fn push_plan_unwatch_and_progress() {
-        let l = local(0, false, 0, None, 1, true);
-        assert_eq!(
-            push_plan(&l, Some(&remote(0, 3, Some(1)))),
-            PushPlan {
-                scrobble: false,
-                unscrobble: true,
-                progress_ms: None
-            }
+    fn local_watched_never_lowers_remote_count() {
+        // Local watched with count 1, remote already has 3 views (older lva).
+        let l = local(0, true, 1, Some(1_700_000_900_000), 1_700_000_900_000, true);
+        let rem = remote(0, 3, Some(1_700_000_000));
+        let Decision::Push(ws) = merge(S, Some(&l), &rem, 0, false) else {
+            panic!()
+        };
+        assert_eq!(ws.view_count, 3);
+        let p = push_plan(&ws, Some(&rem), false);
+        assert!(!p.unscrobble);
+    }
+
+    #[test]
+    fn explicit_unwatch_still_unscrobbles() {
+        let l = local(0, false, 0, None, 1_700_000_900_000, true);
+        let rem = remote(0, 3, Some(1_700_000_000));
+        let Decision::Push(ws) = merge(S, Some(&l), &rem, 0, true) else {
+            panic!()
+        };
+        assert!(!ws.watched);
+        assert_eq!(ws.view_count, 0);
+        assert_eq!(push_plan(&ws, Some(&rem), true), plan(false, true, None));
+        assert!(
+            !effective_with_intent(S, Some(&l), Some(&rem), 0, true)
+                .unwrap()
+                .watched
         );
-        let l = local(60_000, false, 0, None, 1, true);
+        // Explicit unwatch, then 5 min played: unscrobble first, then progress.
+        let l2 = local(300_000, false, 0, None, 1_700_000_900_000, true);
         assert_eq!(
-            push_plan(&l, Some(&remote(1000, 0, Some(1)))),
-            PushPlan {
-                scrobble: false,
-                unscrobble: false,
-                progress_ms: Some(60_000)
-            }
+            push_plan(&l2, Some(&rem), true),
+            plan(false, true, Some(300_000))
         );
-        // Offset reset locally clears the remote resume point.
-        let l = local(0, false, 0, None, 1, true);
-        assert!(push_plan(&l, Some(&remote(1000, 0, Some(1)))).unscrobble);
-        // Unwatched with a resume point while the remote is watched: unscrobble (which also
-        // clears the remote resume point and lastViewedAt) first, then set the progress.
-        let l2 = local(60_000, false, 0, None, 1, true);
+        // Explicit unwatch of an unwatched item with a remote resume point clears it.
+        assert!(push_plan(&ws, Some(&remote(500_000, 0, Some(1))), true).unscrobble);
+    }
+
+    #[test]
+    fn progress_push_rules() {
+        let l = local(90_000, false, 0, None, 1, true);
         assert_eq!(
-            push_plan(&l2, Some(&remote(0, 2, Some(1)))),
-            PushPlan {
-                scrobble: false,
-                unscrobble: true,
-                progress_ms: Some(60_000)
-            }
+            push_plan(&l, Some(&remote(1000, 0, Some(1))), false),
+            plan(false, false, Some(90_000))
         );
-        // Nothing to do.
+        // Same offset already remote: nothing.
         assert_eq!(
-            push_plan(&l, Some(&remote(0, 0, None))),
+            push_plan(&l, Some(&remote(90_000, 0, Some(1))), false),
+            PushPlan::default()
+        );
+        // Below Plex's ~60 s minimum: not pushed (dirty cleared; next pull adopts remote).
+        let small = local(45_000, false, 0, None, 1, true);
+        assert_eq!(
+            push_plan(&small, Some(&remote(0, 0, None)), false),
+            PushPlan::default()
+        );
+        let Decision::Adopt(a) = merge(
+            S,
+            Some(&WatchState {
+                dirty: false,
+                ..small.clone()
+            }),
+            &remote(0, 0, None),
+            5,
+            false,
+        ) else {
+            panic!()
+        };
+        assert_eq!(a.view_offset_ms, 0);
+        // ...and after adoption it is stable (no flapping).
+        assert_eq!(
+            merge(S, Some(&a), &remote(0, 0, None), 6, false),
+            Decision::Unchanged
+        );
+        // No unscrobble for a local offset reset without intent.
+        let zero = local(0, false, 0, None, 1, true);
+        assert_eq!(
+            push_plan(&zero, Some(&remote(1000, 0, Some(1))), false),
             PushPlan::default()
         );
     }

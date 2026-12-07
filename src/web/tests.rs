@@ -550,3 +550,89 @@ async fn web_onboarding_and_diagnostics() {
         assert!(!text.contains(secret), "{secret} leaked");
     }
 }
+
+#[test]
+fn web_image_paths_are_server_relative_only() {
+    use super::api::image_path_allowed as ok;
+    assert!(ok("/library/metadata/123/thumb/1699999999"));
+    assert!(ok("/library/metadata/123/art"));
+    assert!(ok("/photo/:/transcode?width=10"));
+    for bad in [
+        "http://192.168.1.1/admin",
+        "https://example.com/x.jpg",
+        "//evil.example/x",
+        "/library/metadata/1/../../../x",
+        "/library//metadata/1",
+        "/photo/:/transcode?url=http://10.0.0.1/",
+        "/library/metadata/1@evil",
+        "/:/prefs",
+        "/library/sections/1/all",
+        "relative/path",
+        "",
+    ] {
+        assert!(!ok(bad), "{bad} accepted");
+    }
+}
+
+#[tokio::test]
+async fn web_img_rejects_urls_and_cross_site_reads() {
+    let (c, _d) = ctx();
+    let (s, _) = send(
+        &c,
+        req("GET", "/api/img?sid=x&path=http%3A%2F%2F10.0.0.1%2F")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    for (site, want) in [
+        ("cross-site", StatusCode::FORBIDDEN),
+        ("same-site", StatusCode::FORBIDDEN),
+        ("same-origin", StatusCode::OK),
+        ("none", StatusCode::OK),
+    ] {
+        let (s, _) = send(
+            &c,
+            req("GET", "/api/status")
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, want, "{site}");
+    }
+    // The UI shell itself stays reachable (e.g. opened from the tray).
+    let (s, _) = send(
+        &c,
+        req("GET", "/")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[test]
+fn web_image_cache_is_pruned_lru() {
+    let d = tempfile::tempdir().unwrap();
+    let sub = d.path().join("ab");
+    std::fs::create_dir_all(&sub).unwrap();
+    let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(10_000);
+    for i in 0..10u64 {
+        let p = sub.join(format!("{i}.img"));
+        std::fs::write(&p, vec![0u8; 1000]).unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(t0 + std::time::Duration::from_secs(i * 10))
+            .unwrap();
+    }
+    assert_eq!(super::api::prune_image_cache(d.path(), 20_000), 0);
+    // Cap 5000 bytes -> prune to <= 4500: the 6 oldest go.
+    assert_eq!(super::api::prune_image_cache(d.path(), 5000), 6);
+    let mut left: Vec<String> = std::fs::read_dir(&sub)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["6.img", "7.img", "8.img", "9.img"]);
+}

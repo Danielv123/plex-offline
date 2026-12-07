@@ -35,6 +35,8 @@ pub struct PlannedItem {
     pub title: String,
     pub season_index: Option<i32>,
     pub episode_index: Option<i32>,
+    /// File size if known (from the listing; `preview_rule` fills gaps from item details).
+    pub size_bytes: Option<i64>,
 }
 
 /// Watchlist rules: total planned items are capped at `keep_unwatched * WATCHLIST_CAP_FACTOR`.
@@ -294,7 +296,7 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
         }
     }
     let now = now_ms();
-    let mut to_push: Vec<(WatchState, RemoteWatch)> = Vec::new();
+    let mut to_push: Vec<(WatchState, RemoteWatch, bool)> = Vec::new();
     {
         let mut inner = app.sync.inner();
         for (k, r) in &remote {
@@ -324,6 +326,7 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
                     r.rating_key
                 );
                 app.db.clear_dirty(&r, w.local_updated_at)?;
+                super::clear_unwatch_intent(&app.db, &r);
                 app.sync.inner().status.dropped_missing += 1;
                 app.emit(AppEvent::WatchStateChanged {
                     server_id: r.server_id.clone(),
@@ -335,9 +338,15 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
         let changed = {
             let _g = app.sync.ws_lock.lock().unwrap_or_else(|e| e.into_inner());
             let local = app.db.watch_state(&r)?;
-            match merge::merge(&conn.server_id, local.as_ref(), rem, now) {
+            let intent =
+                local.as_ref().is_some_and(|l| l.dirty) && super::has_unwatch_intent(&app.db, &r);
+            match merge::merge(&conn.server_id, local.as_ref(), rem, now, intent) {
                 Decision::Unchanged => false,
                 Decision::Adopt(ws) => {
+                    if intent {
+                        // A newer remote state beat the explicit unwatch.
+                        super::clear_unwatch_intent(&app.db, &r);
+                    }
                     app.db.put_watch_state(&ws)?;
                     stats.adopted += 1;
                     true
@@ -347,7 +356,7 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
                     if changed {
                         app.db.put_watch_state(&ws)?;
                     }
-                    to_push.push((ws, rem.clone()));
+                    to_push.push((ws, rem.clone(), intent));
                     changed
                 }
             }
@@ -359,14 +368,26 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
             });
         }
     }
-    for (ws, rem) in to_push {
+    for (ws, rem, intent) in to_push {
         let r = ItemRef {
             server_id: ws.server_id.clone(),
             rating_key: ws.rating_key.clone(),
         };
-        match push_one(app, conn, &ws, &rem).await {
+        match push_one(app, conn, &ws, &rem, intent).await {
             Ok(()) => {
                 app.db.clear_dirty(&r, ws.local_updated_at)?;
+                if intent {
+                    // Only if no newer local change re-armed it meanwhile (value = its time).
+                    let at = app
+                        .db
+                        .kv_get(&super::unwatch_key(&r))
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<i64>().ok());
+                    if at.is_some_and(|t| t <= ws.local_updated_at) {
+                        super::clear_unwatch_intent(&app.db, &r);
+                    }
+                }
                 stats.pushed += 1;
                 app.emit(AppEvent::WatchStateChanged {
                     server_id: r.server_id.clone(),
@@ -401,8 +422,9 @@ async fn push_one(
     conn: &ServerConn,
     ws: &WatchState,
     rem: &RemoteWatch,
+    unwatch_intent: bool,
 ) -> Result<()> {
-    let plan = merge::push_plan(ws, Some(rem));
+    let plan = merge::push_plan(ws, Some(rem), unwatch_intent);
     let key = ws.rating_key.as_str();
     // Order matters: unscrobble clears the remote resume point, so progress goes last.
     if plan.unscrobble {
@@ -603,6 +625,8 @@ fn remote_of(e: &Entry) -> RemoteWatch {
 struct Effective<'a> {
     server_id: &'a str,
     local: HashMap<String, WatchState>,
+    /// Rating keys with a pending explicit unwatch.
+    unwatch: HashSet<String>,
     now: Millis,
 }
 
@@ -615,20 +639,36 @@ impl Effective<'_> {
             .into_iter()
             .filter(|w| w.server_id == server_id)
             .map(|w| (w.rating_key.clone(), w))
+            .collect::<HashMap<String, WatchState>>();
+        let unwatch = local
+            .values()
+            .filter(|w| w.dirty && !w.watched)
+            .filter(|w| {
+                super::has_unwatch_intent(
+                    &app.db,
+                    &ItemRef {
+                        server_id: w.server_id.clone(),
+                        rating_key: w.rating_key.clone(),
+                    },
+                )
+            })
+            .map(|w| w.rating_key.clone())
             .collect();
         Effective {
             server_id,
             local,
+            unwatch,
             now: now_ms(),
         }
     }
     fn of(&self, e: &Entry) -> (bool, i64) {
         let rem = remote_of(e);
-        match merge::effective(
+        match merge::effective_with_intent(
             self.server_id,
             self.local.get(&e.rating_key),
             Some(&rem),
             self.now,
+            self.unwatch.contains(&e.rating_key),
         ) {
             Some(w) => (w.watched, w.view_offset_ms),
             None => (false, 0),
@@ -705,6 +745,7 @@ fn planned(
                 title: e.map(|e| e.title.clone()).unwrap_or_default(),
                 season_index: e.and_then(|e| e.season_index),
                 episode_index: e.and_then(|e| e.episode_index),
+                size_bytes: e.and_then(|e| e.size_bytes),
             }
         })
         .collect()
@@ -717,12 +758,26 @@ fn index(entries: &[Entry]) -> HashMap<String, Entry> {
         .collect()
 }
 
-/// Compute the ordered download plan of one rule (does not enqueue).
+/// Compute the ordered download plan of one rule (does not enqueue). Works for unsaved rules
+/// (any `id`, e.g. 0): only `server_id`, kind, target and the window settings are used.
 pub(super) async fn plan_rule(
     app: &Arc<App>,
     conn: &ServerConn,
     rule: &Rule,
     cache: &mut HashMap<String, Vec<Entry>>,
+) -> Result<Vec<PlannedItem>> {
+    let mut complete = true;
+    plan_rule_inner(app, conn, rule, cache, &mut complete).await
+}
+
+/// Like `plan_rule`; `complete` is set to false when part of the rule could not be evaluated
+/// (e.g. one show's episode list failed), in which case nothing may be pruned for it.
+async fn plan_rule_inner(
+    app: &Arc<App>,
+    conn: &ServerConn,
+    rule: &Rule,
+    cache: &mut HashMap<String, Vec<Entry>>,
+    complete: &mut bool,
 ) -> Result<Vec<PlannedItem>> {
     let keep = rule.keep_unwatched.max(0) as usize;
     let eff = Effective::load(app, &conn.server_id);
@@ -760,7 +815,13 @@ pub(super) async fn plan_rule(
                                 );
                                 out.extend(planned(rule, g, &keys, &index(&eps)));
                             }
-                            Err(err) => tracing::warn!("sync: on-deck show {show}: {err:#}"),
+                            Err(err) => {
+                                if is_network_error(&err) {
+                                    return Err(err);
+                                }
+                                tracing::warn!("sync: on-deck show {show}: {err:#}");
+                                *complete = false;
+                            }
                         }
                     }
                     "movie" => {
@@ -816,7 +877,11 @@ pub(super) async fn plan_rule(
                             }
                         }
                         Err(err) => {
-                            tracing::warn!("sync: watchlist show {}: {err:#}", e.rating_key)
+                            if is_network_error(&err) {
+                                return Err(err);
+                            }
+                            tracing::warn!("sync: watchlist show {}: {err:#}", e.rating_key);
+                            *complete = false;
                         }
                     },
                     _ => {}
@@ -836,9 +901,18 @@ async fn run_rules(app: &Arc<App>, conn: &ServerConn, rules: &[&Rule], errors: &
     let mut items: Vec<PlannedItem> = Vec::new();
     let mut rules: Vec<&Rule> = rules.to_vec();
     rules.sort_by_key(|r| r.id);
+    // Rules whose window is fully known: their unfinished downloads outside it get pruned.
+    let mut planned_ok: HashSet<i64> = HashSet::new();
+    let mut all_ok = true;
     for rule in rules {
-        match plan_rule(app, conn, rule, &mut cache).await {
+        let mut complete = true;
+        match plan_rule_inner(app, conn, rule, &mut cache, &mut complete).await {
             Ok(planned) => {
+                if complete {
+                    planned_ok.insert(rule.id);
+                } else {
+                    all_ok = false;
+                }
                 for it in planned {
                     if seen.insert(it.item_ref.clone()) {
                         items.push(it);
@@ -846,6 +920,7 @@ async fn run_rules(app: &Arc<App>, conn: &ServerConn, rules: &[&Rule], errors: &
                 }
             }
             Err(e) => {
+                all_ok = false;
                 tracing::warn!("sync: rule {} ({}) failed: {e:#}", rule.id, rule.title);
                 errors.push(format!("rule '{}': {e:#}", rule.title));
                 if is_network_error(&e) {
@@ -853,6 +928,15 @@ async fn run_rules(app: &Arc<App>, conn: &ServerConn, rules: &[&Rule], errors: &
                     return;
                 }
             }
+        }
+    }
+    // An item owned by one rule may be wanted by another one, so prune against the union, and
+    // only when every rule on this server was fully evaluated.
+    if all_ok {
+        let downloads = app.db.downloads().unwrap_or_default();
+        let stale = prune_candidates(&downloads, &conn.server_id, &planned_ok, &seen);
+        for d in stale {
+            remove_unfinished(app, &d, "no longer in its rule's window").await;
         }
     }
     let mut enqueued = 0;
@@ -909,11 +993,126 @@ async fn ensure_download(app: &Arc<App>, it: &PlannedItem) -> Result<bool> {
     }
 }
 
+// ---------------------------------------------------------------- pruning
+
+/// Unfinished rule downloads on `server_id` owned by a fully planned rule but no longer wanted
+/// by any rule. Completed downloads (delete_watched policy) and manual ones (rule_id None) are
+/// never candidates.
+fn prune_candidates(
+    downloads: &[Download],
+    server_id: &str,
+    planned_ok: &HashSet<i64>,
+    wanted: &HashSet<ItemRef>,
+) -> Vec<Download> {
+    downloads
+        .iter()
+        .filter(|d| d.server_id == server_id && d.state != DownloadState::Completed)
+        .filter(|d| d.rule_id.is_some_and(|id| planned_ok.contains(&id)))
+        .filter(|d| {
+            !wanted.contains(&ItemRef {
+                server_id: d.server_id.clone(),
+                rating_key: d.rating_key.clone(),
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Unfinished downloads of rules that are disabled or no longer exist.
+fn orphan_candidates(downloads: &[Download], enabled_rules: &HashSet<i64>) -> Vec<Download> {
+    downloads
+        .iter()
+        .filter(|d| d.state != DownloadState::Completed)
+        .filter(|d| d.rule_id.is_some_and(|id| !enabled_rules.contains(&id)))
+        .cloned()
+        .collect()
+}
+
+/// Remove an unfinished download (and its .part). Never touches completed downloads or the
+/// item being played.
+async fn remove_unfinished(app: &Arc<App>, d: &Download, why: &str) -> bool {
+    // Re-check: it may have completed since the list was read.
+    let Ok(Some(cur)) = app.db.download(d.id) else {
+        return false;
+    };
+    let r = ItemRef {
+        server_id: cur.server_id.clone(),
+        rating_key: cur.rating_key.clone(),
+    };
+    if cur.state == DownloadState::Completed || app.sync.is_playing(&r) {
+        return false;
+    }
+    match app.downloads.remove(app, cur.id, true).await {
+        Ok(()) => {
+            tracing::info!(
+                "sync: removed unfinished download {}/{} ({why})",
+                r.server_id,
+                r.rating_key
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("sync: removing download {} failed: {e:#}", cur.id);
+            false
+        }
+    }
+}
+
+/// Remove the unfinished downloads of a rule (called before the rule is deleted).
+pub(super) async fn remove_rule_downloads(app: &Arc<App>, rule_id: i64) -> Result<usize> {
+    let mut n = 0;
+    for d in app.db.downloads()? {
+        if d.rule_id == Some(rule_id)
+            && d.state != DownloadState::Completed
+            && remove_unfinished(app, &d, "rule deleted").await
+        {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Fill missing `size_bytes` from item details (bounded concurrency, best effort).
+pub(super) async fn fill_sizes(conn: &ServerConn, items: &mut [PlannedItem]) {
+    use futures::StreamExt;
+    let missing: Vec<(usize, String)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.size_bytes.is_none())
+        .map(|(i, it)| (i, it.item_ref.rating_key.clone()))
+        .collect();
+    let sizes: Vec<(usize, Option<i64>)> =
+        futures::stream::iter(missing.into_iter().map(|(i, k)| async move {
+            let size = timed(conn.details(&k))
+                .await
+                .ok()
+                .and_then(|d| d.item.part_size);
+            (i, size)
+        }))
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    for (i, s) in sizes {
+        items[i].size_bytes = s;
+    }
+}
+
 // ---------------------------------------------------------------- cleanup
 
 /// Delete watched rule downloads after `delete_after_hours`. Never deletes unwatched items,
 /// items in progress (rewatch with resume point) or the item being played.
 async fn cleanup(app: &Arc<App>) -> Result<()> {
+    // Unfinished downloads of disabled / vanished rules (local decision, works offline).
+    let enabled: HashSet<i64> = app
+        .db
+        .rules()?
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id)
+        .collect();
+    for d in orphan_candidates(&app.db.downloads()?, &enabled) {
+        remove_unfinished(app, &d, "rule disabled or removed").await;
+    }
     let rules: HashMap<i64, Rule> = app
         .db
         .rules()?
@@ -962,4 +1161,75 @@ async fn cleanup(app: &Arc<App>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dl(id: i64, rk: &str, state: DownloadState, rule: Option<i64>) -> Download {
+        Download {
+            id,
+            server_id: "srv".into(),
+            rating_key: rk.into(),
+            state,
+            priority: 0,
+            bytes_done: 0,
+            bytes_total: None,
+            etag: None,
+            last_modified: None,
+            error: None,
+            attempts: 0,
+            rule_id: rule,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+        }
+    }
+    fn r(k: &str) -> ItemRef {
+        ItemRef {
+            server_id: "srv".into(),
+            rating_key: k.into(),
+        }
+    }
+
+    #[test]
+    fn prune_only_unfinished_rule_items_outside_window() {
+        use DownloadState::*;
+        let downloads = vec![
+            dl(1, "e1", Completed, Some(1)), // completed: keep (delete_watched policy)
+            dl(2, "e2", Downloading, Some(1)), // still wanted
+            dl(3, "e3", Queued, Some(1)),    // keep_unwatched shrank: prune
+            dl(4, "e4", Paused, None),       // manual: never
+            dl(5, "e5", Failed, Some(2)),    // rule 2 not fully planned: keep
+            dl(6, "e6", Queued, Some(3)),    // owned by rule 3 but wanted by another rule: keep
+            dl(7, "e7", Queued, Some(1)),    // outside window: prune
+        ];
+        let planned_ok: HashSet<i64> = [1, 3].into_iter().collect();
+        let wanted: HashSet<ItemRef> = [r("e2"), r("e6")].into_iter().collect();
+        let ids: Vec<i64> = prune_candidates(&downloads, "srv", &planned_ok, &wanted)
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(ids, vec![3, 7]);
+        // Other servers are untouched.
+        assert!(prune_candidates(&downloads, "other", &planned_ok, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn orphans_are_unfinished_downloads_of_disabled_rules() {
+        use DownloadState::*;
+        let downloads = vec![
+            dl(1, "a", Queued, Some(1)),
+            dl(2, "b", Completed, Some(1)),
+            dl(3, "c", Queued, Some(2)),
+            dl(4, "d", Queued, None),
+        ];
+        let enabled: HashSet<i64> = [2].into_iter().collect();
+        let ids: Vec<i64> = orphan_candidates(&downloads, &enabled)
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(ids, vec![1]);
+    }
 }

@@ -37,6 +37,9 @@ pub struct TransferConfig {
     /// this (0 = off). Used to trigger a route re-benchmark.
     pub min_speed_bps: u64,
     pub slow_window: Duration,
+    /// Backoff for slow-to-heal conditions (scheduler `LongRetry`): base doubling to cap.
+    pub long_backoff_base: Duration,
+    pub long_backoff_cap: Duration,
 }
 
 impl Default for TransferConfig {
@@ -54,11 +57,36 @@ impl Default for TransferConfig {
             segment_size: 4 * 1024 * 1024,
             min_speed_bps: 0,
             slow_window: Duration::from_secs(60),
+            long_backoff_base: Duration::from_secs(5 * 60),
+            long_backoff_cap: Duration::from_secs(6 * 3600),
         }
     }
 }
 
 impl TransferConfig {
+    /// How far below the `.part` length the last fsync'ed checkpoint may legitimately be:
+    /// unsynced data is bounded by one sync interval worth of bytes plus one piece/buffer.
+    /// Within this window we resume from the checkpoint (power-loss safety).
+    pub fn resume_window(&self) -> u64 {
+        let seg = if self.connections > 1 {
+            self.segment_size
+        } else {
+            0
+        };
+        self.sync_bytes
+            .max(seg.saturating_mul(self.connections as u64))
+            + seg
+            + (1 << 20)
+    }
+
+    /// Long backoff (minutes -> hours) for the n-th consecutive slow-to-heal failure.
+    pub fn long_backoff(&self, failures: u32) -> Duration {
+        let exp = failures.saturating_sub(1).min(20);
+        self.long_backoff_base
+            .saturating_mul(1u32 << exp)
+            .min(self.long_backoff_cap)
+    }
+
     /// Exponential backoff for the n-th consecutive failure (1-based), with +-20% jitter.
     pub fn backoff(&self, failures: u32) -> Duration {
         let exp = failures.saturating_sub(1).min(20);
@@ -139,8 +167,9 @@ pub trait Observer: Send + Sync {
     fn validators(&self, _etag: Option<&str>, _last_modified: Option<&str>) {}
     /// Data is about to flow from `offset` of `total`.
     fn started(&self, _offset: u64, _total: u64) {}
-    /// Throttled progress (every `progress_interval`).
-    fn progress(&self, _done: u64, _total: u64, _speed_bps: u64) {}
+    /// Throttled progress (every `progress_interval`). `done` is written to disk in order;
+    /// `received` also counts fetched data still in memory (segmented transfers).
+    fn progress(&self, _done: u64, _received: u64, _total: u64, _speed_bps: u64) {}
     /// Everything up to `durable` is flushed and fsync'ed.
     fn checkpoint(&self, _durable: u64, _total: u64) {}
     /// The partial file was discarded and the transfer restarts from 0.
@@ -239,11 +268,46 @@ pub(super) fn validators_changed(
     false
 }
 
-pub(super) fn check_space(dir: &Path, min_free: u64, need: u64) -> Result<(), TransferError> {
+/// Free bytes on the volume of `dir`, without blocking the runtime: the Win32 call (which can
+/// hang for a long time on a sleeping SMB/USB drive) runs on the blocking pool with a timeout,
+/// and results are cached for 15 s. None = unknown.
+pub async fn free_space_cached(dir: &Path) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<PathBuf, (Instant, Option<u64>)>>> = Mutex::new(None);
+    let key = dir.to_path_buf();
+    if let Some((t, v)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .get(&key)
+    {
+        if t.elapsed() < Duration::from_secs(15) {
+            return *v;
+        }
+    }
+    let k2 = key.clone();
+    let v = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || crate::app::system::free_space(&k2)),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten();
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (Instant::now(), v));
+    v
+}
+
+pub(super) async fn check_space(dir: &Path, min_free: u64, need: u64) -> Result<(), TransferError> {
     if min_free == 0 {
         return Ok(());
     }
-    if let Some(free) = crate::app::system::free_space(dir) {
+    if let Some(free) = free_space_cached(dir).await {
         if free < min_free.saturating_add(need) {
             const MB: u64 = 1024 * 1024;
             return Err(TransferError::DiskFull(format!(
@@ -369,7 +433,7 @@ pub(super) async fn run_single(
             ));
         }
         let part_len = file_len(&job.part_path).await?;
-        let mut offset = resume_offset(part_len, hint.take(), cfg.sync_bytes);
+        let mut offset = resume_offset(part_len, hint.take(), cfg.resume_window());
         if let Some(exp) = job.expected_size {
             if offset > exp {
                 obs.restarted("partial file larger than remote file");
@@ -385,7 +449,8 @@ pub(super) async fn run_single(
             &dir,
             cfg.min_free_bytes,
             job.expected_size.map(|e| e - offset.min(e)).unwrap_or(0),
-        )?;
+        )
+        .await?;
 
         let mut req = http.get(&job.url);
         for (k, v) in &job.headers {
@@ -564,7 +629,7 @@ pub(super) async fn run_single(
                 obs.checkpoint(done, total);
                 since_sync = 0;
                 last_sync = Instant::now();
-                if let Err(e) = check_space(&dir, cfg.min_free_bytes, 0) {
+                if let Err(e) = check_space(&dir, cfg.min_free_bytes, 0).await {
                     return Err(e);
                 }
             }
@@ -579,7 +644,7 @@ pub(super) async fn run_single(
                 } else {
                     speed * 0.6 + inst * 0.4
                 };
-                obs.progress(done, total, speed as u64);
+                obs.progress(done, done, total, speed as u64);
                 last_progress = Instant::now();
                 last_progress_bytes = done;
             }
@@ -592,7 +657,7 @@ pub(super) async fn run_single(
                 "connection closed early ({done} of {total} bytes)"
             )));
         }
-        obs.progress(done, total, speed as u64);
+        obs.progress(done, done, total, speed as u64);
         return finalize(job, total).await;
     }
 }
@@ -616,11 +681,32 @@ pub(super) async fn finalize(job: &TransferJob, total: u64) -> Result<u64, Trans
             });
         }
     }
-    // std::fs::rename replaces an existing target atomically on Windows (MoveFileEx REPLACE_EXISTING).
-    tokio::fs::rename(&job.part_path, &job.final_path)
+    rename_with_retry(&job.part_path, &job.final_path)
         .await
         .map_err(io_err)?;
     Ok(total)
+}
+
+/// Windows: a file may be briefly locked by antivirus / search indexer / Explorer preview
+/// (ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33, ERROR_ACCESS_DENIED 5).
+pub fn is_transient_lock(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+/// Atomic rename (std::fs::rename replaces the target via MoveFileEx REPLACE_EXISTING),
+/// retried a few times while another process briefly holds the file.
+pub async fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_lock(&e) && attempt < 8 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(150 * attempt as u64)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]

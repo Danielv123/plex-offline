@@ -250,6 +250,59 @@ fn set_keep_awake(on: bool) {
 #[cfg(not(windows))]
 fn set_keep_awake(_on: bool) {}
 
+/// Show the native "choose folder" dialog. Returns None when cancelled. Blocks until closed;
+/// call from a blocking thread (it initialises COM for that thread).
+#[cfg(windows)]
+pub fn pick_folder(initial: Option<&str>, title: &str) -> anyhow::Result<Option<String>> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    const ERROR_CANCELLED_HR: u32 = 0x8007_04C7;
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: balanced with the successful CoInitializeEx on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // SAFETY: standard COM usage on this thread; every interface is released by Drop.
+    unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok());
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let opts = dlg.GetOptions()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+        dlg.SetTitle(&HSTRING::from(title))?;
+        if let Some(init) = initial.filter(|p| std::path::Path::new(p).is_dir()) {
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(init), None) {
+                let _ = dlg.SetFolder(&item);
+            }
+        }
+        if let Err(e) = dlg.Show(None) {
+            if e.code().0 as u32 == ERROR_CANCELLED_HR {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
+        let item = dlg.GetResult()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = p.to_string();
+        CoTaskMemFree(Some(p.0 as *const _));
+        Ok(Some(path?))
+    }
+}
+#[cfg(not(windows))]
+pub fn pick_folder(_initial: Option<&str>, _title: &str) -> anyhow::Result<Option<String>> {
+    anyhow::bail!("folder picker is only available on Windows")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

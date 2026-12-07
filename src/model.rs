@@ -242,6 +242,9 @@ pub struct Settings {
     /// Parallel HTTP connections (Range segments) per file. Total connections =
     /// max_concurrent_downloads x this. 1 = single stream.
     pub download_connections_per_file: u32,
+    /// Leave ~25% of the measured download bandwidth free for ~5 s after UI activity, so
+    /// browsing stays responsive while downloads saturate the link.
+    pub yield_to_browsing: bool,
     /// Preferred subtitle languages, ISO 639-1 or 639-2 (e.g. ["en", "no"]).
     pub subtitle_languages: Vec<String>,
     /// Preferred audio languages for the player.
@@ -279,6 +282,7 @@ impl Default for Settings {
             max_concurrent_downloads: 2,
             bandwidth_limit_kbps: 0,
             download_connections_per_file: 4,
+            yield_to_browsing: true,
             subtitle_languages: vec!["en".into()],
             audio_languages: vec![],
             auto_subtitles: true,
@@ -309,6 +313,9 @@ pub enum AppEvent {
         bytes_done: i64,
         bytes_total: Option<i64>,
         speed_bps: u64,
+        /// Bytes fetched so far, including segments still in memory (>= bytes_done, which
+        /// only counts data written to disk in order). Use this for live progress bars.
+        bytes_received: i64,
     },
     DownloadStateChanged {
         id: i64,
