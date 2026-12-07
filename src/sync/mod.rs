@@ -153,7 +153,7 @@ impl SyncService {
         {
             let _g = self.ws_lock.lock().unwrap_or_else(|e| e.into_inner());
             let cur = app.db.watch_state(r)?;
-            let mut ws = cur.clone().unwrap_or_else(|| empty_state(r));
+            let mut ws = cur.clone().unwrap_or_else(|| self.seed_state(r));
             let now = now_ms();
             if watched {
                 clear_unwatch_intent(&app.db, r);
@@ -178,6 +178,7 @@ impl SyncService {
             app.db.put_watch_state(&ws)?;
             if !watched {
                 set_unwatch_intent(&app.db, r, ws.local_updated_at)?;
+                clear_new_view(&app.db, r);
             }
         }
         app.emit(AppEvent::WatchStateChanged {
@@ -249,9 +250,12 @@ impl SyncService {
         {
             let _g = self.ws_lock.lock().unwrap_or_else(|e| e.into_inner());
             let cur = app.db.watch_state(r)?;
-            let mut ws = cur.clone().unwrap_or_else(|| empty_state(r));
+            let mut ws = cur.clone().unwrap_or_else(|| self.seed_state(r));
             if crossed {
                 clear_unwatch_intent(&app.db, r);
+                // Mark this as a new view so it is scrobbled even if the local count could
+                // not be seeded from the remote count (see `push_plan`).
+                set_new_view(&app.db, r, now_ms())?;
                 ws.watched = true;
                 ws.view_count += 1;
                 ws.view_offset_ms = 0;
@@ -280,6 +284,15 @@ impl SyncService {
             self.push_notify.notify_one();
         }
         Ok(())
+    }
+
+    /// First local row for an item: start from the best-known remote state (memory cache) so a
+    /// view counted during playback lands above the remote view count.
+    fn seed_state(&self, r: &ItemRef) -> WatchState {
+        match self.remote_watch(r) {
+            Some(rem) => merge::from_remote(&r.server_id, &rem, 0),
+            None => empty_state(r),
+        }
     }
 
     /// Status snapshot for the UI.
@@ -379,6 +392,34 @@ fn set_unwatch_intent(db: &crate::db::Db, r: &ItemRef, at: Millis) -> Result<()>
 pub(crate) fn clear_unwatch_intent(db: &crate::db::Db, r: &ItemRef) {
     if let Err(e) = db.kv_delete(&unwatch_key(r)) {
         tracing::warn!("sync: clearing unwatch intent failed: {e:#}");
+    }
+}
+
+// ----- "new view recorded locally" marker -----
+//
+// Set when playback crosses the watched threshold (value = time of that view). `push_plan`
+// scrobbles when this view is newer than the remote lastViewedAt, so a rewatch is counted even
+// when the local row was created without knowing the remote count. Cleared after a successful
+// push (no double count: after the scrobble the remote lastViewedAt is newer than the view).
+
+pub(crate) fn new_view_key(r: &ItemRef) -> String {
+    format!("sync.newview.{}.{}", r.server_id, r.rating_key)
+}
+
+pub(crate) fn new_view_at(db: &crate::db::Db, r: &ItemRef) -> Option<Millis> {
+    db.kv_get(&new_view_key(r))
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse().ok())
+}
+
+fn set_new_view(db: &crate::db::Db, r: &ItemRef, at: Millis) -> Result<()> {
+    db.kv_set(&new_view_key(r), &at.to_string())
+}
+
+pub(crate) fn clear_new_view(db: &crate::db::Db, r: &ItemRef) {
+    if let Err(e) = db.kv_delete(&new_view_key(r)) {
+        tracing::warn!("sync: clearing new-view marker failed: {e:#}");
     }
 }
 

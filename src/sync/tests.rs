@@ -186,3 +186,33 @@ async fn live_criminal_minds_window() {
     }
     assert!(keys.len() <= 5);
 }
+
+#[test]
+fn first_row_seeded_from_remote_and_new_view_marked() {
+    let (app, _d) = test_app();
+    app.sync.inner().remote_cache.insert(
+        r("7"),
+        RemoteWatch {
+            rating_key: "7".into(),
+            view_offset_ms: 0,
+            view_count: 2,
+            last_viewed_at: Some(1_700_000_000_000),
+            duration_ms: Some(1_000_000),
+        },
+    );
+    app.sync
+        .record_stop(&app, &r("7"), 995_000, 1_000_000)
+        .unwrap();
+    let w = app.db.watch_state(&r("7")).unwrap().unwrap();
+    assert!(w.watched && w.dirty);
+    assert_eq!(w.view_count, 3, "counted above the remote count");
+    assert!(new_view_at(&app.db, &r("7")).is_some());
+    // No cache: still marked as a new view, so push_plan scrobbles it.
+    app.sync
+        .record_stop(&app, &r("8"), 995_000, 1_000_000)
+        .unwrap();
+    assert!(new_view_at(&app.db, &r("8")).is_some());
+    // Explicit unwatch drops the marker.
+    app.sync.set_watched(&app, &r("8"), false).unwrap();
+    assert!(new_view_at(&app.db, &r("8")).is_none());
+}

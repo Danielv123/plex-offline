@@ -536,45 +536,225 @@ async fn live_plex_search_select_fetch() {
     app.shutdown.cancel();
 }
 
+const PK: &str = "/library/parts/7/123/file.mkv";
+
 fn cleanup_rec(prev: Option<i64>, before: &[i64]) -> Cleanup {
     Cleanup {
         id: "c1".into(),
         server_id: "srv".into(),
         rating_key: "42".into(),
         part_id: 7,
+        part_key: Some(PK.into()),
         prev_selected: prev,
         before: before.to_vec(),
+        language: Some("eng".into()),
+        codec: Some("srt".into()),
+        attached: None,
         created_at: 0,
         attempts: 0,
         last_try: None,
     }
 }
 
+fn sv(id: i64, selected: bool, external: bool, lang: &str) -> StreamView {
+    StreamView {
+        id,
+        selected,
+        external,
+        language: Some(lang.into()),
+        codec: Some("srt".into()),
+    }
+}
+
+fn act(set: Option<Option<i64>>, delete: Vec<i64>) -> CleanupPlan {
+    CleanupPlan::Act { set, delete }
+}
+
 #[test]
 fn cleanup_planning() {
-    // nothing selected before; our attached stream 9 is selected -> deselect + delete 9
+    let soon = 60_000; // 1 min after the PUT
+                       // nothing selected before; our stream 9 attached + selected -> deselect + delete 9
     let rec = cleanup_rec(None, &[1]);
+    let embedded = sv(1, false, false, "eng");
     assert_eq!(
-        cleanup_plan(&rec, &[(1, false), (9, true)]),
-        (Some(None), vec![9])
+        cleanup_plan(
+            &rec,
+            soon,
+            Some(PK),
+            &[embedded.clone(), sv(9, true, true, "eng")]
+        ),
+        act(Some(None), vec![9])
     );
-    // done: back to original
-    assert_eq!(cleanup_plan(&rec, &[(1, false)]), (None, vec![]));
-    // embedded 1 was selected before; restore it, delete new one
+    assert_eq!(
+        cleanup_plan(&rec, soon, Some(PK), &[embedded.clone()]),
+        CleanupPlan::Done
+    );
+    // embedded 1 was selected before: restore it
     let rec = cleanup_rec(Some(1), &[1, 2]);
     assert_eq!(
-        cleanup_plan(&rec, &[(1, false), (2, false), (9, true)]),
-        (Some(Some(1)), vec![9])
+        cleanup_plan(
+            &rec,
+            soon,
+            Some(PK),
+            &[
+                sv(1, false, false, "eng"),
+                sv(2, false, true, "nor"),
+                sv(9, true, true, "eng")
+            ]
+        ),
+        act(Some(Some(1)), vec![9])
     );
-    assert_eq!(cleanup_plan(&rec, &[(1, true), (2, false)]), (None, vec![]));
-    // PUT timed out but the stream showed up later, unselected: only delete
+    // PUT timed out but the stream showed up later, unselected: only delete it
     assert_eq!(
-        cleanup_plan(&rec, &[(1, true), (2, false), (10, false)]),
-        (None, vec![10])
+        cleanup_plan(
+            &rec,
+            soon,
+            Some(PK),
+            &[
+                sv(1, true, false, "eng"),
+                sv(2, false, true, "nor"),
+                sv(10, false, true, "eng")
+            ]
+        ),
+        act(None, vec![10])
     );
-    // previously selected stream vanished: target is "off"
-    let rec = cleanup_rec(Some(5), &[5]);
-    assert_eq!(cleanup_plan(&rec, &[(9, true)]), (Some(None), vec![9]));
+    // unidentified newer stream in another language / not external / older id: not ours
+    let rec = cleanup_rec(None, &[5]);
+    assert_eq!(
+        cleanup_plan(
+            &rec,
+            soon,
+            Some(PK),
+            &[sv(5, false, true, "eng"), sv(9, false, true, "nor")]
+        ),
+        CleanupPlan::Done
+    );
+    assert_eq!(
+        cleanup_plan(&rec, soon, Some(PK), &[sv(9, false, false, "eng")]),
+        CleanupPlan::Done
+    );
+    assert_eq!(
+        cleanup_plan(&rec, soon, Some(PK), &[sv(3, false, true, "eng")]),
+        CleanupPlan::Done
+    );
+    let mut ass = sv(9, false, true, "eng");
+    ass.codec = Some("ass".into());
+    assert_eq!(
+        cleanup_plan(&rec, soon, Some(PK), &[ass]),
+        CleanupPlan::Done
+    );
+}
+
+#[test]
+fn cleanup_never_deletes_foreign_streams() {
+    let days = 3 * 24 * 3_600_000;
+    // Reviewer scenario: record pending for days, then an admin/Bazarr adds Movie.en.srt
+    // (new id, same language). Unidentified + outside the window: never deleted.
+    let rec = cleanup_rec(None, &[1]);
+    assert_eq!(
+        cleanup_plan(
+            &rec,
+            days,
+            Some(PK),
+            &[sv(1, false, false, "eng"), sv(20, false, true, "eng")]
+        ),
+        CleanupPlan::Done
+    );
+    // If such a matching stream is selected, only the selection is restored; it is not deleted.
+    assert_eq!(
+        cleanup_plan(
+            &rec,
+            days,
+            Some(PK),
+            &[sv(1, false, false, "eng"), sv(20, true, true, "eng")]
+        ),
+        act(Some(None), vec![])
+    );
+    // Identified: only that id, whatever else appears, at any age.
+    let mut rec = cleanup_rec(None, &[1]);
+    rec.attached = Some(9);
+    assert_eq!(
+        cleanup_plan(
+            &rec,
+            days,
+            Some(PK),
+            &[
+                sv(9, true, true, "eng"),
+                sv(20, false, true, "eng"),
+                sv(21, false, true, "eng")
+            ]
+        ),
+        act(Some(None), vec![9])
+    );
+    assert_eq!(
+        cleanup_plan(&rec, days, Some(PK), &[sv(20, true, true, "eng")]),
+        CleanupPlan::Done,
+        "user's own selection untouched"
+    );
+    // File replaced in place (Sonarr/Tdarr): part key changes -> drop, touch nothing.
+    let other = "/library/parts/8/999/file.mkv";
+    assert!(matches!(
+        cleanup_plan(&rec, 0, Some(other), &[sv(30, true, true, "eng")]),
+        CleanupPlan::Drop(_)
+    ));
+    assert!(matches!(
+        cleanup_plan(&rec, 0, None, &[]),
+        CleanupPlan::Drop(_)
+    ));
+    // Old records without part_key: compare the part id.
+    rec.part_key = None;
+    assert!(matches!(
+        cleanup_plan(&rec, 0, Some(other), &[]),
+        CleanupPlan::Drop(_)
+    ));
+    assert_eq!(cleanup_plan(&rec, 0, Some(PK), &[]), CleanupPlan::Done);
+    // Expiry
+    let mut rec = cleanup_rec(None, &[1]);
+    assert!(!cleanup_expired(&rec, 60_000));
+    rec.attempts = CLEANUP_MAX_ATTEMPTS;
+    assert!(cleanup_expired(&rec, 60_000));
+    rec.attempts = 0;
+    assert!(cleanup_expired(&rec, CLEANUP_MAX_AGE_MS + 1));
+    // Records written by the previous version (no new fields) still load.
+    let old: Cleanup = serde_json::from_str(
+        r#"{"id":"x","server_id":"s","rating_key":"1","part_id":7,"prev_selected":null,"before":[1],"created_at":0,"attempts":0,"last_try":null}"#,
+    )
+    .unwrap();
+    assert_eq!(old.attached, None);
+}
+
+#[tokio::test]
+async fn inflight_cleanups_are_skipped_and_fetch_is_exclusive() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = offline_app(dir.path());
+    let rec = cleanup_rec(None, &[1]);
+    app.subs.cleanup_add(&app.db, rec.clone()).unwrap();
+    {
+        let _g = InflightGuard::new(&app.subs.inflight, &rec.id);
+        app.subs.process_cleanups(&app).await;
+        let left = cleanups_load(&app.db);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].attempts, 0, "in-flight record must not be touched");
+    }
+    assert!(app.subs.inflight.lock().unwrap().is_empty());
+    // expired records are dropped by the worker
+    app.subs.cleanup_remove(&app.db, &rec.id).unwrap();
+    let mut old = cleanup_rec(None, &[1]);
+    old.attempts = CLEANUP_MAX_ATTEMPTS;
+    app.subs.cleanup_add(&app.db, old).unwrap();
+    app.subs.process_cleanups(&app).await;
+    assert!(cleanups_load(&app.db).is_empty());
+    // fetch() refuses while the worker holds the item
+    let mut item = ep_item("Show", 1, 2);
+    let video = dir.path().join("v.mkv");
+    std::fs::write(&video, "v").unwrap();
+    item.local_path = Some(video.to_string_lossy().into_owned());
+    app.db.upsert_item(&item).unwrap();
+    let cand = candidate_from_plex(pc("k", "eng", true, false, false, 1), &item);
+    let _busy = app.subs.try_busy(&r()).unwrap();
+    let err = app.subs.fetch(&app, &r(), &cand).await.unwrap_err();
+    assert!(format!("{err:#}").contains("being fetched"), "{err:#}");
+    app.shutdown.cancel();
 }
 
 #[test]

@@ -270,7 +270,7 @@ async fn write_loop(
                 .progress(done, received_upto(sh, done), total, speed as u64);
             last_progress = Instant::now();
             last_recv = recv;
-            if let Some(m) = guard.check(recv) {
+            if let Some(m) = guard.check(recv, sh.limiter) {
                 fail!(Fatal::Err(TransferError::Slow(m)));
             }
         }
@@ -466,10 +466,17 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64) -> Fetch {
             }
         },
         200 => return Fetch::Fatal(Fatal::Fallback("server ignored the range request".into())),
+        // Range not satisfiable: the file shrank (size mismatch -> metadata refresh), or
+        // something odd is going on; the single stream handles that by restarting cleanly.
         416 => {
-            return Fetch::Fatal(Fatal::Err(TransferError::Retry(
-                "server rejected a range request".into(),
-            )))
+            let remote = header(&resp, CONTENT_RANGE).and_then(|v| unsatisfied_total(&v));
+            return Fetch::Fatal(match remote {
+                Some(t) if t != sh.total => Fatal::Err(TransferError::SizeMismatch {
+                    expected: sh.total,
+                    remote: t,
+                }),
+                _ => Fatal::Fallback("server rejected a range request".into()),
+            });
         }
         s if (400..500).contains(&s) && s != 408 && s != 429 => {
             let reason = resp
@@ -564,4 +571,15 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64) -> Fetch {
             connect: false,
         },
     }
+}
+
+/// Total from a 416 response's `Content-Range: bytes */N`.
+fn unsatisfied_total(v: &str) -> Option<u64> {
+    v.trim()
+        .strip_prefix("bytes")?
+        .trim()
+        .strip_prefix("*/")?
+        .trim()
+        .parse()
+        .ok()
 }

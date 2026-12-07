@@ -117,6 +117,13 @@ where
                 tracing::debug!("retrying after stale connection ({attempt}): {e:#}");
                 tokio::time::sleep(retry_delay(attempt)).await;
             }
+            // Transient server-side errors (busy PMS, relay hiccup): retry idempotent requests too,
+            // with a slightly longer pause.
+            Err(e) if attempt < retries && matches!(crate::plex::http_status(&e), Some(502 | 503 | 504)) => {
+                attempt += 1;
+                tracing::debug!("retrying after transient server error ({attempt}): {e:#}");
+                tokio::time::sleep(retry_delay(attempt) * 3).await;
+            }
             other => return other,
         }
     }

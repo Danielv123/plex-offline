@@ -267,11 +267,8 @@ async fn guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
         }
     }
     // Let downloads yield bandwidth while the user browses (cheap; not for the event stream).
-    {
-        let path = req.uri().path();
-        if path.starts_with("/api/") && path != "/api/events" {
-            ctx.app.downloads.ui_activity();
-        }
+    if is_browsing_request(&req) {
+        ctx.app.downloads.ui_activity();
     }
     if !safe {
         let marker = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
@@ -291,6 +288,25 @@ async fn guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
         HeaderValue::from_static("no-referrer"),
     );
     resp
+}
+
+/// Header the UI sets on refreshes it makes by itself (polling, live events): those must not
+/// count as the user browsing.
+pub const BACKGROUND_HEADER: &str = "x-plex-offline-background";
+
+/// Requests that mean the user is actively browsing Plex (downloads then yield bandwidth
+/// briefly): server browsing, artwork and starting playback. Status polling, the queue,
+/// settings, the event stream and UI-initiated background refreshes do not count.
+pub fn is_browsing_request(req: &Request) -> bool {
+    if req.headers().contains_key(BACKGROUND_HEADER) {
+        return false;
+    }
+    let path = req.uri().path();
+    path.starts_with("/api/servers/")
+        || path == "/api/img"
+        || path.starts_with("/api/poster/")
+        || path.starts_with("/api/local-thumb/")
+        || path == "/api/play"
 }
 
 /// Build the full router (UI + API + security middleware).

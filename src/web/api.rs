@@ -1691,12 +1691,12 @@ async fn subs_delete(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
 
 // ======================= settings + status =======================
 
+/// Secrets never leave the server: the password and API key come back as a placeholder.
 fn masked(mut s: Settings) -> Settings {
-    if s.opensubtitles_password
-        .as_deref()
-        .is_some_and(|p| !p.is_empty())
-    {
-        s.opensubtitles_password = Some(PASSWORD_MASK.into());
+    for v in [&mut s.opensubtitles_password, &mut s.opensubtitles_api_key] {
+        if v.as_deref().is_some_and(|p| !p.is_empty()) {
+            *v = Some(PASSWORD_MASK.into());
+        }
     }
     s
 }
@@ -1709,6 +1709,9 @@ async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> Ap
     let old = ctx.app.db.settings().unwrap_or_default();
     if s.opensubtitles_password.as_deref() == Some(PASSWORD_MASK) {
         s.opensubtitles_password = old.opensubtitles_password.clone();
+    }
+    if s.opensubtitles_api_key.as_deref() == Some(PASSWORD_MASK) {
+        s.opensubtitles_api_key = old.opensubtitles_api_key.clone();
     }
     for o in [
         &mut s.opensubtitles_api_key,
@@ -1740,10 +1743,11 @@ async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> Ap
         if !p.is_absolute() {
             return Err(ApiError::bad("media folder must be an absolute path"));
         }
-        if !p.is_absolute() {
-            return Err(ApiError::bad("media folder must be an absolute path"));
+        if s.media_dir != old.media_dir {
+            check_dir_async(s.media_dir.clone())
+                .await
+                .map_err(|e| ApiError::bad(format!("media folder: {e}")))?;
         }
-        check_dir(&s.media_dir).map_err(|e| ApiError::bad(format!("media folder: {e}")))?;
     }
     s.subtitle_languages = s
         .subtitle_languages
@@ -1821,15 +1825,18 @@ async fn sync_now(State(ctx): State<Ctx>) -> ApiResult {
 }
 
 async fn open_media_folder(State(ctx): State<Ctx>) -> ApiResult {
-    adapters::open_media_folder(&ctx.app)?;
+    let app = ctx.app.clone();
+    blocking(move || adapters::open_media_folder(&app)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn open_log_folder(State(ctx): State<Ctx>) -> ApiResult {
     let dir = ctx.app.paths.log_dir();
-    std::fs::create_dir_all(&dir).ok();
-    open::that_detached(&dir)
-        .map_err(|e| ApiError::from(anyhow::anyhow!("opening log folder: {e}")))?;
+    blocking(move || {
+        std::fs::create_dir_all(&dir).ok();
+        open::that_detached(&dir).map_err(|e| anyhow::anyhow!("opening log folder: {e}"))
+    })
+    .await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1972,12 +1979,25 @@ struct PathBody {
     path: String,
 }
 
+/// `check_dir` off the async runtime, with a time limit (sleeping network/USB drives can
+/// hang for a long time). Returns the free space on success.
+async fn check_dir_async(path: String) -> Result<Option<u64>, String> {
+    let work = tokio::task::spawn_blocking(move || {
+        check_dir(&path)?;
+        Ok(crate::app::system::free_space(std::path::Path::new(
+            path.trim(),
+        )))
+    });
+    match tokio::time::timeout(Duration::from_secs(20), work).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(format!("check failed: {e}")),
+        Err(_) => Err("the folder did not respond within 20 seconds".into()),
+    }
+}
+
 async fn check_dir_api(Json(b): Json<PathBody>) -> ApiResult {
-    let path = b.path.clone();
-    let res = blocking(move || Ok(check_dir(&path))).await?;
-    let free = crate::app::system::free_space(std::path::Path::new(b.path.trim()));
-    Ok(Json(match res {
-        Ok(()) => json!({ "ok": true, "free_bytes": free }),
+    Ok(Json(match check_dir_async(b.path).await {
+        Ok(free) => json!({ "ok": true, "free_bytes": free }),
         Err(e) => json!({ "ok": false, "error": e }),
     }))
 }

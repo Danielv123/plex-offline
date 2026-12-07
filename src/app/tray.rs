@@ -211,9 +211,13 @@ pub fn run(app: Arc<App>, rt: tokio::runtime::Handle, ui_url: String) -> anyhow:
                     app.downloads.kick();
                     app.subs.kick();
                 } else if id == *m_folder.id() {
-                    if let Err(e) = adapters::open_media_folder(&app) {
-                        tracing::warn!("{e:#}");
-                    }
+                    // Off the UI thread: a sleeping network/USB drive can block for a long time.
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = adapters::open_media_folder(&app) {
+                            tracing::warn!("{e:#}");
+                        }
+                    });
                 } else if id == *m_quit.id() {
                     clear_notify_target();
                     app.shutdown.cancel();

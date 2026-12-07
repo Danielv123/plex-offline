@@ -56,6 +56,8 @@ pub struct SubtitleService {
     notify: Notify,
     busy: Mutex<HashSet<ItemRef>>,
     cleanup_lock: Mutex<()>,
+    /// Cleanup records whose select/fetch is still running (the worker must not touch them).
+    inflight: Mutex<HashSet<String>>,
     os: opensubtitles::Client,
 }
 
@@ -224,13 +226,65 @@ struct Cleanup {
     server_id: String,
     rating_key: String,
     part_id: i64,
+    /// Part key at the time (if the file was replaced, the record no longer applies).
+    #[serde(default)]
+    part_key: Option<String>,
     /// Subtitle stream selected before we touched it (None = subtitles off).
     prev_selected: Option<i64>,
     /// Subtitle stream ids present before the PUT.
     before: Vec<i64>,
+    /// Candidate we attached: canonical language and codec (to recognise the stream).
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    codec: Option<String>,
+    /// The stream we attached, once identified. Only this id is ever deleted then.
+    #[serde(default)]
+    attached: Option<i64>,
     created_at: Millis,
     attempts: i64,
     last_try: Option<Millis>,
+}
+
+/// Unidentified streams are only treated as ours within this window after the PUT.
+const CLEANUP_UNIDENTIFIED_WINDOW_MS: i64 = 30 * 60_000;
+/// Records are given up after this many attempts or this age.
+const CLEANUP_MAX_ATTEMPTS: i64 = 10;
+const CLEANUP_MAX_AGE_MS: i64 = 7 * 24 * 3_600_000;
+
+/// The parts of a subtitle stream cleanup decisions look at.
+#[derive(Debug, Clone, PartialEq)]
+struct StreamView {
+    id: i64,
+    selected: bool,
+    external: bool,
+    language: Option<String>,
+    codec: Option<String>,
+}
+
+impl StreamView {
+    fn of(s: &StreamInfo) -> StreamView {
+        StreamView {
+            id: s.id,
+            selected: s.selected,
+            external: s.key.is_some(),
+            language: s.language_code.as_deref().and_then(lang::canonical),
+            codec: s.codec.clone(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum CleanupPlan {
+    /// Nothing (left) to do.
+    Done,
+    /// The item's part changed (file replaced) or the record expired: drop it, touch nothing.
+    Drop(String),
+    /// Set the selection (if Some) and delete these stream ids.
+    Act {
+        set: Option<Option<i64>>,
+        delete: Vec<i64>,
+    },
 }
 
 enum Outcome {
@@ -256,6 +310,32 @@ impl Drop for BusyGuard<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.r);
+    }
+}
+
+struct InflightGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn new(set: &'a Mutex<HashSet<String>>, id: &str) -> Self {
+        set.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+        InflightGuard {
+            set,
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -659,6 +739,10 @@ impl SubtitleService {
         const NOT_DOWNLOADED: &str = "the item isn't downloaded yet; queue the language with want() and it is fetched right after the download";
         let item = app.db.item(r)?.ok_or_else(|| anyhow!(NOT_DOWNLOADED))?;
         video_path(&item).ok_or_else(|| anyhow!(NOT_DOWNLOADED))?;
+        // One server-side operation per item at a time (the worker takes the same guard).
+        let Some(_busy) = self.try_busy(r) else {
+            bail!("subtitles for this item are being fetched right now; try again in a moment");
+        };
         let language = cand
             .language
             .clone()
@@ -1193,11 +1277,16 @@ impl SubtitleService {
             .or(item.part_key.as_deref())
             .and_then(part_id_from_key)
             .ok_or_else(|| anyhow!("no part id: can't safely select a subtitle on the server"))?;
-        let rec = Cleanup {
+        let part_key = d.item.part_key.clone().or(item.part_key.clone());
+        let mut rec = Cleanup {
             id: uuid::Uuid::new_v4().to_string(),
             server_id: r.server_id.clone(),
             rating_key: r.rating_key.clone(),
             part_id,
+            part_key,
+            language: c.language_code.as_deref().and_then(lang::canonical),
+            codec: c.codec.clone(),
+            attached: None,
             prev_selected: d
                 .streams
                 .iter()
@@ -1213,6 +1302,8 @@ impl SubtitleService {
             attempts: 0,
             last_try: None,
         };
+        // In flight: the worker's process_cleanups must not undo it while the PUT runs.
+        let _inflight = InflightGuard::new(&self.inflight, &rec.id);
         self.cleanup_add(&app.db, rec.clone())?;
         let result = async {
             let put = timed(
@@ -1236,7 +1327,8 @@ impl SubtitleService {
                 found = d2
                     .streams
                     .into_iter()
-                    .find(|s| s.stream_type == 3 && s.key.is_some() && !rec.before.contains(&s.id));
+                    .filter(|s| s.stream_type == 3 && is_ours(&rec, &StreamView::of(s)))
+                    .max_by_key(|s| s.id);
                 if found.is_some() || (put.is_err() && attempt >= 2) {
                     break;
                 }
@@ -1245,6 +1337,9 @@ impl SubtitleService {
                 put?;
                 bail!("server did not attach the selected subtitle");
             };
+            // Identified: from now on only this id is ever deleted.
+            rec.attached = Some(stream.id);
+            self.cleanup_set_attached(&app.db, &rec.id, stream.id)?;
             let key = stream.key.clone().unwrap_or_default();
             let bytes = timed(app, T_FETCH, "subtitle download", conn.get_bytes(&key)).await?;
             Ok((stream, bytes))
@@ -1252,7 +1347,14 @@ impl SubtitleService {
         .await;
         // Undo right away, with a grace period even if shutdown has started.
         match tokio::time::timeout(CLEANUP_GRACE, run_cleanup(conn, &rec)).await {
-            Ok(Ok(true)) => self.cleanup_remove(&app.db, &rec.id)?,
+            Ok(Ok(CleanupPlan::Done)) => self.cleanup_remove(&app.db, &rec.id)?,
+            Ok(Ok(CleanupPlan::Drop(why))) => {
+                tracing::warn!(
+                    "server subtitle cleanup for {} dropped: {why}",
+                    item.display_name()
+                );
+                self.cleanup_remove(&app.db, &rec.id)?
+            }
             other => {
                 let why = match other {
                     Ok(Ok(_)) => "not confirmed yet".to_string(),
@@ -1273,6 +1375,26 @@ impl SubtitleService {
     async fn process_cleanups(&self, app: &Arc<App>) {
         let mut down: HashSet<String> = HashSet::new();
         for rec in cleanups_load(&app.db) {
+            if self
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&rec.id)
+            {
+                continue;
+            }
+            if cleanup_expired(&rec, now_ms()) {
+                tracing::warn!(
+                    "giving up server subtitle cleanup for {}/{} after {} attempts; the item may keep an extra subtitle selected",
+                    rec.server_id,
+                    rec.rating_key,
+                    rec.attempts
+                );
+                if let Err(e) = self.cleanup_remove(&app.db, &rec.id) {
+                    tracing::warn!("subtitle cleanup bookkeeping: {e:#}");
+                }
+                continue;
+            }
             if down.contains(&rec.server_id) {
                 continue;
             }
@@ -1288,7 +1410,8 @@ impl SubtitleService {
             };
             let res = tokio::time::timeout(CLEANUP_GRACE, run_cleanup(&conn, &rec)).await;
             let outcome = match res {
-                Ok(Ok(true)) => "done",
+                Ok(Ok(CleanupPlan::Done)) => "done",
+                Ok(Ok(CleanupPlan::Drop(_))) => "dropped (item file changed)",
                 Ok(Err(e))
                     if e.downcast_ref::<crate::plex::HttpStatusError>()
                         .is_some_and(|h| h.status == 404) =>
@@ -1325,6 +1448,15 @@ impl SubtitleService {
         let _g = self.cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = cleanups_load(db);
         all.retain(|c| c.id != id);
+        cleanups_save(db, &all)
+    }
+
+    fn cleanup_set_attached(&self, db: &Db, id: &str, stream_id: i64) -> Result<()> {
+        let _g = self.cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = cleanups_load(db);
+        for c in all.iter_mut().filter(|c| c.id == id) {
+            c.attached = Some(stream_id);
+        }
         cleanups_save(db, &all)
     }
 
@@ -1795,41 +1927,91 @@ fn blocks_search_select(streams: &[StreamInfo], language: Option<&str>) -> bool 
     })
 }
 
-/// What a cleanup still has to do given the part's current subtitle streams
-/// (id, selected): (selection to set if it differs, stream ids to delete). Both empty = done.
-/// If the previously selected stream has vanished, "subtitles off" is the target.
-fn cleanup_plan(rec: &Cleanup, streams: &[(i64, bool)]) -> (Option<Option<i64>>, Vec<i64>) {
-    let target = rec
-        .prev_selected
-        .filter(|p| streams.iter().any(|(id, _)| id == p));
-    let selected = streams.iter().find(|(_, sel)| *sel).map(|(id, _)| *id);
-    let set = (selected != target).then_some(target);
-    let delete = streams
-        .iter()
-        .map(|(id, _)| *id)
-        .filter(|id| !rec.before.contains(id))
-        .collect();
-    (set, delete)
+/// Is this stream (plausibly) the one we attached? Identified: exactly that id. Otherwise:
+/// external, newer than everything that existed before (PMS ids increase), and matching the
+/// candidate's language and codec where both are known.
+fn is_ours(rec: &Cleanup, s: &StreamView) -> bool {
+    if let Some(id) = rec.attached {
+        return s.id == id;
+    }
+    let max_before = rec.before.iter().copied().max().unwrap_or(0);
+    let lang_ok = match (&s.language, &rec.language) {
+        (Some(a), Some(b)) => lang::same(a, b),
+        _ => true,
+    };
+    let codec_ok = match (&s.codec, &rec.codec) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => true,
+    };
+    s.external && s.id > max_before && !rec.before.contains(&s.id) && lang_ok && codec_ok
+}
+
+/// Decide what a cleanup still has to do, given the item's current part key and subtitle
+/// streams. Deletes only our stream: the identified id, or (not identified yet, and only
+/// within 30 min of the PUT) streams matching [`is_ours`]. Restores the selection only while
+/// one of our streams is selected, so later user/admin changes are never undone.
+fn cleanup_plan(
+    rec: &Cleanup,
+    now: Millis,
+    part_key: Option<&str>,
+    streams: &[StreamView],
+) -> CleanupPlan {
+    let part_changed = match (&rec.part_key, part_key) {
+        (Some(k), Some(cur)) => k != cur,
+        (Some(_), None) => true,
+        (None, cur) => cur.and_then(part_id_from_key) != Some(rec.part_id),
+    };
+    if part_changed {
+        return CleanupPlan::Drop("the item's file changed on the server".into());
+    }
+    let ours: Vec<&StreamView> = streams.iter().filter(|s| is_ours(rec, s)).collect();
+    let may_delete =
+        rec.attached.is_some() || now - rec.created_at <= CLEANUP_UNIDENTIFIED_WINDOW_MS;
+    let delete: Vec<i64> = if may_delete {
+        ours.iter().map(|s| s.id).collect()
+    } else {
+        Vec::new()
+    };
+    let set = if ours.iter().any(|s| s.selected) {
+        Some(
+            rec.prev_selected
+                .filter(|p| streams.iter().any(|s| s.id == *p)),
+        )
+    } else {
+        None
+    };
+    if set.is_none() && delete.is_empty() {
+        CleanupPlan::Done
+    } else {
+        CleanupPlan::Act { set, delete }
+    }
 }
 
 /// Bring the part back to its recorded state. Not cancelled by shutdown (callers bound it with
-/// CLEANUP_GRACE). Returns true once a re-read confirms the state.
-async fn run_cleanup(conn: &ServerConn, rec: &Cleanup) -> Result<bool> {
+/// CLEANUP_GRACE). Returns the final plan: Done (confirmed), Drop, or Act (still pending).
+async fn run_cleanup(conn: &ServerConn, rec: &Cleanup) -> Result<CleanupPlan> {
     let t = Duration::from_secs(20);
-    let streams = |d: ItemDetails| -> Vec<(i64, bool)> {
-        d.streams
+    let read = || async {
+        let d = tokio::time::timeout(t, conn.details(&rec.rating_key))
+            .await
+            .map_err(|_| anyhow!("metadata timed out"))??;
+        let streams: Vec<StreamView> = d
+            .streams
             .iter()
             .filter(|s| s.stream_type == 3)
-            .map(|s| (s.id, s.selected))
-            .collect()
+            .map(StreamView::of)
+            .collect();
+        anyhow::Ok(cleanup_plan(
+            rec,
+            now_ms(),
+            d.item.part_key.as_deref(),
+            &streams,
+        ))
     };
-    let d = tokio::time::timeout(t, conn.details(&rec.rating_key))
-        .await
-        .map_err(|_| anyhow!("metadata timed out"))??;
-    let (set, delete) = cleanup_plan(rec, &streams(d));
-    if set.is_none() && delete.is_empty() {
-        return Ok(true);
-    }
+    let (set, delete) = match read().await? {
+        CleanupPlan::Act { set, delete } => (set, delete),
+        other => return Ok(other),
+    };
     if let Some(target) = set {
         // Deselecting also makes PMS drop search-attached sidecars.
         let _ = tokio::time::timeout(t, conn.set_selected_subtitle(rec.part_id, target)).await;
@@ -1837,11 +2019,12 @@ async fn run_cleanup(conn: &ServerConn, rec: &Cleanup) -> Result<bool> {
     for id in delete {
         let _ = tokio::time::timeout(t, conn.delete_stream(id)).await;
     }
-    let d = tokio::time::timeout(t, conn.details(&rec.rating_key))
-        .await
-        .map_err(|_| anyhow!("metadata timed out"))??;
-    let (set, delete) = cleanup_plan(rec, &streams(d));
-    Ok(set.is_none() && delete.is_empty())
+    read().await
+}
+
+/// Give up on records that keep failing or are old (logged by the caller).
+fn cleanup_expired(rec: &Cleanup, now: Millis) -> bool {
+    rec.attempts >= CLEANUP_MAX_ATTEMPTS || now - rec.created_at > CLEANUP_MAX_AGE_MS
 }
 
 fn record_sidecar_failure(meta: &mut ItemMeta, stream_id: i64, now: Millis) {

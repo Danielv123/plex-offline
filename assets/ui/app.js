@@ -205,7 +205,9 @@ function softRefresh(delay = 400) {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(async () => {
     const y = window.scrollY;
-    await render(true);
+    // Event-driven refreshes are not the user browsing: tell the server so downloads don't yield.
+    S.background = (S.background || 0) + 1;
+    try { await render(true); } finally { S.background--; }
     window.scrollTo(0, y);
   }, delay);
 }
@@ -229,6 +231,7 @@ async function api(path, opts = {}) {
   const method = opts.method || 'GET';
   const o = { method, headers: { 'Accept': 'application/json' } };
   if (method !== 'GET') o.headers['X-Requested-With'] = 'plex-offline';
+  if (S.background || opts.background) o.headers['X-Plex-Offline-Background'] = '1';
   if (opts.body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(opts.body); }
   let r;
   try { r = await fetch(path, o); } catch (e) { const err = new Error('Plex Offline is not running'); err.offline = true; throw err; }
@@ -249,6 +252,7 @@ async function loadAuth() {
 
 // ---------------- status bar ----------------
 async function loadStatus() {
+  statusLoadedAt = Date.now();
   try {
     S.status = await api('/api/status');
     S.servers = S.status.servers || [];
@@ -1284,7 +1288,7 @@ async function viewSettings(root) {
   h('h2', { class: 'full' }, 'Subtitles'),
   row('Subtitle languages', list('subtitle_languages', 'e.g. en, no'), 'In order of preference. 2- or 3-letter codes (en / eng) or names.'),
   row('Fetch subtitles automatically', chk('auto_subtitles')),
-  row('OpenSubtitles API key', text('opensubtitles_api_key'), 'Optional fallback when your Plex server finds nothing.'),
+  row('OpenSubtitles API key', pw('opensubtitles_api_key'), 'Optional fallback when your Plex server finds nothing.'),
   row('OpenSubtitles username', text('opensubtitles_username')),
   row('OpenSubtitles password', pw('opensubtitles_password')),
   h('h2', { class: 'full' }, 'App'),
@@ -1328,7 +1332,7 @@ function connectEvents() {
     let ev; try { ev = JSON.parse(m.data); } catch (_) { return; }
     switch (ev.type) {
       case 'hello': break;
-      case 'download_progress': onProgress(ev); statusSoon(); break;
+      case 'download_progress': onProgress(ev); liveStatus(ev); break;
       case 'download_state_changed':
         if (ev.state === 'failed' && ev.error === 'removed') {
           S.downloads = S.downloads.filter((d) => d.id !== ev.id);
@@ -1364,9 +1368,26 @@ function connectEvents() {
   es.onopen = () => statusSoon(50);
 }
 let statusTimer = null;
+let statusLoadedAt = 0;
 function statusSoon(delay = 1500) {
   if (statusTimer) return;
   statusTimer = setTimeout(async () => { statusTimer = null; await loadStatus(); }, delay);
+}
+
+/** Progress events update the status bar's speed/count locally; /api/status is re-read at most every 5 s. */
+const liveSpeeds = new Map();
+let liveRenderAt = 0;
+function liveStatus(ev) {
+  const now = Date.now();
+  liveSpeeds.set(ev.id, { bps: ev.speed_bps || 0, t: now });
+  for (const [id, v] of liveSpeeds) if (now - v.t > 5000) liveSpeeds.delete(id);
+  if (S.status) {
+    const d = S.status.downloads || (S.status.downloads = {});
+    d.speed_bps = [...liveSpeeds.values()].reduce((a, v) => a + v.bps, 0);
+    d.downloading = Math.max(d.downloading || 0, liveSpeeds.size);
+    if (now - liveRenderAt >= 1000) { liveRenderAt = now; renderStatus(); }
+  }
+  if (!statusTimer) statusSoon(Math.max(0, statusLoadedAt + 5000 - now));
 }
 
 /** "1 season" / "3 seasons". */

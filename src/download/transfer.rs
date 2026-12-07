@@ -37,6 +37,12 @@ pub struct TransferConfig {
     /// this (0 = off). Used to trigger a route re-benchmark.
     pub min_speed_bps: u64,
     pub slow_window: Duration,
+    /// Combined rate the route is expected to deliver (benchmark). While the bandwidth limiter
+    /// (user cap or yielding to browsing) holds the rate below this, the speed guard doesn't
+    /// count time: throttling is never mistaken for a slow route. 0 = any limit pauses it.
+    pub expected_bps: u64,
+    /// How often the scheduler checks whether low-space pauses can resume.
+    pub space_check_interval: Duration,
     /// Backoff for slow-to-heal conditions (scheduler `LongRetry`): base doubling to cap.
     pub long_backoff_base: Duration,
     pub long_backoff_cap: Duration,
@@ -57,6 +63,8 @@ impl Default for TransferConfig {
             segment_size: 4 * 1024 * 1024,
             min_speed_bps: 0,
             slow_window: Duration::from_secs(60),
+            expected_bps: 0,
+            space_check_interval: Duration::from_secs(15),
             long_backoff_base: Duration::from_secs(5 * 60),
             long_backoff_cap: Duration::from_secs(6 * 3600),
         }
@@ -137,6 +145,9 @@ pub enum TransferError {
     Io(String),
     /// Sustained speed far below what the route promised: re-pick the route and continue.
     Slow(String),
+    /// The download is complete, but a file we don't own appeared at the final path; it is
+    /// never replaced. The complete `.part` is left in place.
+    TargetExists(PathBuf),
 }
 
 impl fmt::Display for TransferError {
@@ -155,6 +166,9 @@ impl fmt::Display for TransferError {
             TransferError::DiskFull(m) => write!(f, "{m}"),
             TransferError::Io(m) => write!(f, "file error: {m}"),
             TransferError::Slow(m) => write!(f, "{m}"),
+            TransferError::TargetExists(p) => {
+                write!(f, "a different file already exists at {}", p.display())
+            }
         }
     }
 }
@@ -274,6 +288,10 @@ pub(super) fn validators_changed(
 pub async fn free_space_cached(dir: &Path) -> Option<u64> {
     use std::collections::HashMap;
     use std::sync::Mutex;
+    #[cfg(test)]
+    if let Some(v) = test_free_space(dir) {
+        return v;
+    }
     static CACHE: Mutex<Option<HashMap<PathBuf, (Instant, Option<u64>)>>> = Mutex::new(None);
     let key = dir.to_path_buf();
     if let Some((t, v)) = CACHE
@@ -303,18 +321,46 @@ pub async fn free_space_cached(dir: &Path) -> Option<u64> {
     v
 }
 
+#[cfg(test)]
+static TEST_FREE: std::sync::Mutex<Vec<(PathBuf, Option<u64>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Test hook: pretend `dir` (and everything below it) has `free` bytes free.
+#[cfg(test)]
+pub(super) fn set_test_free_space(dir: &Path, free: Option<u64>) {
+    let mut v = TEST_FREE.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(d, _)| d != dir);
+    v.push((dir.to_path_buf(), free));
+}
+
+#[cfg(test)]
+fn test_free_space(dir: &Path) -> Option<Option<u64>> {
+    let v = TEST_FREE.lock().unwrap_or_else(|e| e.into_inner());
+    v.iter().find(|(d, _)| dir.starts_with(d)).map(|(_, f)| *f)
+}
+
+/// The one disk-space criterion, used both to start/resume a download and by the
+/// auto-resume of low-space pauses: room for everything still to download plus the reserve.
+/// Returns None when that fits, else the bytes needed free.
+pub fn space_needed(free: u64, reserve: u64, remaining: u64) -> Option<u64> {
+    let need = reserve.saturating_add(remaining);
+    (free < need).then_some(need)
+}
+
+pub fn fmt_gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / 1e9)
+}
+
+/// Fails with `DiskFull` unless `need` bytes plus the `min_free` reserve fit (see `space_needed`).
 pub(super) async fn check_space(dir: &Path, min_free: u64, need: u64) -> Result<(), TransferError> {
     if min_free == 0 {
         return Ok(());
     }
     if let Some(free) = free_space_cached(dir).await {
-        if free < min_free.saturating_add(need) {
-            const MB: u64 = 1024 * 1024;
+        if let Some(n) = space_needed(free, min_free, need) {
             return Err(TransferError::DiskFull(format!(
-                "Low disk space: {} MiB free, need {} MiB plus {} MiB reserve",
-                free / MB,
-                need.div_ceil(MB),
-                min_free / MB
+                "Low disk space: needs {} free ({} available)",
+                fmt_gb(n),
+                fmt_gb(free)
             )));
         }
     }
@@ -352,46 +398,65 @@ pub async fn run_transfer(
     run_single(http, job, cfg, limiter, cancel, obs).await
 }
 
-/// Tracks the average speed over a sliding window; reports when it stays below a minimum.
+/// Tracks the average speed over a sliding window of unthrottled time; reports when it stays
+/// below a minimum. Intervals during which the bandwidth limiter holds the rate below the
+/// route's expected speed are left out entirely.
 pub(super) struct SpeedGuard {
     min_bps: u64,
+    expected_bps: u64,
     window: Duration,
-    started: Instant,
-    samples: std::collections::VecDeque<(Instant, u64)>,
+    /// Last check: (time, received counter, throttled then).
+    last: Option<(Instant, u64, bool)>,
+    /// Cumulative unthrottled (seconds, bytes) so far.
+    active: (f64, u64),
+    samples: std::collections::VecDeque<(f64, u64)>,
 }
 
 impl SpeedGuard {
     pub(super) fn new(cfg: &TransferConfig) -> Self {
         SpeedGuard {
             min_bps: cfg.min_speed_bps,
+            expected_bps: cfg.expected_bps,
             window: cfg.slow_window,
-            started: Instant::now(),
+            last: None,
+            active: (0.0, 0),
             samples: Default::default(),
         }
     }
+
+    fn throttled(&self, limiter: &RateLimiter) -> bool {
+        let eff = limiter.effective_rate();
+        eff > 0 && (self.expected_bps == 0 || eff < self.expected_bps)
+    }
+
     /// Feed the running byte counter; returns an error message when too slow.
-    pub(super) fn check(&mut self, received: u64) -> Option<String> {
+    pub(super) fn check(&mut self, received: u64, limiter: &RateLimiter) -> Option<String> {
         if self.min_bps == 0 {
             return None;
         }
         let now = Instant::now();
-        self.samples.push_back((now, received));
-        while let Some((t, _)) = self.samples.front() {
-            if now.duration_since(*t) > self.window && self.samples.len() > 2 {
-                self.samples.pop_front();
-            } else {
-                break;
+        let throttled = self.throttled(limiter);
+        if let Some((t, r, was)) = self.last {
+            if !was && !throttled {
+                self.active.0 += now.duration_since(t).as_secs_f64();
+                self.active.1 += received.saturating_sub(r);
             }
         }
-        if now.duration_since(self.started) < self.window {
+        self.last = Some((now, received, throttled));
+        self.samples.push_back(self.active);
+        let win = self.window.as_secs_f64();
+        while self.samples.len() > 2 && self.active.0 - self.samples[0].0 > win {
+            self.samples.pop_front();
+        }
+        if self.active.0 < win {
             return None;
         }
         let (t0, b0) = *self.samples.front()?;
-        let age = now.duration_since(t0).as_secs_f64();
-        if age < self.window.as_secs_f64() * 0.9 {
+        let age = self.active.0 - t0;
+        if age < win * 0.9 {
             return None;
         }
-        let bps = (received - b0) as f64 / age;
+        let bps = (self.active.1 - b0) as f64 / age;
         if bps < self.min_bps as f64 {
             Some(format!(
                 "route too slow ({} KiB/s, expected at least {} KiB/s)",
@@ -635,7 +700,7 @@ pub(super) async fn run_single(
             }
             let el = last_progress.elapsed();
             if el >= cfg.progress_interval {
-                if let Some(m) = guard.check(done - offset) {
+                if let Some(m) = guard.check(done - offset, limiter) {
                     bail_with!(TransferError::Slow(m));
                 }
                 let inst = (done - last_progress_bytes) as f64 / el.as_secs_f64();
@@ -681,10 +746,59 @@ pub(super) async fn finalize(job: &TransferJob, total: u64) -> Result<u64, Trans
             });
         }
     }
-    rename_with_retry(&job.part_path, &job.final_path)
-        .await
-        .map_err(io_err)?;
-    Ok(total)
+    match rename_no_replace(&job.part_path, &job.final_path).await {
+        Ok(()) => Ok(total),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(TransferError::TargetExists(job.final_path.clone()))
+        }
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+/// Rename that fails with `AlreadyExists` instead of replacing an existing target, retried a
+/// few times while another process briefly holds the file.
+pub async fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        let (f, t) = (from.to_path_buf(), to.to_path_buf());
+        let r = tokio::task::spawn_blocking(move || move_no_replace(&f, &t))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        match r {
+            Err(e) if is_transient_lock(&e) && attempt < 8 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(150 * attempt as u64)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (a, b) = (wide(from), wide(to));
+    // SAFETY: valid NUL-terminated wide strings. Without MOVEFILE_REPLACE_EXISTING the call
+    // fails with ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS when the target exists.
+    let ok = unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
 /// Windows: a file may be briefly locked by antivirus / search indexer / Explorer preview

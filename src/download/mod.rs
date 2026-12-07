@@ -254,6 +254,54 @@ struct Inner {
     live: Mutex<HashMap<i64, (u64, u64)>>,
     /// Settings::yield_to_browsing (kept current by the scheduler loop).
     yield_enabled: std::sync::atomic::AtomicBool,
+    low_space: Mutex<LowSpaceGate>,
+}
+
+/// Damps low-space pause/resume cycles: a download that pauses again soon after an automatic
+/// resume waits increasingly long before the next one, and the warning notice isn't repeated
+/// for every pause.
+#[derive(Default)]
+struct LowSpaceGate {
+    /// id -> (last automatic resume, consecutive quick re-pauses, no resume before).
+    items: HashMap<i64, (Option<Instant>, u32, Option<Instant>)>,
+    last_notice: Option<Instant>,
+}
+
+impl LowSpaceGate {
+    const QUICK: Duration = Duration::from_secs(120);
+    const NOTICE_EVERY: Duration = Duration::from_secs(600);
+
+    /// Records a low-space pause; returns whether to show a notice.
+    fn paused(&mut self, id: i64, now: Instant) -> bool {
+        let e = self.items.entry(id).or_insert((None, 0, None));
+        let quick = e.0.is_some_and(|t| now.duration_since(t) < Self::QUICK);
+        e.1 = if quick { e.1 + 1 } else { 0 };
+        e.0 = None;
+        e.2 = (e.1 > 0).then(|| {
+            now + Duration::from_secs(60)
+                .saturating_mul(1 << (e.1 - 1).min(5))
+                .min(Duration::from_secs(1800))
+        });
+        let notice = !quick
+            && self
+                .last_notice
+                .is_none_or(|t| now.duration_since(t) >= Self::NOTICE_EVERY);
+        if notice {
+            self.last_notice = Some(now);
+        }
+        notice
+    }
+
+    fn may_resume(&self, id: i64, now: Instant) -> bool {
+        self.items
+            .get(&id)
+            .and_then(|e| e.2)
+            .is_none_or(|t| now >= t)
+    }
+
+    fn resumed(&mut self, id: i64, now: Instant) {
+        self.items.entry(id).or_insert((None, 0, None)).0 = Some(now);
+    }
 }
 
 pub struct DownloadManager {
@@ -285,6 +333,7 @@ impl Default for DownloadManager {
                 bench_cfg: Mutex::new(route::BenchConfig::default()),
                 live: Mutex::new(HashMap::new()),
                 yield_enabled: std::sync::atomic::AtomicBool::new(true),
+                low_space: Mutex::new(LowSpaceGate::default()),
             }),
         }
     }
@@ -852,7 +901,6 @@ fn add_pending_deletes(app: &App, files: &[PathBuf]) {
         if !list.contains(&s) {
             list.push(s);
         }
-        schedule_delete_on_reboot(f);
     }
     let _ = app.db.kv_set(
         PENDING_DELETE_KEY,
@@ -898,23 +946,9 @@ async fn retry_pending_deletes(app: &Arc<App>) {
     );
 }
 
-#[cfg(windows)]
-fn schedule_delete_on_reboot(p: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
-    let w: Vec<u16> = p
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: valid NUL-terminated wide string; NULL target = delete. Needs admin rights;
-    // failure is fine (we keep retrying while the app runs).
-    unsafe {
-        MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-    }
-}
-#[cfg(not(windows))]
-fn schedule_delete_on_reboot(_p: &Path) {}
+// No delete-on-reboot registration (MOVEFILE_DELAY_UNTIL_REBOOT): it can't be cancelled, so
+// a file re-downloaded to that path later would be deleted at the next reboot. Pending
+// deletes are retried periodically instead, and their paths count as taken meanwhile.
 
 /// Normalized key for comparing paths the way NTFS does (case-insensitive).
 fn path_cmp_key(p: &str) -> String {
@@ -953,11 +987,16 @@ fn paths_of_others(c: &rusqlite::Connection, r: &ItemRef) -> rusqlite::Result<Ha
     Ok(set)
 }
 
+/// Whether `p` belongs to an item other than `r`: as its file, its reserved path, or the
+/// `.part` of either (`p` may itself be a `.part`).
 fn path_referenced_elsewhere(app: &App, r: &ItemRef, p: &Path) -> Result<bool> {
     let key = path_cmp_key(&p.to_string_lossy());
     let others = app.db.with(|c| paths_of_others(c, r))?;
     let part_key = path_cmp_key(&naming::part_path(p).to_string_lossy());
-    Ok(others.contains(&key) || others.iter().any(|o| *o == part_key))
+    let stripped = key.strip_suffix(".part");
+    Ok(others.contains(&key)
+        || others.contains(&part_key)
+        || stripped.is_some_and(|k| others.contains(k)))
 }
 
 // ---------------------------------------------------------------- scheduler
@@ -986,12 +1025,13 @@ async fn scheduler(app: Arc<App>, inner: Arc<Inner>, mut reconciled: bool) {
             s.min_free_space_mb.saturating_mul(1024 * 1024),
             Ordering::Relaxed,
         );
+        let space_every = lock(&inner.cfg).space_check_interval;
         if last_space_check
-            .map(|t| t.elapsed() >= Duration::from_secs(15))
+            .map(|t| t.elapsed() >= space_every)
             .unwrap_or(true)
         {
             last_space_check = Some(Instant::now());
-            resume_low_space(&app, &s).await;
+            resume_low_space(&app, &inner, &s).await;
         }
         if !reconciled && last_reconcile.elapsed() >= Duration::from_secs(60) {
             last_reconcile = Instant::now();
@@ -1056,7 +1096,7 @@ fn retry_failed(app: &Arc<App>) {
 }
 
 /// Auto-resume downloads paused for low disk space once space is available again.
-async fn resume_low_space(app: &Arc<App>, s: &Settings) {
+async fn resume_low_space(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) {
     let Ok(all) = app.db.downloads() else { return };
     if !all.iter().any(|d| {
         d.state == DownloadState::Paused
@@ -1079,18 +1119,22 @@ async fn resume_low_space(app: &Arc<App>, s: &Settings) {
         {
             continue;
         }
+        // Same criterion as starting a download (transfer::check_space): room for the whole
+        // remaining size plus the reserve, so a resume doesn't immediately pause again.
         let ok = match free_now {
             Some(free) => {
                 let remaining = d
                     .bytes_total
                     .map(|t| (t - d.bytes_done).max(0) as u64)
                     .unwrap_or(0);
-                free > min_free.saturating_add(remaining.min(64 * 1024 * 1024))
+                transfer::space_needed(free, min_free, remaining).is_none()
             }
             // Free space unknown: retry every few minutes (a write error re-pauses it).
             None => now_ms() - d.updated_at > 5 * 60 * 1000,
         };
+        let now = Instant::now();
         if ok
+            && lock(&inner.low_space).may_resume(d.id, now)
             && set_state_if(
                 app,
                 d.id,
@@ -1100,6 +1144,7 @@ async fn resume_low_space(app: &Arc<App>, s: &Settings) {
             )
         {
             tracing::info!("download {}: disk space available again, resuming", d.id);
+            lock(&inner.low_space).resumed(d.id, now);
             emit_state_id(app, d.id);
         }
     }
@@ -1397,12 +1442,14 @@ fn handle_outcome(
                 Some(&text),
             ) {
                 emit_state_id(app, id);
-                app.notice(
-                    "warning",
-                    format!(
-                        "Downloads paused: {msg}. They resume automatically when space is freed."
-                    ),
-                );
+                if lock(&inner.low_space).paused(id, Instant::now()) {
+                    app.notice(
+                        "warning",
+                        format!(
+                            "Downloads paused: {msg}. They resume automatically when space is freed."
+                        ),
+                    );
+                }
             }
         }
     }
@@ -1686,7 +1733,18 @@ fn target_path(app: &App, item: &Item) -> Result<PathBuf> {
     let key = path_key(&r);
     let path = app.db.with(|c| {
         let tx = c.unchecked_transaction()?;
-        let taken = paths_of_others(&tx, &r)?;
+        let mut taken = paths_of_others(&tx, &r)?;
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv WHERE key=?1",
+                [PENDING_DELETE_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let pending: Vec<String> = pending
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        taken.extend(pending.iter().map(|p| path_cmp_key(p)));
         let mine: Option<String> = tx
             .query_row("SELECT value FROM kv WHERE key=?1", [&key], |row| row.get(0))
             .optional()?;
@@ -1696,7 +1754,11 @@ fn target_path(app: &App, item: &Item) -> Result<PathBuf> {
             }
             tracing::warn!("download path {m} is also used by another item; choosing a new one");
         }
-        let chosen = unique_path(&base, item, &taken);
+        // Files on disk that aren't ours (a user's file, leftovers) are never reused.
+        let on_disk = |p: &Path| {
+            p.symlink_metadata().is_ok() || naming::part_path(p).symlink_metadata().is_ok()
+        };
+        let chosen = unique_path(&base, item, &taken, &on_disk);
         tx.execute(
             "INSERT INTO kv(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![key, chosen],
@@ -1707,8 +1769,14 @@ fn target_path(app: &App, item: &Item) -> Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
-/// First of `base`, `base [rk]`, `base [rk-server]`, `base [rk-server-N]` not in `taken`.
-fn unique_path(base: &Path, item: &Item, taken: &HashSet<String>) -> String {
+/// First of `base`, `base [rk]`, `base [rk-server]`, `base [rk-server-N]` not in `taken` and
+/// not existing on disk.
+fn unique_path(
+    base: &Path,
+    item: &Item,
+    taken: &HashSet<String>,
+    on_disk: &dyn Fn(&Path) -> bool,
+) -> String {
     let stem = base
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1721,7 +1789,7 @@ fn unique_path(base: &Path, item: &Item, taken: &HashSet<String>) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .take(8)
         .collect();
-    let free = |p: &Path| !taken.contains(&path_cmp_key(&p.to_string_lossy()));
+    let free = |p: &Path| !taken.contains(&path_cmp_key(&p.to_string_lossy())) && !on_disk(p);
     if free(base) {
         return base.to_string_lossy().into_owned();
     }
@@ -1758,6 +1826,7 @@ async fn process(
     };
     let mut refreshed = false;
     let mut reroutes = 0u32;
+    let mut relocations = 0u32;
 
     let mut item = match app.db.item(&r) {
         Ok(Some(i)) if i.part_key.is_some() => i,
@@ -1788,7 +1857,14 @@ async fn process(
         let Some(part_key) = item.part_key.clone() else {
             return Outcome::Failed("Item has no downloadable file on the server".into());
         };
-        let fin = match target_path(app, &item) {
+        // (Blocking: checks the filesystem for existing files.)
+        let fin = {
+            let (a, it) = (app.clone(), item.clone());
+            tokio::task::spawn_blocking(move || target_path(&a, &it))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+        };
+        let fin = match fin {
             Ok(p) => p,
             Err(e) => {
                 return Outcome::Retry {
@@ -1864,7 +1940,10 @@ async fn process(
             .filter(|x| x.server_id == r.server_id)
             .count()
             .max(1) as u64;
+        // The guard itself ignores time during which the limiter (cap or yield) holds the
+        // rate below the route's speed; a static cap below it disables the guard outright.
         let limit = inner.limiter.rate();
+        cfg.expected_bps = route.bps;
         cfg.min_speed_bps = if route.bps > 0 && (limit == 0 || limit >= route.bps) {
             route.bps * 4 / 10 / same_server
         } else {
@@ -1913,6 +1992,59 @@ async fn process(
                 };
             }
             Err(TransferError::DiskFull(m)) => return Outcome::LowSpace(m),
+            Err(TransferError::TargetExists(p)) => {
+                relocations += 1;
+                let ours = item
+                    .local_path
+                    .as_deref()
+                    .is_some_and(|lp| path_cmp_key(lp) == path_cmp_key(&p.to_string_lossy()));
+                if relocations > 3 {
+                    return Outcome::Retry {
+                        server: false,
+                        msg: format!("could not place the finished file at {}", p.display()),
+                    };
+                }
+                if ours {
+                    // Our own older copy of this item (being replaced by a re-download).
+                    if let Err(e) = tokio::fs::remove_file(&p).await {
+                        return Outcome::Retry {
+                            server: false,
+                            msg: format!("could not replace {}: {e}", p.display()),
+                        };
+                    }
+                    continue;
+                }
+                // Someone else's file appeared there: keep it, pick another name and move the
+                // finished .part there.
+                tracing::warn!(
+                    "download {}: {} appeared meanwhile and is not ours; choosing another name",
+                    d.id,
+                    p.display()
+                );
+                let _ = app.db.kv_delete(&path_key(&r));
+                let new = {
+                    let (a, it) = (app.clone(), item.clone());
+                    tokio::task::spawn_blocking(move || target_path(&a, &it))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                };
+                let moved = match new {
+                    Ok(n) => {
+                        if let Some(dir) = n.parent() {
+                            let _ = tokio::fs::create_dir_all(dir).await;
+                        }
+                        transfer::rename_no_replace(&part, &naming::part_path(&n)).await
+                    }
+                    Err(e) => Err(std::io::Error::other(e.to_string())),
+                };
+                if let Err(e) = moved {
+                    return Outcome::Retry {
+                        server: false,
+                        msg: format!("could not move the finished file: {e}"),
+                    };
+                }
+                continue;
+            }
             Err(TransferError::Io(m)) => {
                 let attempts = app
                     .db

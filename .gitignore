@@ -3,3 +3,8 @@ target/
 *.part
 /dev-secrets/
 /dist/
+/tools/chaos/data/
+/tools/chaos/media/
+/tools/chaos/srv/
+/tools/chaos/bin/
+__pycache__/

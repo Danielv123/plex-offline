@@ -132,6 +132,7 @@ async fn web_settings_roundtrip_and_password_mask() {
     let mut v2 = v.clone();
     v2["max_concurrent_downloads"] = 3.into();
     v2["opensubtitles_password"] = "secret".into();
+    v2["opensubtitles_api_key"] = "APIKEY123".into();
     v2["media_dir"] = d
         .path()
         .join("media2")
@@ -143,6 +144,8 @@ async fn web_settings_roundtrip_and_password_mask() {
     assert_eq!(s, StatusCode::OK, "{out}");
     assert_eq!(out["max_concurrent_downloads"], 3);
     assert_eq!(out["opensubtitles_password"], PASSWORD_MASK_FOR_TEST);
+    assert_eq!(out["opensubtitles_api_key"], PASSWORD_MASK_FOR_TEST);
+    assert!(!out.to_string().contains("APIKEY123"));
     assert_eq!(out["subtitle_languages"], serde_json::json!(["en", "no"]));
     assert!(d.path().join("media2").is_dir());
     assert_eq!(
@@ -155,9 +158,20 @@ async fn web_settings_roundtrip_and_password_mask() {
         Some("secret")
     );
 
-    // Sending the mask back keeps the stored password.
+    // Sending the mask back keeps the stored password and API key.
     let (s, _) = send(&c, json_req("PUT", "/api/settings", out.clone())).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        c.app
+            .db
+            .settings()
+            .unwrap()
+            .opensubtitles_api_key
+            .as_deref(),
+        Some("APIKEY123")
+    );
+    let (_, got) = send(&c, req("GET", "/api/settings").body(Body::empty()).unwrap()).await;
+    assert_eq!(got["opensubtitles_api_key"], PASSWORD_MASK_FOR_TEST);
     assert_eq!(
         c.app
             .db
@@ -177,6 +191,42 @@ async fn web_settings_roundtrip_and_password_mask() {
 }
 
 const PASSWORD_MASK_FOR_TEST: &str = "********";
+
+#[test]
+fn web_only_browsing_counts_as_ui_activity() {
+    let r = |p: &str| HttpRequest::builder().uri(p).body(Body::empty()).unwrap();
+    for p in [
+        "/api/servers/abc/sections",
+        "/api/servers/abc/items/12/children",
+        "/api/servers/abc/search?q=x",
+        "/api/img?server=a&path=/library/metadata/1/thumb",
+        "/api/poster/abc/12",
+        "/api/local-thumb/abc/12",
+        "/api/play",
+    ] {
+        assert!(is_browsing_request(&r(p)), "{p}");
+    }
+    for p in [
+        "/api/status",
+        "/api/downloads",
+        "/api/events",
+        "/api/player/stop",
+        "/api/library",
+        "/api/settings",
+        "/api/rules",
+        "/",
+        "/app.js",
+    ] {
+        assert!(!is_browsing_request(&r(p)), "{p}");
+    }
+    // UI-initiated background refreshes of browse pages don't count either.
+    let bg = HttpRequest::builder()
+        .uri("/api/servers/abc/sections")
+        .header(BACKGROUND_HEADER, "1")
+        .body(Body::empty())
+        .unwrap();
+    assert!(!is_browsing_request(&bg));
+}
 
 fn item(
     rk: &str,

@@ -167,10 +167,17 @@ pub struct PushPlan {
 /// - `scrobble` only for a view the remote does not show yet; never lowers the count.
 /// - progress only when >= [`PLEX_MIN_PROGRESS_MS`] and different from the remote (or after an
 ///   unscrobble/scrobble reset it). Plex keeps a viewOffset on watched items (rewatch).
+///
+/// `new_view_at`: time of a view counted by local playback that has not been pushed yet. It is
+/// scrobbled if newer than the remote lastViewedAt, even when the local view count does not
+/// exceed the remote one (local row created without knowing the remote count). After a
+/// successful scrobble the remote lastViewedAt is newer than the view, so a retried push never
+/// counts it twice.
 pub fn push_plan(
     local: &WatchState,
     remote: Option<&RemoteWatch>,
     unwatch_intent: bool,
+    new_view_at: Option<Millis>,
 ) -> PushPlan {
     let (r_count, r_offset, r_lva) = match remote {
         Some(r) => (
@@ -185,8 +192,10 @@ pub fn push_plan(
     if local.watched {
         let local_view_at = local.last_viewed_at.unwrap_or(local.local_updated_at);
         // Scrobble unless the remote already shows this (or a newer) view.
+        let newer_than_remote = |t: Millis| r_lva.map_or(true, |r| r < t);
         p.scrobble = !remote_watched
-            || (local.view_count > r_count && r_lva.map_or(true, |r| r < local_view_at));
+            || new_view_at.is_some_and(newer_than_remote)
+            || (local.view_count > r_count && newer_than_remote(local_view_at));
     } else if unwatch_intent {
         p.unscrobble = remote_watched || r_offset > 0;
     }
@@ -440,20 +449,25 @@ mod tests {
     #[test]
     fn push_plan_scrobbles_new_view() {
         let l = local(0, true, 1, Some(1_700_000_100_000), 1_700_000_100_000, true);
-        let p = push_plan(&l, Some(&remote(30_000, 0, Some(1_700_000_000))), false);
+        let p = push_plan(
+            &l,
+            Some(&remote(30_000, 0, Some(1_700_000_000))),
+            false,
+            None,
+        );
         assert_eq!(p, plan(true, false, None));
     }
 
     #[test]
     fn push_plan_no_double_scrobble() {
         let l = local(0, true, 1, Some(1_700_000_000_000), 1_700_000_000_000, true);
-        assert!(!push_plan(&l, Some(&remote(0, 1, Some(1_700_000_200))), false).scrobble);
+        assert!(!push_plan(&l, Some(&remote(0, 1, Some(1_700_000_200))), false, None).scrobble);
     }
 
     #[test]
     fn push_plan_rewatch_counts_again() {
         let l = local(0, true, 2, Some(1_700_000_900_000), 1_700_000_900_000, true);
-        assert!(push_plan(&l, Some(&remote(0, 1, Some(1_700_000_000))), false).scrobble);
+        assert!(push_plan(&l, Some(&remote(0, 1, Some(1_700_000_000))), false, None).scrobble);
     }
 
     /// Reviewer scenario: synced while unwatched, watched fully on the TV while the laptop was
@@ -471,7 +485,7 @@ mod tests {
         assert!(ws.watched, "stays watched");
         assert_eq!(ws.view_count, 1);
         assert_eq!(ws.view_offset_ms, 120_000);
-        let p = push_plan(&ws, Some(&rem), false);
+        let p = push_plan(&ws, Some(&rem), false, None);
         // Rewatch in progress: only the resume point is pushed, count untouched.
         assert_eq!(p, plan(false, false, Some(120_000)));
         // The planner sees it as watched (no re-download).
@@ -481,7 +495,7 @@ mod tests {
                 .watched
         );
         // Even the raw stale local state never produces an unscrobble without intent.
-        assert!(!push_plan(&l, Some(&rem), false).unscrobble);
+        assert!(!push_plan(&l, Some(&rem), false, None).unscrobble);
     }
 
     #[test]
@@ -493,7 +507,7 @@ mod tests {
             panic!()
         };
         assert_eq!(ws.view_count, 3);
-        let p = push_plan(&ws, Some(&rem), false);
+        let p = push_plan(&ws, Some(&rem), false, None);
         assert!(!p.unscrobble);
     }
 
@@ -506,7 +520,10 @@ mod tests {
         };
         assert!(!ws.watched);
         assert_eq!(ws.view_count, 0);
-        assert_eq!(push_plan(&ws, Some(&rem), true), plan(false, true, None));
+        assert_eq!(
+            push_plan(&ws, Some(&rem), true, None),
+            plan(false, true, None)
+        );
         assert!(
             !effective_with_intent(S, Some(&l), Some(&rem), 0, true)
                 .unwrap()
@@ -515,29 +532,29 @@ mod tests {
         // Explicit unwatch, then 5 min played: unscrobble first, then progress.
         let l2 = local(300_000, false, 0, None, 1_700_000_900_000, true);
         assert_eq!(
-            push_plan(&l2, Some(&rem), true),
+            push_plan(&l2, Some(&rem), true, None),
             plan(false, true, Some(300_000))
         );
         // Explicit unwatch of an unwatched item with a remote resume point clears it.
-        assert!(push_plan(&ws, Some(&remote(500_000, 0, Some(1))), true).unscrobble);
+        assert!(push_plan(&ws, Some(&remote(500_000, 0, Some(1))), true, None).unscrobble);
     }
 
     #[test]
     fn progress_push_rules() {
         let l = local(90_000, false, 0, None, 1, true);
         assert_eq!(
-            push_plan(&l, Some(&remote(1000, 0, Some(1))), false),
+            push_plan(&l, Some(&remote(1000, 0, Some(1))), false, None),
             plan(false, false, Some(90_000))
         );
         // Same offset already remote: nothing.
         assert_eq!(
-            push_plan(&l, Some(&remote(90_000, 0, Some(1))), false),
+            push_plan(&l, Some(&remote(90_000, 0, Some(1))), false, None),
             PushPlan::default()
         );
         // Below Plex's ~60 s minimum: not pushed (dirty cleared; next pull adopts remote).
         let small = local(45_000, false, 0, None, 1, true);
         assert_eq!(
-            push_plan(&small, Some(&remote(0, 0, None)), false),
+            push_plan(&small, Some(&remote(0, 0, None)), false, None),
             PushPlan::default()
         );
         let Decision::Adopt(a) = merge(
@@ -561,8 +578,31 @@ mod tests {
         // No unscrobble for a local offset reset without intent.
         let zero = local(0, false, 0, None, 1, true);
         assert_eq!(
-            push_plan(&zero, Some(&remote(1000, 0, Some(1))), false),
+            push_plan(&zero, Some(&remote(1000, 0, Some(1))), false, None),
             PushPlan::default()
         );
+    }
+
+    /// Streamed rewatch of an item already watched on Plex, with no local row and no cached
+    /// remote state: local count ends equal to the remote count, but the view is still counted.
+    #[test]
+    fn rewatch_without_local_row_is_scrobbled_once() {
+        let view_at = 1_700_000_900_000;
+        let l = local(0, true, 1, Some(view_at), view_at, true);
+        let rem = remote(0, 1, Some(1_700_000_000));
+        let Decision::Push(ws) = merge(S, Some(&l), &rem, view_at + 1, false) else {
+            panic!()
+        };
+        assert!(
+            !push_plan(&ws, Some(&rem), false, None).scrobble,
+            "count rule alone misses it"
+        );
+        assert!(push_plan(&ws, Some(&rem), false, Some(view_at)).scrobble);
+        // Retried push after the scrobble already landed (remote lva now newer): no double count.
+        let after = remote(0, 2, Some(1_700_000_905));
+        assert!(!push_plan(&ws, Some(&after), false, Some(view_at)).scrobble);
+        // Progress-only change on a watched item (no new view): no scrobble.
+        let p = local(300_000, true, 1, Some(view_at), view_at, true);
+        assert!(!push_plan(&p, Some(&rem), false, None).scrobble);
     }
 }

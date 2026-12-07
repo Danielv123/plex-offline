@@ -19,12 +19,24 @@ struct Meter {
     /// Smoothed throughput over all windows (bytes/s).
     any_bps: f64,
     last_activity: Instant,
+    /// The current window saw yielding (its throughput doesn't count as "free").
+    window_yielded: bool,
 }
 
 struct Yield {
     until: Option<Instant>,
     rate: u64,
+    /// Start of the current duty-cycle period (see `yield_budget`).
+    period_start: Option<Instant>,
+    /// At most `max` of yielding per `period`, so the unyielded throughput gets re-measured
+    /// regularly even while the UI is constantly active.
+    max: Duration,
+    period: Duration,
 }
+
+/// Default yield duty cycle: at most 5 s of yielding per 20 s.
+pub const YIELD_MAX: Duration = Duration::from_secs(5);
+pub const YIELD_PERIOD: Duration = Duration::from_secs(20);
 
 pub struct RateLimiter {
     /// Bytes per second; 0 = unlimited.
@@ -47,10 +59,14 @@ impl Default for RateLimiter {
                 free_bps: 0.0,
                 any_bps: 0.0,
                 last_activity: now,
+                window_yielded: false,
             }),
             yld: Mutex::new(Yield {
                 until: None,
                 rate: 0,
+                period_start: None,
+                max: YIELD_MAX,
+                period: YIELD_PERIOD,
             }),
         }
     }
@@ -106,17 +122,39 @@ impl RateLimiter {
         m.free_bps as u64
     }
 
+    /// Duty cycle for yielding: at most `max` per `period`.
+    pub fn set_yield_budget(&self, max: Duration, period: Duration) {
+        let mut y = lock(&self.yld);
+        y.max = max;
+        y.period = period.max(max);
+    }
+
     /// Cap the rate to `fraction` of the measured (non-yielding) throughput until `dur` from
     /// now. Extends an ongoing yield; never compounds (the base is the unyielded measurement).
-    /// Returns the yield rate, or None when there is no download traffic to slow down.
+    /// Yielding is limited to a duty cycle (`set_yield_budget`): once a period's budget is
+    /// used up, requests are ignored until the next period, so downloads run at full speed in
+    /// between and the free throughput is re-measured.
+    /// Returns the yield rate, or None when there is nothing to slow down (idle / no budget).
     pub fn yield_for(&self, dur: Duration, fraction: f64) -> Option<u64> {
         let bps = self.measured_bps();
         if bps < 64 * 1024 {
             return None;
         }
         let rate = ((bps as f64 * fraction) as u64).max(32 * 1024);
+        let now = Instant::now();
         let mut y = lock(&self.yld);
-        y.until = Some(Instant::now() + dur);
+        let start = match y.period_start {
+            Some(s) if now.duration_since(s) < y.period => s,
+            _ => {
+                y.period_start = Some(now);
+                now
+            }
+        };
+        let budget_end = start + y.max;
+        if now >= budget_end {
+            return None;
+        }
+        y.until = Some((now + dur).min(budget_end));
         y.rate = rate;
         Some(rate)
     }
@@ -125,25 +163,36 @@ impl RateLimiter {
         let yielding = self.yielding();
         let mut m = lock(&self.meter);
         let now = Instant::now();
+        // After an idle gap, start a fresh window here rather than averaging over the gap
+        // (which would badly underestimate the link), and restart the averages.
+        if now.duration_since(m.last_activity) > METER_WINDOW {
+            m.window_start = now;
+            m.bytes = 0;
+            m.window_yielded = false;
+            m.any_bps = 0.0;
+            m.free_bps = 0.0;
+        }
         m.bytes += n as u64;
         m.last_activity = now;
+        m.window_yielded |= yielding;
         let el = now.duration_since(m.window_start);
         if el >= METER_WINDOW {
             let bps = m.bytes as f64 / el.as_secs_f64();
-            // Windows spanning long idle gaps restart the average.
             let blend = |old: f64| {
-                if old == 0.0 || el > 3 * METER_WINDOW {
+                if old == 0.0 {
                     bps
                 } else {
                     old * 0.5 + bps * 0.5
                 }
             };
             m.any_bps = blend(m.any_bps);
-            if !yielding {
+            // Only windows entirely free of yielding measure the link.
+            if !m.window_yielded {
                 m.free_bps = blend(m.free_bps);
             }
             m.bytes = 0;
             m.window_start = now;
+            m.window_yielded = yielding;
         }
     }
 
@@ -248,5 +297,67 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!l.yielding());
         assert_eq!(l.effective_rate(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn download_limiter_yield_duty_cycle() {
+        let l = RateLimiter::default();
+        l.set_yield_budget(Duration::from_millis(300), Duration::from_millis(1500));
+        pump(&l, 2 << 20, Duration::from_millis(1300)).await;
+        let t0 = Instant::now();
+        assert!(l.yield_for(Duration::from_secs(5), 0.75).is_some());
+        assert!(l.yielding());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Budget for this period used up: a 5 s request still ends after 300 ms...
+        assert!(!l.yielding());
+        assert_eq!(l.effective_rate(), 0);
+        // ...and further requests are ignored until the next period.
+        assert!(l.yield_for(Duration::from_secs(5), 0.75).is_none());
+        assert!(!l.yielding());
+        tokio::time::sleep(Duration::from_millis(1500).saturating_sub(t0.elapsed())).await;
+        // (After an idle gap a fresh measurement is needed first.)
+        pump(&l, 2 << 20, Duration::from_millis(1100)).await;
+        assert!(l.yield_for(Duration::from_secs(5), 0.75).is_some());
+        assert!(l.yielding());
+    }
+
+    /// Constant UI activity (as with /api/status polling) must not cap downloads forever:
+    /// yielding stays within its duty cycle and the free rate keeps being re-measured.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn download_limiter_constant_ui_activity_keeps_throughput() {
+        let l = std::sync::Arc::new(RateLimiter::default());
+        l.set_yield_budget(Duration::from_millis(500), Duration::from_millis(2000));
+        let link = 2u64 << 20;
+        // What the simulated link actually achieves unthrottled (timer granularity varies).
+        let base = pump(&l, link, Duration::from_millis(1500)).await;
+        let stop = CancellationToken::new();
+        let ui = {
+            let (l, stop) = (l.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.is_cancelled() {
+                    l.yield_for(Duration::from_secs(5), 0.75);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+        };
+        let got = pump(&l, link, Duration::from_millis(6000)).await;
+        stop.cancel();
+        ui.await.unwrap();
+        let free = l.measured_bps() as f64;
+        // Without the duty cycle this would sit at <= 75% forever.
+        assert!(got > base * 0.82, "throughput {got} of {base}");
+        assert!(free > base * 0.7, "free rate re-measured: {free} of {base}");
+    }
+
+    /// The first window after an idle gap must not average over the gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn download_limiter_meter_ignores_idle_gap() {
+        let l = RateLimiter::default();
+        let link = 2u64 << 20;
+        let base = pump(&l, link, Duration::from_millis(1200)).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        pump(&l, link, Duration::from_millis(1300)).await;
+        let m = l.measured_bps() as f64;
+        assert!(m > base * 0.75, "measured {m} vs unthrottled {base}");
     }
 }

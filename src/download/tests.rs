@@ -143,23 +143,32 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
     else {
         return reply(404);
     };
+    let len = data.len() as u64;
+    let unsatisfiable = || {
+        lock(&st.log).push((path.clone(), range_start, 416));
+        Response::builder()
+            .status(416)
+            .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+            .body(Body::empty())
+            .unwrap()
+    };
     let fault = lock(&st.faults).pop_front();
     let (mut drop_after, mut stall_after, mut ignore_range) = (None, None, false);
     match fault {
+        Some(Fault::Status(416)) => return unsatisfiable(),
         Some(Fault::Status(s)) => return reply(s),
         Some(Fault::DropAfter(n)) => drop_after = Some(n),
         Some(Fault::StallAfter(n)) => stall_after = Some(n),
         Some(Fault::IgnoreRange) => ignore_range = true,
         None => {}
     }
-    let len = data.len() as u64;
     let start = if ignore_range {
         0
     } else {
         range_start.unwrap_or(0)
     };
     if range_start.is_some() && !ignore_range && start >= len {
-        return reply(416);
+        return unsatisfiable();
     }
     let status = if range_start.is_some() && !ignore_range {
         206
@@ -304,6 +313,8 @@ fn test_cfg() -> TransferConfig {
         segment_size: 256 * 1024,
         min_speed_bps: 0,
         slow_window: Duration::from_secs(60),
+        expected_bps: 0,
+        space_check_interval: Duration::from_millis(100),
         long_backoff_base: Duration::from_secs(2),
         long_backoff_cap: Duration::from_secs(4),
     }
@@ -1700,6 +1711,89 @@ async fn download_seg_and_single_report_slow_route() {
     }
 }
 
+/// Segmented engine, 416 on resume: a file that shrank in place is a size mismatch (so the
+/// manager refreshes metadata) instead of retrying forever; a 416 that still reports the
+/// expected size falls back to the single stream, which restarts cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_416_shrunk_file_and_fallback() {
+    let full = gen(4 * MIB as usize, 48);
+    let lm = format!("Mon, 01 Jan 2024 00:00:{:02} GMT", "e48".len() % 60);
+    for shrunk in [true, false] {
+        let mock = Mock::start().await;
+        let p = "/library/parts/48/1/file.mkv";
+        let served = if shrunk {
+            full[..MIB as usize].to_vec()
+        } else {
+            full.clone()
+        };
+        mock.add(p, served, "e48");
+        if !shrunk {
+            mock.faults(vec![Fault::Status(416)]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Rec::default();
+        *lock(&rec.etag) = Some("\"e48\"".into());
+        *lock(&rec.lm) = Some(lm.clone());
+        rec.durable.store(2 * MIB, Ordering::Relaxed);
+        let j = job(&mock, p, dir.path(), Some(full.len() as u64), &rec);
+        std::fs::create_dir_all(j.part_path.parent().unwrap()).unwrap();
+        std::fs::write(&j.part_path, &full[..2 * MIB as usize]).unwrap();
+        let r = run_transfer(
+            &http(),
+            &j,
+            &seg_cfg(4),
+            &RateLimiter::default(),
+            &CancellationToken::new(),
+            &rec,
+        )
+        .await;
+        if shrunk {
+            assert!(
+                matches!(
+                    r,
+                    Err(TransferError::SizeMismatch { expected, remote })
+                        if expected == 4 * MIB && remote == MIB
+                ),
+                "{r:?}"
+            );
+        } else {
+            assert_eq!(r.unwrap(), full.len() as u64);
+            assert_same_file(&final_of(dir.path()), &full);
+        }
+    }
+}
+
+/// Throttling by the limiter (user cap or yielding to browsing) below the route's expected
+/// speed is never reported as a slow route.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_throttling_does_not_trip_slow_route_guard() {
+    for n in [1, 4] {
+        let mock = Mock::start().await;
+        let p = "/library/parts/47/1/file.mkv";
+        let data = mock.add(p, gen(3 * MIB as usize, 47), "e47");
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Rec::default();
+        let cfg = TransferConfig {
+            min_speed_bps: 200 * MIB,
+            expected_bps: 500 * MIB,
+            slow_window: Duration::from_millis(300),
+            ..seg_cfg(n)
+        };
+        // Effective rate 4 MiB/s: far below what the guard expects, but that's our own cap.
+        let r = run_transfer(
+            &http(),
+            &job(&mock, p, dir.path(), Some(data.len() as u64), &rec),
+            &cfg,
+            &RateLimiter::new(4 * MIB),
+            &CancellationToken::new(),
+            &rec,
+        )
+        .await;
+        assert_eq!(r.unwrap(), data.len() as u64, "connections={n}");
+        assert_same_file(&final_of(dir.path()), &data);
+    }
+}
+
 // ------------------------------------------------------------------ route selection
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2538,4 +2632,180 @@ async fn download_live_probe_part() {
             Err(e) => println!("   details failed: {e:#}"),
         }
     }
+}
+
+// ------------------------------------------------------------------ low disk space
+
+/// One criterion for pausing and auto-resuming (whole remaining size + reserve), so a paused
+/// download doesn't resume with room for only part of it and pause again every check.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_low_space_single_criterion_no_flapping() {
+    let env = Env::new(1, 0).await;
+    let mut s = env.app.db.settings().unwrap();
+    s.min_free_space_mb = 100;
+    env.app.db.save_settings(&s).unwrap();
+    let reserve = 100 * MIB;
+    let size = 200 * MIB; // as reported by the server; never actually downloaded here
+    let part = "/library/parts/501/1/file.mkv";
+    env.mock.add(part, gen(MIB as usize, 501), "etag-501");
+    let it = episode("srv", "501", "Space", 1, 1, part, size as usize);
+    lock(&env.backend.items).insert("501".into(), it.clone());
+    transfer::set_test_free_space(env.dir.path(), Some(50 * MIB));
+    let mut events = env.app.events.subscribe();
+    DownloadManager::start(env.app.clone());
+    let id = env
+        .app
+        .downloads
+        .enqueue(&env.app, &it.item_ref(), None)
+        .await
+        .unwrap();
+    let low_space = |a: &App| {
+        let d = a.db.download(id).unwrap().unwrap();
+        d.state == DownloadState::Paused
+            && d.error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with(LOW_SPACE_PREFIX)
+    };
+    env.wait_for("low-space pause", 10, low_space).await;
+    let err = env.app.db.download(id).unwrap().unwrap().error.unwrap();
+    assert!(err.contains("needs 0.3 GB free"), "{err}");
+    // Room for 100 MiB of the remaining 200 MiB: the old 64 MiB rule resumed here (and the
+    // start check paused it again, with a notice, every 15 s). Now it stays paused.
+    transfer::set_test_free_space(env.dir.path(), Some(reserve + 100 * MIB));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        low_space(&env.app),
+        "resumed without room for the whole file"
+    );
+    let mut notices = 0;
+    while let Ok(ev) = events.try_recv() {
+        if let AppEvent::Notice { message, .. } = ev {
+            if message.starts_with("Downloads paused") {
+                notices += 1;
+            }
+        }
+    }
+    assert_eq!(notices, 1);
+    // Enough for everything: resumes.
+    transfer::set_test_free_space(env.dir.path(), Some(reserve + size + MIB));
+    env.wait_for("auto-resume", 10, |a| !low_space(a)).await;
+    env.app.shutdown.cancel();
+}
+
+#[test]
+fn download_low_space_gate_backs_off_quick_repauses() {
+    let mut g = LowSpaceGate::default();
+    let t0 = Instant::now();
+    let s = Duration::from_secs;
+    assert!(g.paused(1, t0), "first pause shows a notice");
+    assert!(g.may_resume(1, t0));
+    g.resumed(1, t0 + s(1));
+    // Paused again right after resuming: no notice, wait a minute before the next resume.
+    assert!(!g.paused(1, t0 + s(2)));
+    assert!(!g.may_resume(1, t0 + s(30)));
+    assert!(g.may_resume(1, t0 + s(63)));
+    g.resumed(1, t0 + s(63));
+    assert!(!g.paused(1, t0 + s(64)));
+    assert!(!g.may_resume(1, t0 + s(64 + 100)), "doubles");
+    assert!(g.may_resume(1, t0 + s(64 + 121)));
+    // A pause long after the last resume starts over.
+    g.resumed(1, t0 + s(200));
+    g.paused(1, t0 + s(1000));
+    assert!(g.may_resume(1, t0 + s(1000)));
+    // Notices are rate-limited across downloads.
+    assert!(!g.paused(2, t0 + s(300)));
+    assert!(g.paused(3, t0 + s(1700)));
+}
+
+// ------------------------------------------------------------------ never clobber user files
+
+fn kv_reserved(env: &Env, it: &Item) -> Option<PathBuf> {
+    env.app
+        .db
+        .kv_get(&path_key(&it.item_ref()))
+        .unwrap()
+        .map(PathBuf::from)
+}
+
+fn local_of(env: &Env, it: &Item) -> PathBuf {
+    PathBuf::from(
+        env.app
+            .db
+            .item(&it.item_ref())
+            .unwrap()
+            .unwrap()
+            .local_path
+            .unwrap(),
+    )
+}
+
+/// A file that exists on disk but isn't ours is never chosen or replaced: neither when it is
+/// there before the download starts, nor when it appears while downloading.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_never_overwrites_unmanaged_files() {
+    let env = Env::new(2, 1024).await;
+    let media = PathBuf::from(env.app.settings().media_dir);
+    // 1) Already there.
+    let (a, da) = env.add_episode("srv", "601", "Clobber", 1, 1, MIB as usize);
+    let base_a = naming::final_path(&media, &a);
+    std::fs::create_dir_all(base_a.parent().unwrap()).unwrap();
+    std::fs::write(&base_a, b"user's own file").unwrap();
+    // 2) Appears mid-download (1 MiB/s cap: ~3 s).
+    let (b, db_) = env.add_episode("srv", "602", "Clobber2", 1, 1, 3 * MIB as usize);
+    DownloadManager::start(env.app.clone());
+    let ia = env
+        .app
+        .downloads
+        .enqueue(&env.app, &a.item_ref(), None)
+        .await
+        .unwrap();
+    let ib = env
+        .app
+        .downloads
+        .enqueue(&env.app, &b.item_ref(), None)
+        .await
+        .unwrap();
+    env.wait_for("b downloading", 10, |x| {
+        x.downloads.live_progress(ib).is_some_and(|(r, _)| r > 0)
+    })
+    .await;
+    let fin_b = kv_reserved(&env, &b).unwrap();
+    assert!(!fin_b.exists());
+    std::fs::write(&fin_b, b"appeared meanwhile").unwrap();
+    env.wait_for("done", 30, |x| all_completed(x, &[ia, ib]))
+        .await;
+    assert_eq!(std::fs::read(&base_a).unwrap(), b"user's own file");
+    assert_eq!(std::fs::read(&fin_b).unwrap(), b"appeared meanwhile");
+    let (la, lb) = (local_of(&env, &a), local_of(&env, &b));
+    assert_ne!(la, base_a);
+    assert_ne!(lb, fin_b);
+    assert_same_file(&la, &da);
+    assert_same_file(&lb, &db_);
+    assert!(!naming::part_path(&fin_b).exists());
+    env.app.shutdown.cancel();
+}
+
+/// A pending delete of an old `X.mkv.part` must not remove the `.part` of an item that has
+/// since reserved `X.mkv`; pending-delete paths also count as taken for new reservations.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_pending_deletes_spare_reused_paths() {
+    let env = Env::new(1, 0).await;
+    let media = PathBuf::from(env.app.settings().media_dir);
+    let (b, _) = env.add_episode("srv", "611", "Pending", 1, 1, 1000);
+    let fin = target_path(&env.app, &b).unwrap();
+    std::fs::create_dir_all(fin.parent().unwrap()).unwrap();
+    let part = naming::part_path(&fin);
+    std::fs::write(&part, b"in progress").unwrap();
+    let stale = media.join("stale.mkv");
+    std::fs::write(&stale, b"old").unwrap();
+    add_pending_deletes(&env.app, &[part.clone(), stale.clone()]);
+    retry_pending_deletes(&env.app).await;
+    assert!(part.exists(), "re-added item's .part was deleted");
+    assert!(!stale.exists(), "unreferenced pending delete still runs");
+    // A path waiting to be deleted is not handed out again.
+    let (c, _) = env.add_episode("srv", "612", "Pending2", 1, 1, 1000);
+    let base_c = naming::final_path(&media, &c);
+    add_pending_deletes(&env.app, std::slice::from_ref(&base_c));
+    assert_ne!(target_path(&env.app, &c).unwrap(), base_c);
 }

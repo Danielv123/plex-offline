@@ -296,7 +296,7 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
         }
     }
     let now = now_ms();
-    let mut to_push: Vec<(WatchState, RemoteWatch, bool)> = Vec::new();
+    let mut to_push: Vec<(WatchState, RemoteWatch, bool, Option<Millis>)> = Vec::new();
     {
         let mut inner = app.sync.inner();
         for (k, r) in &remote {
@@ -327,6 +327,7 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
                 );
                 app.db.clear_dirty(&r, w.local_updated_at)?;
                 super::clear_unwatch_intent(&app.db, &r);
+                super::clear_new_view(&app.db, &r);
                 app.sync.inner().status.dropped_missing += 1;
                 app.emit(AppEvent::WatchStateChanged {
                     server_id: r.server_id.clone(),
@@ -347,6 +348,7 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
                         // A newer remote state beat the explicit unwatch.
                         super::clear_unwatch_intent(&app.db, &r);
                     }
+                    super::clear_new_view(&app.db, &r);
                     app.db.put_watch_state(&ws)?;
                     stats.adopted += 1;
                     true
@@ -356,7 +358,8 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
                     if changed {
                         app.db.put_watch_state(&ws)?;
                     }
-                    to_push.push((ws, rem.clone(), intent));
+                    let new_view = super::new_view_at(&app.db, &r);
+                    to_push.push((ws, rem.clone(), intent, new_view));
                     changed
                 }
             }
@@ -368,14 +371,18 @@ async fn reconcile(app: &Arc<App>, conn: &ServerConn, refs: &[ItemRef]) -> Resul
             });
         }
     }
-    for (ws, rem, intent) in to_push {
+    for (ws, rem, intent, new_view) in to_push {
         let r = ItemRef {
             server_id: ws.server_id.clone(),
             rating_key: ws.rating_key.clone(),
         };
-        match push_one(app, conn, &ws, &rem, intent).await {
+        match push_one(app, conn, &ws, &rem, intent, new_view).await {
             Ok(()) => {
                 app.db.clear_dirty(&r, ws.local_updated_at)?;
+                // Clear the marker unless a newer view was recorded meanwhile.
+                if new_view.is_some() && super::new_view_at(&app.db, &r) == new_view {
+                    super::clear_new_view(&app.db, &r);
+                }
                 if intent {
                     // Only if no newer local change re-armed it meanwhile (value = its time).
                     let at = app
@@ -423,8 +430,9 @@ async fn push_one(
     ws: &WatchState,
     rem: &RemoteWatch,
     unwatch_intent: bool,
+    new_view_at: Option<Millis>,
 ) -> Result<()> {
-    let plan = merge::push_plan(ws, Some(rem), unwatch_intent);
+    let plan = merge::push_plan(ws, Some(rem), unwatch_intent, new_view_at);
     let key = ws.rating_key.as_str();
     // Order matters: unscrobble clears the remote resume point, so progress goes last.
     if plan.unscrobble {
