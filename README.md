@@ -84,3 +84,41 @@ Live tests against a real Plex account are marked `#[ignore]`. They read credent
 `tools\chaos\` holds an end-to-end reliability harness: a fake Plex server that injects faults, plus repeated hard kills of the real exe. See its README.
 
 See `ARCHITECTURE.md` for the design.
+
+## Android
+
+The same core runs in an Android app (Tauri 2, in `android/`, package `app.plexoffline`, Android 8 or newer). It shows the same UI. Downloads go to `Android/data/app.plexoffline/files/media`, which needs no storage permission.
+
+- **Background downloads.** Downloads keep running when the app is in the background or the screen is off, with a progress notification such as "Downloading 2 of 5 · 1.2 MB/s". Android 14 and newer use a user-initiated data transfer job; older versions use a foreground service.
+- **Wi-Fi only.** By default the app downloads only on unmetered networks (Settings → *Download on Wi-Fi only*). On mobile data, queued downloads show "Waiting for Wi-Fi" and continue when Wi-Fi is back.
+- **Sign-in.** The PIN sign-in opens plex.tv in your browser.
+- **Playback** is not available on Android yet.
+
+### Building the APK
+
+The build needs JDK 17, the Android SDK (platform 36, build-tools, NDK), the Rust Android targets and the Tauri CLI 2. It does not need Node.js.
+
+```powershell
+rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi i686-linux-android
+cargo install tauri-cli --version "^2"
+
+$env:JAVA_HOME    = "C:\Program Files\Microsoft\jdk-17.0.14.7-hotspot"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:NDK_HOME     = "$env:ANDROID_HOME\ndk\29.0.14206865"
+cd android
+cargo tauri android build --debug --apk --target x86_64     # emulator
+cargo tauri android build --debug --apk --target aarch64    # phones
+cargo tauri android build --debug --apk --target aarch64 --target x86_64   # both in one APK
+```
+
+`tools\android-build.ps1` does the same: `powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Target aarch64,x86_64 [-Release] [-Install]`. It also copies the result to `android\target\apk\plex-offline-<targets>-<profile>.apk`, so builds for different targets don't overwrite each other.
+
+`cargo tauri android build` always writes `android\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk`, which holds only the ABIs of that build. To install and start it:
+
+```powershell
+adb install -r android\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk
+adb shell am start -n app.plexoffline/.MainActivity
+adb logcat -s PlexOffline        # app log (also written to the log files in the app's data folder)
+```
+
+Release APKs (`-Release`) must be signed with your own keystore (`apksigner`) before they can be installed.

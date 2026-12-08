@@ -1366,7 +1366,9 @@ function connectEvents() {
         if (S.subsDialog && S.subsDialog.sid === ev.server_id && S.subsDialog.rk === ev.rating_key) S.subsDialog.refresh();
         if (S.view === 'library') softRefresh(800);
         break;
-      case 'connectivity_changed': case 'sync_finished': case 'network_changed': statusSoon(100); break;
+      case 'connectivity_changed': case 'sync_finished': statusSoon(100); break;
+      // Downloads may be held back now ("Waiting for Wi-Fi"): re-read status, then redraw.
+      case 'network_changed': loadStatus().then(() => softRefresh()); break;
       case 'player_state_changed':
         if (S.status) { S.status.player = { ...(S.status.player || {}), active: !!ev.playing, playing: ev.playing, position_ms: ev.position_ms, paused: ev.paused }; renderStatus(); }
         if (!ev.playing) statusSoon(300);

@@ -2,7 +2,20 @@
 
 A single portable Windows executable (`plex-offline.exe`, Rust) that keeps Plex media
 downloaded for offline viewing and plays it with a built-in mpv-based player, syncing watch
-history with Plex in both directions.
+history with Plex in both directions. The same core also runs inside an Android app
+(`android/`, Tauri 2), see "Crates" and "Android" below.
+
+## Crates
+- Repo root, package `plex_offline`:
+  - library `plex_offline_core` (`src/lib.rs`): everything platform-neutral (all services, db,
+    web UI/API) plus the Windows integration behind `cfg(windows)`.
+  - binary `plex-offline` (`src/main.rs`): the Windows desktop shell (tray, single instance,
+    autostart, keep-awake). `build.rs` embeds the icon/version resources (Windows targets only).
+  - Windows-only dependencies (`windows-sys`, `windows`, `tray-icon`, `tao`, `open`) are
+    target-specific; `libc` is unix-only.
+- `android/`, package `plex-offline-android` (its own cargo workspace, so the desktop build never
+  compiles Tauri): the Android shell. `gen/android/` is the Gradle project (Kotlin code in
+  `app/src/main/java/app/plexoffline/`).
 
 ## Goals (user's mandatory requirements)
 1. **Downloads that actually finish**: resume after network drops, app crash, sleep, PC shutdown.
@@ -33,6 +46,105 @@ No transcoding: original files only (for now).
 - `player/` – libmpv player window (libmpv loaded at runtime with libloading; app works without it,
   falling back to the system default player with no position tracking).
 - `web/` – axum JSON API + embedded single-page UI (served on 127.0.0.1:<web_port>).
+
+## Platform seam (`app/platform.rs`)
+`App.platform: Arc<dyn Platform>` is the only way the core reaches user-facing OS integration:
+`kind()`, `features()` (what the UI may offer), `notify()`, `download_activity()` (+
+`wants_activity()`), `open_url()`, `open_path()`, `pick_folder()`, `set_autostart()`,
+`native_player()`. `App::new` uses the build's default (`DesktopPlatform` on Windows,
+`HeadlessPlatform` elsewhere); shells inject their own with `App::with_platform`.
+- `app/notify.rs`: batched, rate-limited notifications (was in tray.rs) → `platform.notify`.
+- `app/activity.rs`: when `wants_activity()`, summarises the queue (`DownloadActivity`: running,
+  queued, "n of m" in the current batch, bytes, speed, `blocked` reason) every ~2 s / on state
+  changes and pushes it to `platform.download_activity` (Android: background job + progress
+  notification). Desktop keeps its own keep-awake thread (`SetThreadExecutionState` is per thread).
+- File-system differences are plain `cfg` functions: `system::free_space` (GetDiskFreeSpaceEx /
+  statvfs), `transfer::move_no_replace` (MoveFileEx without REPLACE_EXISTING / unix:
+  `renameat2(RENAME_NOREPLACE)` → link+unlink → exists-check+rename on FUSE storage that
+  supports neither), positioned writes (`seek_write` / `write_at`).
+- Network gating (`download/network.rs`): the platform reports `NetworkState {known, connected,
+  metered}` via `app::network_changed`. With `Settings.wifi_only` (default on for Android,
+  hidden on desktop) a metered network stops running transfers (back to `queued`, `.part` kept)
+  and starts nothing; `status.downloads.blocked` / `DownloadActivity.blocked` say "Waiting for
+  Wi-Fi" (or "Waiting for a network connection"). Desktop never reports a network, so nothing is
+  gated there.
+- Web API additions (existing shapes unchanged): `GET /api/platform` →
+  `{kind, features{tray, folder_picker, autostart, libmpv_install, keep_awake, open_folders,
+  choose_media_dir, wifi_only, open_ui_on_start, web_port, open_url_via_api}, network,
+  downloads_blocked}`; the same object as `status.platform`; `status.downloads.blocked`;
+  `POST /api/open-url {url}` (https only) for UIs inside an app webview; SSE event
+  `network_changed`. The UI hides settings whose feature is false.
+
+## Player seam (`player/native.rs`)
+When `platform.native_player()` returns a `NativePlayer`, `Player::play` uses it instead of
+libmpv. The request is built exactly as for mpv (local file if downloaded else stream, resume
+offset from the watch state, sidecar subtitles, token headers) and converted to JSON:
+
+```text
+NativePlayRequest {
+  session_id: u64,            // echo in every event; autoplay re-uses it with a new request
+  server_id, rating_key, title: String,
+  source: "local" | "stream",
+  uri: String,                // absolute file path, or http(s) URL of the original file
+  headers: {String: String},  // X-Plex-Token etc. for the stream AND remote subtitles; never log
+  start_ms: i64, duration_ms: i64 (0 = unknown),
+  subtitles: [{uri, language?, title, forced, hearing_impaired, selected}],  // local paths or URLs
+  audio_languages: [String], subtitle_languages: [String],  // preference order (ISO 639-1/2)
+  message: String?            // show briefly once playing ("Next: S01E03 - ...")
+}
+trait NativePlayer { name(); available() -> Result<()>; play(&req) -> Result<()>;
+                     stop(session_id); set_paused(session_id, bool); seek(session_id, ms) }
+```
+
+Events go back through `Player::native_event(session_id, NativePlayerEvent)` (JSON, `type` tag):
+`loaded {duration_ms}`; `progress {position_ms, duration_ms, paused}` every few seconds while
+playing, after seeks and on every pause/resume; `ended {position_ms, duration_ms, reason:
+eof|stopped|error, error?}` exactly once per `play` (also after `stop`). Call `native_event` from
+one ordered worker thread, never the OS UI thread (an `eof` may block a few seconds while the
+next episode is looked up), and never synchronously from inside `play`.
+`NativeSession` maps the events onto the same `Reporter` the mpv session uses: progress to
+`sync.record_progress` every 10 s and on pause, stop position to `record_stop`, an `eof` that
+reached the real end (logic::reached_real_end) reports the full duration (= watched) and autoplays
+the next episode (prefetched ~60 s before the end) in the same session; an early `eof`/`error`
+keeps the position and warns. Stream reconnects are the platform player's job (ExoPlayer retries).
+If `stop` gets no `ended` within 5 s, the last known position is reported anyway.
+Android today: `AndroidPlayer` → Kotlin `PlayerBridge`, a stub answering "not available yet".
+
+## Android (`android/`)
+- `src/lib.rs` (`#[tauri::mobile_entry_point] run`): starts the core once per process
+  (`src/core.rs`: data = app data dir, cache = app cache dir, media =
+  `getExternalFilesDir(null)/media` = `Android/data/app.plexoffline/files/media`, no storage
+  permission), serves the UI on 127.0.0.1 (settings.web_port or the next free port) and opens one
+  webview window on `WebviewUrl::External(http://127.0.0.1:<port>/)`. Navigation to anything
+  else is cancelled and https links open in the browser (Tauri opener). `ExitRequested` without
+  an exit code is prevented so closing the activity does not stop downloads. Logs go to logcat
+  (tag `PlexOffline`) and the usual rolling log file.
+- The core outlives the activity. It is started either by Tauri (`setup`) or **headless** by
+  the download job/service (`NativeBridge.ensureCore` → `nativeStartHeadless(appContext, dirs)`)
+  when Android restarts them in a fresh process (process killed, or after a reboot: the job is
+  persisted, RECEIVE_BOOT_COMPLETED). Both paths call `core::start_with` (idempotent, one per
+  process). If the activity is destroyed (BACK) while the process lives, a relaunch arrives as
+  `RunEvent::ActivityRequested` and a new window is attached to that activity.
+- Web security is unchanged: the webview's Host/Origin are `127.0.0.1:<port>`; the network
+  security config allows cleartext only to 127.0.0.1/localhost.
+- `src/bridge.rs` (JNI) ↔ `NativeBridge.kt`: Rust calls static Kotlin methods through the
+  application context's class loader (works without an activity); Kotlin calls
+  `nativeOnNetwork`, `nativeKick`, `nativeIsCoreRunning`, `nativeStartHeadless`,
+  `nativeOnPlayerEvent`.
+- `PlexOfflinePlugin.kt` (Tauri plugin registered from Rust): asks for POST_NOTIFICATIONS
+  (Android 13+) and (re)starts background work when the app is visible.
+- Background downloads (`DownloadWork.kt`): Android 14+ uses a **user-initiated data transfer
+  job** (`JobInfo.setUserInitiated`, RUN_USER_INITIATED_JOBS, network ANY): not subject to the
+  Android 15 dataSync 6 h/24 h cap, shows the progress notification ("Downloading 2 of 5 ·
+  1.2 MB/s" / "Waiting for Wi-Fi"), runs while the app is in the background. It can only be
+  scheduled while the app is visible; otherwise (and on Android 8–13) a **dataSync foreground
+  service** is used, whose `onTimeout` stops it gracefully (the core keeps its byte-exact resume
+  point) and it is restarted the next time the app is visible. Both stop when the queue is idle.
+  Wi-Fi lock while running (+ partial wake lock for the service; jobs hold one already).
+  Completion notifications come from `app/notify.rs` → `Notifications.showEvent`.
+- `NetworkMonitor.kt`: `registerDefaultNetworkCallback` → connected/metered → core
+  (`app::network_changed`: Wi-Fi-only gating, kick downloads/sync/subtitles).
+- Back button: the webview history (hash routes) via Wry's back handler.
 
 ## Contracts
 - Services are fields of `App`; each has `start(app: Arc<App>)` spawning its loops; public methods

@@ -1,0 +1,145 @@
+package app.plexoffline
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.util.Log
+
+/**
+ * The JNI seam between the Rust core (android/src/bridge.rs) and Android.
+ *
+ * Rust -> Kotlin: the @JvmStatic methods below are called from Rust threads with the
+ * application context; they must not assume an activity exists.
+ * Kotlin -> Rust: the `native*` external functions.
+ */
+object NativeBridge {
+    private const val TAG = "PlexOffline"
+
+    @Volatile
+    private var appContext: Context? = null
+
+    init {
+        // Normally already loaded by the activity; needed when the system starts one of our
+        // services in a fresh process (then the core is not running: see nativeIsCoreRunning).
+        try {
+            System.loadLibrary("plex_offline_android_lib")
+        } catch (e: Throwable) {
+            Log.e(TAG, "cannot load the native library", e)
+        }
+    }
+
+    // ---------------------------------------------------------------- Kotlin -> Rust
+
+    /** The default network changed. */
+    @JvmStatic external fun nativeOnNetwork(connected: Boolean, metered: Boolean)
+
+    /** Retry downloads/sync now (app became visible, background job started). */
+    @JvmStatic external fun nativeKick()
+
+    /** True once the Rust core runs in this process. */
+    @JvmStatic external fun nativeIsCoreRunning(): Boolean
+
+    /**
+     * Player callback (JSON of `player::native::NativePlayerEvent`, e.g.
+     * `{"type":"progress","position_ms":1000,"duration_ms":60000,"paused":false}`).
+     */
+    @JvmStatic external fun nativeOnPlayerEvent(sessionId: Long, json: String)
+
+    /**
+     * Start the core without an activity (Android restarted our download job/service in a
+     * fresh process, e.g. after the process was killed or after a reboot). Idempotent.
+     */
+    @JvmStatic external fun nativeStartHeadless(ctx: Context, dataDir: String, cacheDir: String, externalFilesDir: String): Boolean
+
+    /** Make sure the core runs in this process (starting it headless if needed). */
+    fun ensureCore(ctx: Context): Boolean {
+        if (coreRunning()) return true
+        val app = ctx.applicationContext
+        return try {
+            Log.i(TAG, "starting the core headless")
+            nativeStartHeadless(
+                app,
+                app.dataDir.absolutePath,
+                app.cacheDir.absolutePath,
+                app.getExternalFilesDir(null)?.absolutePath ?: "",
+            )
+        } catch (e: Throwable) {
+            Log.e(TAG, "headless start failed", e)
+            false
+        }
+    }
+
+    /** nativeIsCoreRunning without crashing when the library failed to load. */
+    fun coreRunning(): Boolean = try {
+        nativeIsCoreRunning()
+    } catch (e: Throwable) {
+        false
+    }
+
+    fun kick() {
+        try {
+            nativeKick()
+        } catch (e: Throwable) {
+            Log.w(TAG, "kick: $e")
+        }
+    }
+
+    fun context(): Context? = appContext
+
+    // ---------------------------------------------------------------- Rust -> Kotlin
+
+    /** Called once by the core after it started. */
+    @JvmStatic
+    fun init(ctx: Context) {
+        val app = ctx.applicationContext
+        appContext = app
+        Notifications.createChannels(app)
+        NetworkMonitor.start(app)
+        Log.i(TAG, "native bridge ready")
+    }
+
+    /** Event notification (download finished/failed, subtitles ready). */
+    @JvmStatic
+    fun notify(title: String, text: String, warning: Boolean): Boolean {
+        val ctx = appContext ?: return false
+        return Notifications.showEvent(ctx, title, text, warning)
+    }
+
+    /** JSON of `app::platform::DownloadActivity`, pushed whenever it changes. */
+    @JvmStatic
+    fun onDownloadActivity(json: String) {
+        val ctx = appContext ?: return
+        DownloadWork.update(ctx, DownloadActivity.parse(json))
+    }
+
+    /** Open an https link in the browser (fallback when the Tauri opener has no activity). */
+    @JvmStatic
+    fun openUrl(url: String): Boolean {
+        val ctx = appContext ?: return false
+        return try {
+            val i = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(i)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "openUrl: $e")
+            false
+        }
+    }
+
+    /** null if the player can play, else a message for the user. */
+    @JvmStatic
+    fun playerUnavailableReason(): String? = PlayerBridge.unavailableReason()
+
+    /** Start playback (JSON of `player::native::NativePlayRequest`). null = ok, else error. */
+    @JvmStatic
+    fun playerPlay(json: String): String? {
+        val ctx = appContext ?: return "not initialised"
+        return PlayerBridge.play(ctx, json)
+    }
+
+    /** "stop" | "pause" | "resume" | "seek" (arg = position ms). null = ok, else error. */
+    @JvmStatic
+    fun playerCommand(sessionId: Long, command: String, arg: Long): String? =
+        PlayerBridge.command(sessionId, command, arg)
+}

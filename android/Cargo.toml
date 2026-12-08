@@ -1,0 +1,39 @@
+[package]
+name = "plex-offline-android"
+version = "0.1.0"
+edition = "2021"
+description = "Plex Offline for Android (Tauri 2 shell around plex_offline_core)"
+publish = false
+
+# Separate workspace: the desktop build (repo root) never compiles Tauri.
+[workspace]
+
+[lib]
+name = "plex_offline_android_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+plex_offline = { path = ".." }
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+url = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
