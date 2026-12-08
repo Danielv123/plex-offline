@@ -234,6 +234,7 @@ fn smoke_session_subtitle_and_quit() {
         language: Some("eng".into()),
         forced: false,
         hearing_impaired: false,
+        codec: None,
     });
     r.start_ms = 3000;
     let rec = Arc::new(Recorder::default());
@@ -906,6 +907,7 @@ use super::native::{
 struct FakeNative {
     played: Mutex<Vec<NativePlayRequest>>,
     stops: AtomicU64,
+    closed: AtomicU64,
 }
 
 impl NativePlayer for FakeNative {
@@ -927,6 +929,9 @@ impl NativePlayer for FakeNative {
     }
     fn seek(&self, _session_id: u64, _position_ms: i64) -> Result<()> {
         Ok(())
+    }
+    fn closed(&self, _session_id: u64) {
+        self.closed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -955,6 +960,7 @@ fn native_request_carries_headers_subs_and_resume() {
             language: Some("en".into()),
             forced: false,
             hearing_impaired: false,
+            codec: None,
         },
         SubSpec {
             url: srt.to_string_lossy().into(),
@@ -962,6 +968,7 @@ fn native_request_carries_headers_subs_and_resume() {
             language: Some("en".into()),
             forced: false,
             hearing_impaired: false,
+            codec: None,
         },
     ];
     let n = super::native::to_native(&r, 3, &["ja".into()]);
@@ -973,6 +980,20 @@ fn native_request_carries_headers_subs_and_resume() {
     // The missing file is dropped; the existing one is preselected (preferred language).
     assert_eq!(n.subtitles.len(), 1);
     assert!(n.subtitles[0].selected);
+    assert_eq!(n.subtitles[0].codec.as_deref(), Some("srt"), "from the extension");
+    // Plex sidecar URLs have no extension: the stream's codec is passed on.
+    r.subs = vec![SubSpec {
+        url: "http://srv/library/streams/5".into(),
+        title: None,
+        language: Some("en".into()),
+        forced: false,
+        hearing_impaired: false,
+        codec: Some("ASS".into()),
+    }];
+    let n2 = super::native::to_native(&r, 3, &[]);
+    assert_eq!(n2.subtitles[0].codec.as_deref(), Some("ass"));
+    r.subs[0].codec = None;
+    assert_eq!(super::native::to_native(&r, 3, &[]).subtitles[0].codec, None);
     assert_eq!(n.audio_languages, vec!["ja".to_string()]);
     let json = serde_json::to_value(&n).unwrap();
     assert_eq!(json["rating_key"], "e1");
@@ -1034,6 +1055,7 @@ fn native_session_eof_counts_as_watched_and_autoplays() {
     assert_eq!(played[1].session_id, 7);
     assert!(played[1].message.as_deref().unwrap().starts_with("Next: "));
     assert!(!s.is_done());
+    assert_eq!(np.closed.load(Ordering::SeqCst), 0, "player stays open for the next episode");
     assert_eq!(s.status().playing.unwrap().rating_key, "e2");
     // Early EOF of a local file: position kept, user warned, session over.
     s.on_event(Ev::Loaded { duration_ms: 90_000 });
@@ -1047,6 +1069,7 @@ fn native_session_eof_counts_as_watched_and_autoplays() {
     assert_eq!(calls[1], Call::Stopped("e2".into(), 20_000, 90_000));
     assert!(matches!(&calls[2], Call::Notice(m) if m.contains("ended early")));
     assert_eq!(calls[3], Call::Finished);
+    assert_eq!(np.closed.load(Ordering::SeqCst), 1, "session over: player may close");
 }
 
 #[test]

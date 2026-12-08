@@ -248,6 +248,8 @@ pub struct SubSpec {
     pub language: Option<String>,
     pub forced: bool,
     pub hearing_impaired: bool,
+    /// Format as Plex/our db knows it ("srt", "ass", "vtt", ...), if known.
+    pub codec: Option<String>,
 }
 
 impl SubSpec {
@@ -262,6 +264,7 @@ impl SubSpec {
             language: s.language.clone(),
             forced: s.forced,
             hearing_impaired: s.hearing_impaired,
+            codec: s.codec.clone(),
         }
     }
 
@@ -311,6 +314,7 @@ pub fn plex_sub_specs(base: &str, streams: &[StreamInfo]) -> Vec<SubSpec> {
                 language: s.language_code.clone(),
                 forced: s.forced,
                 hearing_impaired: s.hearing_impaired,
+                codec: s.codec.clone(),
             })
         })
         .collect()
@@ -477,6 +481,7 @@ mod tests {
             language: Some(lang.into()),
             forced,
             hearing_impaired: hi,
+            codec: None,
         };
         let prefs = vec!["no".to_string(), "en".to_string()];
         let subs = vec![

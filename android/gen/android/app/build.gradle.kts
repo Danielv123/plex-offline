@@ -69,7 +69,23 @@ rust {
     rootDirRel = "../../../"
 }
 
+// Media3 (ExoPlayer) for the built-in player (PlayerActivity.kt). Kept on the 1.9 line so it
+// matches the prebuilt FFmpeg audio decoder below.
+val media3Version = "1.9.4"
+// Prebuilt Media3 FFmpeg audio decoder (Jellyfin's build of the official extension, GPL-3.0):
+// AC-3, E-AC-3, DTS, TrueHD, ... which most phones can't decode themselves. Picked up by
+// ExoPlayer automatically when present. Disable with -Pplexoffline.ffmpegAudio=false
+// (or in gradle.properties) if the license doesn't fit your distribution.
+val ffmpegAudio = (findProperty("plexoffline.ffmpegAudio") ?: "true").toString().toBoolean()
+
 dependencies {
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-ui:$media3Version")
+    implementation("androidx.media3:media3-session:$media3Version")
+    implementation("androidx.media3:media3-datasource:$media3Version")
+    if (ffmpegAudio) {
+        implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
+    }
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.activity:activity-ktx:1.10.1")

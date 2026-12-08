@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Cleartext HTTP only to the app's own local UI server (127.0.0.1). Everything else
-     (plex.tv, Plex servers) must use HTTPS from the Java/WebView side. The Rust core's own
-     HTTP client is not subject to this file. -->
+<!-- Cleartext HTTP is allowed because the built-in player (ExoPlayer, Java networking) streams
+     original files from Plex servers, and servers on a LAN are often reached over plain
+     http://<ip>:32400 - exactly as the Rust core's own HTTP client (not subject to this file)
+     already does for downloads. The WebView cannot navigate anywhere but the app's local UI on
+     127.0.0.1 (android/src/lib.rs cancels every other navigation), so this does not widen
+     what the UI loads. plex.tv is always HTTPS. -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

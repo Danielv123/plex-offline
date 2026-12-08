@@ -37,6 +37,10 @@ pub struct NativeSubtitle {
     pub hearing_impaired: bool,
     /// Select this track at start (the preferred-language pick; at most one is selected).
     pub selected: bool,
+    /// Format ("srt", "ass", "ssa", "vtt", ...): Plex's codec, else the file extension.
+    /// Needed for URLs without an extension (`/library/streams/123`).
+    #[serde(default)]
+    pub codec: Option<String>,
 }
 
 /// What to play. Serialised as JSON for the Kotlin side.
@@ -116,6 +120,20 @@ pub trait NativePlayer: Send + Sync + 'static {
     fn stop(&self, session_id: u64);
     fn set_paused(&self, session_id: u64, paused: bool) -> Result<()>;
     fn seek(&self, session_id: u64, position_ms: i64) -> Result<()>;
+    /// The session is over (its last `Ended` was handled and no next episode follows):
+    /// the player may close its UI. Not called between autoplayed episodes.
+    fn closed(&self, _session_id: u64) {}
+}
+
+/// The subtitle's format: the known codec, else the extension of the file/URL path.
+fn sub_codec(s: &SubSpec) -> Option<String> {
+    if let Some(c) = s.codec.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        return Some(c.to_ascii_lowercase());
+    }
+    let path = s.url.split(['?', '#']).next().unwrap_or("");
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !ext.is_empty() && ext.len() <= 5).then(|| ext.to_ascii_lowercase())
 }
 
 /// Parse mpv's `http-header-fields` list ("A: 1,B: 2") into a map.
@@ -168,6 +186,7 @@ pub fn to_native(
                 forced: s.forced,
                 hearing_impaired: s.hearing_impaired,
                 selected: chosen == Some(i),
+                codec: sub_codec(s),
             })
             .collect(),
         audio_languages: audio_languages.to_vec(),
@@ -460,6 +479,7 @@ impl NativeSession {
             cv.notify_all();
         }
         self.rep.finished(self.id);
+        self.backend.closed(self.id);
     }
 
     fn emit(&self) {

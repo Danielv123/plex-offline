@@ -88,12 +88,14 @@ NativePlayRequest {
   uri: String,                // absolute file path, or http(s) URL of the original file
   headers: {String: String},  // X-Plex-Token etc. for the stream AND remote subtitles; never log
   start_ms: i64, duration_ms: i64 (0 = unknown),
-  subtitles: [{uri, language?, title, forced, hearing_impaired, selected}],  // local paths or URLs
+  subtitles: [{uri, language?, title, forced, hearing_impaired, selected,  // local paths or URLs
+               codec?}],     // "srt" | "ass" | "vtt" ...: Plex's codec, else the file extension
   audio_languages: [String], subtitle_languages: [String],  // preference order (ISO 639-1/2)
   message: String?            // show briefly once playing ("Next: S01E03 - ...")
 }
 trait NativePlayer { name(); available() -> Result<()>; play(&req) -> Result<()>;
-                     stop(session_id); set_paused(session_id, bool); seek(session_id, ms) }
+                     stop(session_id); set_paused(session_id, bool); seek(session_id, ms);
+                     closed(session_id) /* session over, no autoplay follows: close the UI */ }
 ```
 
 Events go back through `Player::native_event(session_id, NativePlayerEvent)` (JSON, `type` tag):
@@ -108,7 +110,42 @@ reached the real end (logic::reached_real_end) reports the full duration (= watc
 the next episode (prefetched ~60 s before the end) in the same session; an early `eof`/`error`
 keeps the position and warns. Stream reconnects are the platform player's job (ExoPlayer retries).
 If `stop` gets no `ended` within 5 s, the last known position is reported anyway.
-Android today: `AndroidPlayer` → Kotlin `PlayerBridge`, a stub answering "not available yet".
+When the session is over (stopped, error, or an `eof` with nothing to autoplay) `closed` is called
+so the platform can close its player UI; between autoplayed episodes it is not.
+
+Android: `AndroidPlayer` → JNI → Kotlin `PlayerBridge` → `PlayerActivity` (Media3 ExoPlayer +
+PlayerView, `media3Version` in `app/build.gradle.kts`):
+- `PlayerBridge.play/command` return at once and post to the main thread. If the activity is open
+  the new request replaces the media in place (autoplay: no flicker, shows "Next: ..."), else the
+  activity is started (from the application context) and picks the request up in `onCreate`; a
+  request no activity picks up within 15 s ends as `error`. Events go out through one
+  single-thread executor → `NativeBridge.nativeOnPlayerEvent` → the Rust `player-events` worker.
+  After `stop`/`close`/`eof` the activity closes ~1 s later unless a new request arrives (so
+  "play another item" while open reuses it); after an `eof` it waits up to 30 s for the next one.
+- Local files via `file://`; streams via `DefaultHttpDataSource` with the request headers
+  (the token is never logged; `PlayRequest.toString` omits headers), 12 load retries with
+  backoff. Cleartext HTTP is allowed by the network security config because LAN Plex servers are
+  often plain http (the WebView can still only navigate to the local UI).
+- Tracks: preferred audio/subtitle languages from the request; the core's `selected` sidecar is
+  forced with a track-selection override once tracks are known; otherwise ExoPlayer's rules
+  (preferred language, default flag, forced tracks matching the audio language). Sidecar
+  SRT/VTT/ASS/SSA/TTML (image sidecars are skipped). "Audio" / "Subtitles" in the player's top
+  bar open Media3's track selection dialog with tracks named by their titles (PlayerView's own
+  subtitle button would show only "English", "English"); "None" turns subtitles off.
+  Subtitles are drawn white with an outline on a translucent box, SSA positions/styles kept.
+- Decoding: hardware first with decoder fallback; after a decoder error mid-playback the player
+  is rebuilt once with software decoders first at the same position. Unplayable video (no
+  supported decoder) ends as `error` "This video's format can't be played on this device:
+  <codec>"; unplayable audio shows a warning. The FFmpeg audio extension (Jellyfin's prebuilt
+  `org.jellyfin.media3:media3-ffmpeg-decoder`, GPL-3.0, optional via
+  `-Pplexoffline.ffmpegAudio=false`) adds AC-3/E-AC-3/DTS/TrueHD audio (and an FFmpeg video
+  renderer); ExoPlayer loads them by reflection (`EXTENSION_RENDERER_MODE_ON`: only for formats
+  no device decoder handles).
+- Lifecycle: back / closing PiP / destroy = `ended stopped` at the current position;
+  backgrounding pauses unless in picture-in-picture (Android 8+: entered on home while playing,
+  auto-enter on 12+); audio focus and becoming-noisy pause it; the screen stays on while
+  playing; sensor-landscape, immersive; double-tap left/right third = -/+10 s; a MediaSession
+  gives lock-screen/Bluetooth controls while the player is open.
 
 ## Android (`android/`)
 - `src/lib.rs` (`#[tauri::mobile_entry_point] run`): starts the core once per process

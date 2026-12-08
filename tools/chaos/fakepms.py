@@ -1,6 +1,8 @@
 """Fake Plex Media Server with fault injection (stdlib only).
 
-usage: python fakepms.py <port> <statedir>
+usage: python fakepms.py <port> <statedir> [--real <dir>]
+--real <dir>: serve the playable test videos made by mkrealmedia.py (<dir>/manifest.json) for the
+rating keys listed there (real bytes, durations, audio/subtitle streams and sidecar subtitles).
 Control: GET /_ctl/state, /_ctl/faults?on=0|1, /_ctl/watch?rk=..&watched=1, /_ctl/flip?rk=..,
 /_ctl/served (live served-bytes counters), /_ctl/shrink?rk=..&size=..&at_fraction=.. (arm an in-place
 shrink: once that many bytes of rk were served, the same part key serves a new, smaller version).
@@ -23,6 +25,20 @@ import gen  # noqa: E402
 
 PORT = int(sys.argv[1])
 SDIR = sys.argv[2]
+# rk -> manifest entry (+ "path", "sidecar_ids") for real, playable media (see mkrealmedia.py).
+REAL = {}
+REAL_SUBS = {}  # sidecar stream id -> (path, content type)
+if "--real" in sys.argv:
+    _rdir = os.path.abspath(sys.argv[sys.argv.index("--real") + 1])
+    with open(os.path.join(_rdir, "manifest.json")) as _f:
+        REAL = json.load(_f)
+    for _rk, _m in REAL.items():
+        _m["path"] = os.path.join(_rdir, _m["file"])
+        _m["size"] = os.path.getsize(_m["path"])
+        for _k, _sc in enumerate(_m.get("sidecars", [])):
+            _sid = 95000 + int(_rk) % 10000 * 10 + _k
+            _sc["id"] = _sid
+            REAL_SUBS[str(_sid)] = (os.path.join(_rdir, _sc["file"]), "text/plain; charset=utf-8")
 STATE_FILE = os.path.join(SDIR, "state.json")
 LOG_FILE = os.path.join(SDIR, "fakepms.log")
 LOCK = threading.RLock()
@@ -66,7 +82,25 @@ for _k, _v in default_state().items():
 
 
 def size_of(rk):
+    if rk in REAL:
+        return REAL[rk]["size"]
     return int(STATE["size"].get(rk, gen.ITEMS[rk]["size"]))
+
+
+def duration_of(rk):
+    return REAL[rk]["duration_ms"] if rk in REAL else 1_500_000
+
+
+def read_real(rk, a, b):
+    with open(REAL[rk]["path"], "rb") as f:
+        f.seek(a)
+        left = b - a + 1
+        while left > 0:
+            piece = f.read(min(left, gen.BLOCK))
+            if not piece:
+                return
+            left -= len(piece)
+            yield piece
 
 
 def save_state():
@@ -141,6 +175,21 @@ def watch_fields(rk):
 
 def media(rk, full):
     it = gen.ITEMS[rk]
+    if rk in REAL:
+        m = REAL[rk]
+        part = {"id": it["part_id"], "key": part_key(rk), "size": size_of(rk), "container": m["container"],
+                "file": f"/data/{m['file']}", "duration": m["duration_ms"]}
+        if full:
+            streams = []
+            for k, st in enumerate(m["streams"]):
+                streams.append(dict(st, id=it["sub_id"] * 10 + 1 + k))
+            for sc in m.get("sidecars", []):
+                streams.append({"id": sc["id"], "streamType": 3, "codec": sc["codec"],
+                                "languageCode": sc["languageCode"], "forced": bool(sc.get("forced")),
+                                "key": f"/library/streams/{sc['id']}", "displayTitle": sc["displayTitle"]})
+            part["Stream"] = streams
+        return [{"id": it["part_id"] + 100000, "container": m["container"], "duration": m["duration_ms"],
+                 "Part": [part]}]
     part = {"id": it["part_id"], "key": part_key(rk), "size": size_of(rk), "container": "mkv",
             "file": f"/data/{rk}.mkv", "duration": 1_500_000}
     if full:
@@ -169,7 +218,7 @@ def item_meta(rk, full=False):
     if not it:
         return None
     base = {"ratingKey": rk, "key": f"/library/metadata/{rk}", "type": it["kind"], "title": it["title"],
-            "duration": 1_500_000, "summary": f"Summary of {it['title']}",
+            "duration": duration_of(rk), "summary": f"Summary of {it['title']}",
             "Media": media(rk, full), "Guid": [{"id": f"imdb://tt{rk}"}]}
     if it["kind"] == "episode":
         base.update({"grandparentTitle": gen.SHOW_TITLE, "grandparentRatingKey": gen.SHOW_RK,
@@ -311,6 +360,10 @@ class H(BaseHTTPRequestHandler):
             return self.err(404, "unknown metadata path")
         if path.startswith("/library/streams/"):
             sid = path.rsplit("/", 1)[1].split(".")[0]
+            if sid in REAL_SUBS:
+                p, ctype = REAL_SUBS[sid]
+                with open(p, "rb") as f:
+                    return self.send_bytes(f.read(), ctype)
             rk = gen.SUB_TO_RK.get(sid)
             if not rk:
                 return self.err(404)
@@ -403,7 +456,7 @@ class H(BaseHTTPRequestHandler):
                     f"etag {etag(rk)}")
             fl = STATE["flip"]
             served = STATE["served"].get(rk, 0)
-            if not fl["done"] and fl["rk"] == rk and served >= size * fl["at_fraction"]:
+            if rk not in REAL and not fl["done"] and fl["rk"] == rk and served >= size * fl["at_fraction"]:
                 STATE["version"][rk] += 1
                 fl["done"] = True
                 save_state()
@@ -443,7 +496,8 @@ class H(BaseHTTPRequestHandler):
                 fault = ("stall", random.randint(0, n - 1), random.uniform(*f["stall_short"]))
         log(f"PART {rk} v{version} {status} range={rng} -> {a}-{b} fault={fault}")
         self.send_response(status)
-        self.send_header("Content-Type", "video/x-matroska")
+        self.send_header("Content-Type", "video/mp4" if REAL.get(rk, {}).get("container") == "mp4"
+                         else "video/x-matroska")
         self.send_header("Content-Length", str(n))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", tag)
@@ -453,7 +507,8 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         sent = 0
         stalled = False
-        for piece in gen.read_range(rk, version, a, b):
+        pieces = read_real(rk, a, b) if rk in REAL else gen.read_range(rk, version, a, b)
+        for piece in pieces:
             for off in range(0, len(piece), 16384):
                 chunk = piece[off:off + 16384]
                 if fault and fault[0] == "drop" and sent + len(chunk) > fault[1]:
@@ -506,6 +561,6 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     srv = Server(("127.0.0.1", PORT), H)
-    log(f"START fakepms on {PORT} pid={os.getpid()}")
+    log(f"START fakepms on {PORT} pid={os.getpid()} real={sorted(REAL)}")
     print(f"fakepms listening on {PORT}", flush=True)
     srv.serve_forever()

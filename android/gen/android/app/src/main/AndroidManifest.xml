@@ -39,6 +39,21 @@
             </intent-filter>
         </activity>
 
+        <!-- Built-in player (Media3). Picture-in-picture on Android 8+; configChanges keep the
+             player alive through rotation and PiP resizes. Its own task: relaunching the
+             singleTask MainActivity must not clear (and so stop) a running player. -->
+        <activity
+            android:name=".PlayerActivity"
+            android:exported="false"
+            android:taskAffinity="app.plexoffline.player"
+            android:autoRemoveFromRecents="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.plex_offline_android.Player"
+            android:screenOrientation="sensorLandscape"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|screenSize|smallestScreenSize|screenLayout|uiMode|density" />
+
         <service
             android:name=".DownloadJobService"
             android:permission="android.permission.BIND_JOB_SERVICE"

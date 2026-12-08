@@ -12,3 +12,5 @@ __pycache__/
 /tools/chaos/pms.pid
 /tools/chaos/*.log
 /tools/chaos/app_stdout.txt
+/tools/chaos/realmedia/
+/tools/chaos/srv-android/

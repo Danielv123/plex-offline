@@ -92,7 +92,7 @@ The same core runs in an Android app (Tauri 2, in `android/`, package `app.plexo
 - **Background downloads.** Downloads keep running when the app is in the background or the screen is off, with a progress notification such as "Downloading 2 of 5 · 1.2 MB/s". Android 14 and newer use a user-initiated data transfer job; older versions use a foreground service.
 - **Wi-Fi only.** By default the app downloads only on unmetered networks (Settings → *Download on Wi-Fi only*). On mobile data, queued downloads show "Waiting for Wi-Fi" and continue when Wi-Fi is back.
 - **Sign-in.** The PIN sign-in opens plex.tv in your browser.
-- **Playback** is not available on Android yet.
+- **Built-in player (Media3/ExoPlayer).** Plays downloads, or streams anything that isn't downloaded. It resumes where you left off, reports progress and "watched" like the desktop player, and auto-plays the next episode. It picks audio and subtitles by your preferred languages and shows downloaded subtitle files (SRT, VTT, ASS/SSA) as well as the ones inside the video. Use the buttons to switch audio and subtitle tracks or turn subtitles off. Double-tap left or right to skip 10 s. Leaving the app shows the video in picture-in-picture; otherwise playback pauses. Hardware decoding is used first, with software decoders as fallback. AC-3, E-AC-3, DTS and TrueHD audio is decoded by a bundled FFmpeg audio decoder (Jellyfin's prebuilt Media3 extension, GPL-3.0; build with `-Pplexoffline.ffmpegAudio=false` to leave it out).
 
 ### Building the APK
 
