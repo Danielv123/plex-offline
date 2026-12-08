@@ -17,10 +17,10 @@
   --sbh: var(--statusbar);
   /* Bottom tab bar (phones only) and the system insets of edge-to-edge apps. */
   --tabbar: 0px;
-  --safe-t: env(safe-area-inset-top, 0px);
-  --safe-b: env(safe-area-inset-bottom, 0px);
-  --safe-l: env(safe-area-inset-left, 0px);
-  --safe-r: env(safe-area-inset-right, 0px);
+  --safe-t: max(env(safe-area-inset-top, 0px), var(--sat, 0px));
+  --safe-b: max(env(safe-area-inset-bottom, 0px), var(--sab, 0px));
+  --safe-l: max(env(safe-area-inset-left, 0px), var(--sal, 0px));
+  --safe-r: max(env(safe-area-inset-right, 0px), var(--sar, 0px));
   /* Everything fixed at the bottom of the screen (tab bar + status bar). */
   --bottom-ui: calc(var(--tabbar) + var(--safe-b) + var(--sbh));
   color-scheme: dark;
