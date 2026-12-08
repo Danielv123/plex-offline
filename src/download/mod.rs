@@ -449,6 +449,27 @@ pub fn within_group(item: &Item) -> i64 {
 }
 
 impl DownloadManager {
+    /// Wait (bounded) until every running transfer has exited. Called at shutdown after the
+    /// app's shutdown token is cancelled, so the transfers' graceful path (flush buffered data,
+    /// final fsync, record durable ranges) can complete before the runtime is torn down.
+    pub async fn wait_stopped(&self, timeout: Duration) {
+        let tokens: Vec<CancellationToken> = lock(&self.inner.running)
+            .values()
+            .map(|r| r.finished.clone())
+            .collect();
+        if tokens.is_empty() {
+            return;
+        }
+        tracing::info!("waiting for {} download(s) to save their progress", tokens.len());
+        let all = async {
+            for t in tokens {
+                t.cancelled().await;
+            }
+        };
+        if tokio::time::timeout(timeout, all).await.is_err() {
+            tracing::warn!("some downloads did not stop within {timeout:?}");
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }

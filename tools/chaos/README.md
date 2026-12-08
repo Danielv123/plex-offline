@@ -13,6 +13,8 @@ This harness runs end-to-end reliability tests of the real `plex-offline.exe` ag
    - `lowspace 120`: raises `min_free_space_mb` above the free space, waits for the first pause, watches 120 s (exactly one low-space notice, no pause/resume flapping), then restores the value and checks the resume.
 7. `python verify.py --expect RK,.. --deleted RK,.. --scrobble-once RK`. This checks sha256 for every file against the generator (current version and size), the file names, the subtitle files, the user files, watched cleanup, scrobble counts, episode start order, and that no `.part` files are left.
 
+8. Interrupted-transfer durability (`durability.py`, results in `srv\durability.json`): `kills N 10 30` (hard kills; after each, the durable bytes, meaning `bytes_done` + the `download.ranges.*` ranges, must hold the right content and must grow; durable bytes must not be requested again), `graceful pause|shutdown`, `switchconn` (connections per file 4/1 alternating across pause/resume), `resent` (served bytes vs file size). `stoploss.py pause|shutdown|kill` reports, per stop, the bytes the server sent that were not durable afterwards (needs the fake server's `SENT` log lines). `appctl.py stop` shuts the app down gracefully (Ctrl+C to its own hidden console).
+
 On Git Bash, set `MSYS_NO_PATHCONV=1` before `appctl.py api ... /api/...`, or the path gets rewritten.
 
 `data\`, `media\`, `srv\` and `bin\` are generated and git ignores them.

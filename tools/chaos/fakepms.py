@@ -373,6 +373,8 @@ class H(BaseHTTPRequestHandler):
             elif path == "/_ctl/shrink":
                 STATE["shrink"] = {"rk": q["rk"], "size": int(q["size"]),
                                    "at_fraction": float(q.get("at_fraction", "0.5")), "done": False}
+            elif path == "/_ctl/noflip":
+                STATE["flip"]["done"] = True
             elif path == "/_ctl/flip":
                 rk = q["rk"]
                 STATE["version"][rk] += 1
@@ -461,6 +463,7 @@ class H(BaseHTTPRequestHandler):
                         sent += cut
                         self._count(rk, cut)
                     log(f"PART {rk} DROP after {sent} bytes")
+                    log(f"PART {rk} SENT {a}-{a + sent}")
                     self._abort()
                     return
                 if fault and fault[0] == "stall" and not stalled and sent + len(chunk) > fault[1]:
@@ -468,9 +471,14 @@ class H(BaseHTTPRequestHandler):
                     log(f"PART {rk} STALL {fault[2]:.0f}s after {sent} bytes")
                     time.sleep(fault[2])
                 BUCKET.take(len(chunk))
-                self.wfile.write(chunk)
+                try:
+                    self.wfile.write(chunk)
+                except OSError:
+                    log(f"PART {rk} SENT {a}-{a + sent} (client closed)")
+                    raise
                 sent += len(chunk)
                 self._count(rk, len(chunk))
+        log(f"PART {rk} SENT {a}-{a + sent}")
 
     def _count(self, rk, n):
         with LOCK:

@@ -126,6 +126,8 @@ fn main() -> anyhow::Result<()> {
 
     tracing::info!("shutting down");
     app.shutdown.cancel();
+    // Let running downloads flush and checkpoint what they have received.
+    rt.block_on(app.downloads.wait_stopped(std::time::Duration::from_secs(8)));
     // Close the player window and record the final position (blocking, bounded wait).
     app.player.shutdown();
     rt.shutdown_timeout(std::time::Duration::from_secs(5));

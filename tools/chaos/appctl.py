@@ -33,12 +33,53 @@ def env():
 
 def start():
     out = open(os.path.join(C, "app_stdout.txt"), "ab")
+    # Own (hidden) console: hard kills use taskkill; graceful stops send Ctrl+C to that console
+    # only (see stop_graceful), which reaches nothing but the app.
+    # The "ignore Ctrl+C" attribute is inherited; clear it so the app gets the event.
+    import ctypes
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
     p = subprocess.Popen([EXE, "--headless", "--data-dir", DATA], cwd=os.path.join(C, "bin"),
-                         stdout=out, stderr=subprocess.STDOUT, env=env(),
-                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                         stdout=out, stderr=subprocess.STDOUT, env=env(), startupinfo=si,
+                         creationflags=subprocess.CREATE_NEW_CONSOLE)
     with open(PIDFILE, "w") as f:
         f.write(str(p.pid))
     return p.pid
+
+
+_CTRL_C_HELPER = r"""
+import ctypes, sys
+k = ctypes.windll.kernel32
+pid = int(sys.argv[1])
+k.FreeConsole()
+if not k.AttachConsole(pid):
+    sys.exit(2)
+k.SetConsoleCtrlHandler(None, True)  # this helper ignores the event itself
+ok = k.GenerateConsoleCtrlEvent(0, 0)  # CTRL_C_EVENT to every process on the app's console
+sys.exit(0 if ok else 3)
+"""
+
+
+def stop_graceful(timeout=30):
+    """Ctrl+C to the app (graceful shutdown). Returns seconds until it exited, or None."""
+    if not os.path.exists(PIDFILE):
+        return None
+    pid = int(open(PIDFILE).read().strip())
+    t = time.time()
+    r = subprocess.run([sys.executable, "-c", _CTRL_C_HELPER, str(pid)], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    if r.returncode != 0:
+        return None
+    while time.time() - t < timeout:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True,
+                             text=True).stdout
+        if str(pid) not in out:
+            os.remove(PIDFILE)
+            return round(time.time() - t, 2)
+        time.sleep(0.2)
+    return None
 
 
 def kill():
@@ -121,6 +162,8 @@ if __name__ == "__main__":
         print(start())
     elif cmd == "kill":
         kill()
+    elif cmd == "stop":
+        print(stop_graceful())
     elif cmd == "pid":
         print(open(PIDFILE).read().strip() if os.path.exists(PIDFILE) else "")
     elif cmd == "pms-start":
