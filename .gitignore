@@ -8,3 +8,7 @@ target/
 /tools/chaos/srv/
 /tools/chaos/bin/
 __pycache__/
+/tools/chaos/app.pid
+/tools/chaos/pms.pid
+/tools/chaos/*.log
+/tools/chaos/app_stdout.txt

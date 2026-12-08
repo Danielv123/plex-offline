@@ -1,7 +1,9 @@
 """Fake Plex Media Server with fault injection (stdlib only).
 
 usage: python fakepms.py <port> <statedir>
-Control: GET /_ctl/state, /_ctl/faults?on=0|1, /_ctl/watch?rk=..&watched=1, /_ctl/flip?rk=..
+Control: GET /_ctl/state, /_ctl/faults?on=0|1, /_ctl/watch?rk=..&watched=1, /_ctl/flip?rk=..,
+/_ctl/served (live served-bytes counters), /_ctl/shrink?rk=..&size=..&at_fraction=.. (arm an in-place
+shrink: once that many bytes of rk were served, the same part key serves a new, smaller version).
 """
 import json
 import os
@@ -44,6 +46,9 @@ def default_state():
         },
         "flip": {"rk": gen.ep_rk(4), "at_fraction": 0.4, "done": False},
         "served": {},
+        "served_total": 0,
+        "size": {},
+        "shrink": {"rk": None, "at_fraction": 0.5, "size": 0, "done": False},
         "counts": {"scrobble": {}, "unscrobble": {}, "progress": {}, "timeline": {}},
     }
     # E01 already watched on the server (a day ago).
@@ -56,6 +61,12 @@ if os.path.exists(STATE_FILE):
         STATE = json.load(f)
 else:
     STATE = default_state()
+for _k, _v in default_state().items():
+    STATE.setdefault(_k, _v)
+
+
+def size_of(rk):
+    return int(STATE["size"].get(rk, gen.ITEMS[rk]["size"]))
 
 
 def save_state():
@@ -130,7 +141,7 @@ def watch_fields(rk):
 
 def media(rk, full):
     it = gen.ITEMS[rk]
-    part = {"id": it["part_id"], "key": part_key(rk), "size": it["size"], "container": "mkv",
+    part = {"id": it["part_id"], "key": part_key(rk), "size": size_of(rk), "container": "mkv",
             "file": f"/data/{rk}.mkv", "duration": 1_500_000}
     if full:
         part["Stream"] = [
@@ -356,6 +367,12 @@ class H(BaseHTTPRequestHandler):
                     w["lastViewedAt"] = now_s()
                 else:
                     STATE["watch"][rk] = {"viewCount": 0, "viewOffset": 0, "lastViewedAt": None}
+            elif path == "/_ctl/served":
+                return self.send_json({"total": STATE["served_total"], "per_rk": STATE["served"],
+                                       "t": time.time()})
+            elif path == "/_ctl/shrink":
+                STATE["shrink"] = {"rk": q["rk"], "size": int(q["size"]),
+                                   "at_fraction": float(q.get("at_fraction", "0.5")), "done": False}
             elif path == "/_ctl/flip":
                 rk = q["rk"]
                 STATE["version"][rk] += 1
@@ -369,9 +386,19 @@ class H(BaseHTTPRequestHandler):
         rk = gen.PART_TO_RK.get(pid)
         if not rk:
             return self.err(404, "no part")
-        size = gen.ITEMS[rk]["size"]
         f = STATE["faults"]
         with LOCK:
+            size = size_of(rk)
+            sh = STATE["shrink"]
+            served = STATE["served"].get(rk, 0)
+            if not sh["done"] and sh["rk"] == rk and served >= size * sh["at_fraction"]:
+                STATE["version"][rk] += 1
+                STATE["size"][rk] = sh["size"]
+                sh["done"] = True
+                size = sh["size"]
+                save_state()
+                log(f"SHRINK {rk} after {served} bytes served -> v{STATE['version'][rk]} size {size} "
+                    f"etag {etag(rk)}")
             fl = STATE["flip"]
             served = STATE["served"].get(rk, 0)
             if not fl["done"] and fl["rk"] == rk and served >= size * fl["at_fraction"]:
@@ -432,7 +459,7 @@ class H(BaseHTTPRequestHandler):
                     if cut > 0:
                         self.wfile.write(chunk[:cut])
                         sent += cut
-                    self._count(rk, sent)
+                        self._count(rk, cut)
                     log(f"PART {rk} DROP after {sent} bytes")
                     self._abort()
                     return
@@ -441,17 +468,14 @@ class H(BaseHTTPRequestHandler):
                     log(f"PART {rk} STALL {fault[2]:.0f}s after {sent} bytes")
                     time.sleep(fault[2])
                 BUCKET.take(len(chunk))
-                try:
-                    self.wfile.write(chunk)
-                except OSError:
-                    self._count(rk, sent)
-                    raise
+                self.wfile.write(chunk)
                 sent += len(chunk)
-        self._count(rk, sent)
+                self._count(rk, len(chunk))
 
     def _count(self, rk, n):
         with LOCK:
             STATE["served"][rk] = STATE["served"].get(rk, 0) + n
+            STATE["served_total"] = STATE.get("served_total", 0) + n
 
     def _abort(self):
         self.close_connection = True

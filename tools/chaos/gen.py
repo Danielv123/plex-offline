@@ -52,8 +52,9 @@ def read_range(rk, version, a, b):
         i += 1
 
 
-def sha256_of(rk, version):
-    size = ITEMS[rk]["size"]
+def sha256_of(rk, version, size=None):
+    """sha256 of version `version` of rk's content; `size` overrides the size (shrunk file)."""
+    size = ITEMS[rk]["size"] if size is None else size
     h = hashlib.sha256()
     for piece in read_range(rk, version, 0, size - 1):
         h.update(piece)

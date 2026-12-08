@@ -10,8 +10,11 @@ C = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(C, "bin", "plex-offline.exe")
 DATA = os.path.join(C, "data")
 MEDIA = os.path.join(C, "media")
+SRV = os.path.join(C, "srv")
 PIDFILE = os.path.join(C, "app.pid")
+PMS_PIDFILE = os.path.join(SRV, "pms.pid")
 PMS_PORT = 32555
+PMS = f"http://127.0.0.1:{PMS_PORT}"
 
 
 def env():
@@ -46,6 +49,39 @@ def kill():
         subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True)
     os.remove(PIDFILE)
     time.sleep(0.5)
+
+
+def pms_start():
+    os.makedirs(SRV, exist_ok=True)
+    out = open(os.path.join(SRV, "stdout.txt"), "ab")
+    p = subprocess.Popen([sys.executable, os.path.join(C, "fakepms.py"), str(PMS_PORT), SRV],
+                         cwd=C, stdout=out, stderr=subprocess.STDOUT,
+                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    with open(PMS_PIDFILE, "w") as f:
+        f.write(str(p.pid))
+    for _ in range(40):
+        try:
+            pms("/_ctl/served")
+            break
+        except Exception:
+            time.sleep(0.25)
+    return p.pid
+
+
+def pms_kill():
+    """Kill only the fake PMS this harness started (pidfile)."""
+    if not os.path.exists(PMS_PIDFILE):
+        return
+    pid = open(PMS_PIDFILE).read().strip()
+    if pid:
+        subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True)
+    os.remove(PMS_PIDFILE)
+    time.sleep(0.5)
+
+
+def pms(path, timeout=10):
+    with urllib.request.urlopen(PMS + path, timeout=timeout) as r:
+        return json.loads(r.read() or b"null")
 
 
 def base():
@@ -85,6 +121,14 @@ if __name__ == "__main__":
         print(start())
     elif cmd == "kill":
         kill()
+    elif cmd == "pid":
+        print(open(PIDFILE).read().strip() if os.path.exists(PIDFILE) else "")
+    elif cmd == "pms-start":
+        print(pms_start())
+    elif cmd == "pms-kill":
+        pms_kill()
+    elif cmd == "pms":
+        print(json.dumps(pms(sys.argv[2]), indent=1))
     elif cmd == "api":
         body = json.loads(sys.argv[4]) if len(sys.argv) > 4 else None
         print(json.dumps(api(sys.argv[2], sys.argv[3], body), indent=1))
