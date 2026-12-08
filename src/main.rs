@@ -5,15 +5,7 @@
 //!   --headless          no tray icon; run until Ctrl+C (testing / servers)
 //!   --data-dir <path>   use this data directory (db, logs, cache)
 //!   --autostart         started by Windows at logon: don't open the browser
-mod app;
-mod db;
-mod download;
-mod model;
-mod player;
-mod plex;
-mod subs;
-mod sync;
-mod web;
+use plex_offline_core::{app, db, web};
 
 use std::path::PathBuf;
 

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Reliable offline downloads and playback for Plex on Windows"
 
+[lib]
+name = "plex_offline_core"
+path = "src/lib.rs"
+
 [[bin]]
 name = "plex-offline"
 path = "src/main.rs"
