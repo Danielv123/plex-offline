@@ -162,8 +162,16 @@ PlayerView, `media3Version` in `app/build.gradle.kts`):
   persisted, RECEIVE_BOOT_COMPLETED). Both paths call `core::start_with` (idempotent, one per
   process). If the activity is destroyed (BACK) while the process lives, a relaunch arrives as
   `RunEvent::ActivityRequested` and a new window is attached to that activity.
-- Web security is unchanged: the webview's Host/Origin are `127.0.0.1:<port>`; the network
-  security config allows cleartext only to 127.0.0.1/localhost.
+- Web security is unchanged: the webview's Host/Origin are `127.0.0.1:<port>`, and it cannot
+  navigate anywhere else. The network security config permits cleartext for the Media3 player
+  (LAN servers on http://<ip>:32400); release builds are not debuggable (no WebView remote
+  debugging) and are signed with the key in `android/keystore/` (git-ignored, see README).
+- Edge-to-edge (`MainActivity`, `WebShell.kt`): transparent bars with light icons over the dark
+  UI; the page draws behind them and gets the insets as CSS variables `--sat/--sab/--sal/--sar`
+  (CSS px; `--sab` is 0 while the keyboard is open, the page is resized above it instead) because
+  Android WebView often reports `env(safe-area-inset-*)` as 0. `configChanges` keeps the activity
+  through rotation/font size/dark mode/locale changes; the system font scale maps to the
+  WebView text zoom.
 - `src/bridge.rs` (JNI) ↔ `NativeBridge.kt`: Rust calls static Kotlin methods through the
   application context's class loader (works without an activity); Kotlin calls
   `nativeOnNetwork`, `nativeKick`, `nativeIsCoreRunning`, `nativeStartHeadless`,
@@ -180,7 +188,27 @@ PlayerView, `media3Version` in `app/build.gradle.kts`):
   Wi-Fi lock while running (+ partial wake lock for the service; jobs hold one already).
   Completion notifications come from `app/notify.rs` → `Notifications.showEvent`.
 - `NetworkMonitor.kt`: `registerDefaultNetworkCallback` → connected/metered → core
-  (`app::network_changed`: Wi-Fi-only gating, kick downloads/sync/subtitles).
+  (`app::network_changed`: Wi-Fi-only gating, kick downloads/sync/subtitles). A network that is
+  blocked for the app (Doze, data saver: `onBlockedStatusChanged`) counts as disconnected.
+- While the app is closed (`Background.kt`, `BackgroundJobService.kt`): transfers may run only
+  while an activity is visible, the user-initiated job / foreground service runs, or a
+  *background window* job runs; otherwise Kotlin calls `nativeSetDownloadsAllowed(false)` and the
+  core holds them (`DownloadManager::hold_and_checkpoint`: running transfers stop gracefully at
+  their byte-exact resume point; status "Continues in the background in short bursts; open the
+  app for full speed"). Windows are regular JobScheduler jobs (~10 min each, we use 9):
+  `JOB_PERIODIC` 4712 every `background_sync_hours` (default 2) starts the core headless, runs a
+  sync pass (`app::sync_now`: pull watch state, push pending, rules → enqueue) and downloads;
+  `JOB_WINDOW` 4713 is a one-off "continue soon" (expedited on 12+) scheduled when work is left,
+  plus a 15-min safety net kept pending while downloads run (restarts the core if the process
+  dies). Both need an unmetered network when Wi-Fi-only is on, optionally charging
+  (`background_charging_only`), are persisted, and are re-planned by `BootReceiver` on
+  BOOT_COMPLETED / MY_PACKAGE_REPLACED. Inside a window `DownloadWork` tries to promote to the
+  foreground job/service: Android allows that from the background on 8–11, and on 12+ only for
+  apps exempt from battery optimizations; otherwise progress comes in windows. The dataSync
+  service is START_STICKY, so a killed process is restarted by the system on 8–11.
+- Battery: `/api/platform` → `power {ignoring_battery_optimizations, background_restricted,
+  power_save_mode, device_idle}`, `POST /api/battery-settings` opens the system "let app always
+  run in background" prompt (or the app's settings page when restricted/exempt).
 - Back button: the webview history (hash routes) via Wry's back handler.
 
 ## Contracts

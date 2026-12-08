@@ -7,6 +7,14 @@ plugins {
     id("rust")
 }
 
+// Release signing: android/keystore/keystore.properties (created by tools/android-build.ps1
+// -Release on first use; git-ignored). Without it release APKs are left unsigned.
+val keystoreDir = rootProject.file("../../keystore")
+val keystoreProperties = Properties().apply {
+    val f = File(keystoreDir, "keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
 val tauriProperties = Properties().apply {
     val propFile = file("tauri.properties")
     if (propFile.exists()) {
@@ -25,6 +33,16 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    signingConfigs {
+        if (keystoreProperties.getProperty("storeFile") != null) {
+            create("release") {
+                storeFile = File(keystoreDir, keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "false"
@@ -39,6 +57,10 @@ android {
             }
         }
         getByName("release") {
+            // Not debuggable: no WebView remote debugging, no run-as.
+            isDebuggable = false
+            isJniDebuggable = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             optimization {
                enable = true
             }

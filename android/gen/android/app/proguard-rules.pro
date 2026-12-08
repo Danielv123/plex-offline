@@ -19,3 +19,7 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Rust (android/src/bridge.rs) calls NativeBridge's static methods by name through JNI and
+# implements its `native*` functions: R8 must not rename or drop any of them.
+-keep class app.plexoffline.NativeBridge { *; }

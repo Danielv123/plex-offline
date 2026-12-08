@@ -121,4 +121,6 @@ adb shell am start -n app.plexoffline/.MainActivity
 adb logcat -s PlexOffline        # app log (also written to the log files in the app's data folder)
 ```
 
-Release APKs (`-Release`) must be signed with your own keystore (`apksigner`) before they can be installed.
+Release builds (`-Release`) produce signed, stripped APKs per ABI (`plex-offline-arm64-v8a-release.apk` for phones, `plex-offline-x86_64-release.apk` for emulators; add `-Aab` for a Play bundle). The first release build creates a signing key in `android\keystore\` (`plex-offline-release.jks` plus `keystore.properties` with its random password; both git-ignored). **Back that folder up**: Android only installs an update over an app signed with the same key, so losing it means users must uninstall (and lose their downloads) to get a new version. A release build can't be installed over a debug build (different keys): uninstall the debug build first.
+
+While the app is closed it keeps content fresh on its own: a periodic background job (every 2 h by default, on Wi-Fi when "Wi-Fi only" is on, optionally only while charging) syncs watch state, applies your rules and downloads in short bursts. Exempting the app from battery optimization (Settings → "Battery settings…", or Android's app battery usage set to "Unrestricted") lets downloads run at full speed in the background on Android 12+.

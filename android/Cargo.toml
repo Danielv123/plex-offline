@@ -32,8 +32,10 @@ url = "2"
 jni = "0.21"
 ndk-context = "0.1"
 
+# Release APKs: small and fast enough (the engine is I/O bound). Symbols are stripped.
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 4
+opt-level = "s"
+lto = true
+codegen-units = 1
 strip = true
+debug = false

@@ -1,1 +1,3 @@
 /target/
+# Release signing key + its password (tools/android-build.ps1 -Release). Back it up!
+/keystore/
