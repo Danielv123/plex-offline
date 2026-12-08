@@ -241,7 +241,7 @@ struct Inner {
     server_backoff: Mutex<HashMap<String, Backoff>>,
     item_backoff: Mutex<HashMap<i64, Backoff>>,
     limiter: RateLimiter,
-    min_free: AtomicU64,
+    min_free: Arc<AtomicU64>,
     cfg: Mutex<TransferConfig>,
     backend: Mutex<Arc<dyn Backend>>,
     http: reqwest::Client,
@@ -323,7 +323,7 @@ impl Default for DownloadManager {
                 server_backoff: Mutex::new(HashMap::new()),
                 item_backoff: Mutex::new(HashMap::new()),
                 limiter: RateLimiter::default(),
-                min_free: AtomicU64::new(0),
+                min_free: Arc::new(AtomicU64::new(0)),
                 cfg: Mutex::new(TransferConfig::default()),
                 backend: Mutex::new(Arc::new(PlexBackend)),
                 http,
@@ -391,6 +391,45 @@ fn set_state_if(
 
 fn path_key(r: &ItemRef) -> String {
     format!("download.path.{}.{}", r.server_id, r.rating_key)
+}
+
+/// kv key of the durable ranges a segmented transfer recorded beyond `bytes_done`.
+fn ranges_key(r: &ItemRef) -> String {
+    format!("download.ranges.{}.{}", r.server_id, r.rating_key)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecordedRanges {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    total: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+/// Recorded ranges, if they were recorded for exactly this file version (validators + size).
+fn load_ranges(
+    app: &App,
+    r: &ItemRef,
+    etag: &Option<String>,
+    last_modified: &Option<String>,
+    total: Option<u64>,
+) -> Vec<(u64, u64)> {
+    let Some(rec) = app
+        .db
+        .kv_get(&ranges_key(r))
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<RecordedRanges>(&v).ok())
+    else {
+        return Vec::new();
+    };
+    let known = rec.etag.is_some() || rec.last_modified.is_some();
+    if known && rec.etag == *etag && rec.last_modified == *last_modified && Some(rec.total) == total
+    {
+        rec.ranges
+    } else {
+        Vec::new()
+    }
 }
 
 fn group_of(priority: i64) -> i64 {
@@ -706,6 +745,7 @@ impl DownloadManager {
             app.db.delete_download(id)?;
         }
         app.db.kv_delete(&path_key(&r))?;
+        app.db.kv_delete(&ranges_key(&r))?;
         lock(&self.inner.item_backoff).remove(&id);
         app.emit(AppEvent::DownloadStateChanged {
             id,
@@ -823,6 +863,7 @@ fn reconcile(app: &Arc<App>) -> Result<Option<usize>> {
             app.db
                 .set_download_state(d.id, DownloadState::Completed, None)?;
             let _ = app.db.kv_delete(&path_key(&r));
+            let _ = app.db.kv_delete(&ranges_key(&r));
             fixed += 1;
         }
     }
@@ -1467,10 +1508,33 @@ struct DbObserver {
     r: ItemRef,
     start_done: AtomicU64,
     progressed: std::sync::atomic::AtomicBool,
+    /// Validators of the data being written (stored with recorded ranges).
+    vals: Mutex<(Option<String>, Option<String>)>,
+}
+
+impl DbObserver {
+    fn set_ranges(&self, total: u64, extra: &[(u64, u64)]) {
+        let key = ranges_key(&self.r);
+        if extra.is_empty() {
+            let _ = self.app.db.kv_delete(&key);
+            return;
+        }
+        let (etag, last_modified) = lock(&self.vals).clone();
+        let rec = RecordedRanges {
+            etag,
+            last_modified,
+            total,
+            ranges: extra.to_vec(),
+        };
+        if let Ok(v) = serde_json::to_string(&rec) {
+            let _ = self.app.db.kv_set(&key, &v);
+        }
+    }
 }
 
 impl Observer for DbObserver {
     fn validators(&self, etag: Option<&str>, last_modified: Option<&str>) {
+        *lock(&self.vals) = (etag.map(String::from), last_modified.map(String::from));
         if let Err(e) = self
             .app
             .db
@@ -1480,6 +1544,8 @@ impl Observer for DbObserver {
         }
     }
     fn started(&self, offset: u64, total: u64) {
+        // Data may now be written anywhere past `offset`: old ranges are void until re-recorded.
+        let _ = self.app.db.kv_delete(&ranges_key(&self.r));
         self.start_done.store(offset, Ordering::Relaxed);
         let _ = self
             .app
@@ -1502,6 +1568,10 @@ impl Observer for DbObserver {
         });
     }
     fn checkpoint(&self, durable: u64, total: u64) {
+        self.checkpoint_ranges(durable, total, &[]);
+    }
+    fn checkpoint_ranges(&self, durable: u64, total: u64, extra: &[(u64, u64)]) {
+        self.set_ranges(total, extra);
         let _ = self
             .app
             .db
@@ -1517,6 +1587,7 @@ impl Observer for DbObserver {
     }
     fn restarted(&self, reason: &str) {
         tracing::warn!("download {}: restarting from 0: {reason}", self.id);
+        let _ = self.app.db.kv_delete(&ranges_key(&self.r));
         let _ = self.app.db.set_download_progress(self.id, 0, None);
     }
 }
@@ -1931,10 +2002,16 @@ async fn process(
             etag: cur.etag.clone(),
             last_modified: cur.last_modified.clone(),
             durable_hint: Some(cur.bytes_done.max(0) as u64),
+            durable_ranges: load_ranges(app, &r, &cur.etag, &cur.last_modified, expected),
         };
         let mut cfg = lock(&inner.cfg).clone();
         cfg.min_free_bytes = inner.min_free.load(Ordering::Relaxed);
-        cfg.connections = app.settings().download_connections_per_file.clamp(1, 16);
+        // Running transfers follow changes of the setting in their periodic space checks.
+        cfg.min_free_live = Some(inner.min_free.clone());
+        cfg.connections = app
+            .settings()
+            .download_connections_per_file
+            .clamp(1, transfer::MAX_CONNECTIONS);
         // Re-route when the sustained speed falls far below what the route benchmarked
         // (shared fairly between this server's running files), unless a bandwidth limit
         // below that is what slows us down.
@@ -1959,6 +2036,7 @@ async fn process(
             r: r.clone(),
             start_done: AtomicU64::new(0),
             progressed: Default::default(),
+            vals: Mutex::new((job.etag.clone(), job.last_modified.clone())),
         };
         let res =
             transfer::run_transfer(&inner.http, &job, &cfg, &inner.limiter, cancel, &obs).await;
@@ -2182,6 +2260,7 @@ async fn finish(
         None,
     );
     let _ = app.db.kv_delete(&path_key(&r));
+    let _ = app.db.kv_delete(&ranges_key(&r));
     tracing::info!("download {} completed: {path}", d.id);
     emit_state_id(app, d.id);
     app.subs.on_downloaded(app, &r);

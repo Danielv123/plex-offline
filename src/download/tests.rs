@@ -274,6 +274,18 @@ struct Rec {
     progress_calls: AtomicUsize,
     cancel_at: Mutex<Option<(u64, CancellationToken)>>,
     checkpoints: Mutex<Vec<u64>>,
+    /// Durable ranges beyond `durable` (segmented transfers).
+    ranges: Mutex<Vec<(u64, u64)>>,
+    /// Latest `received` reported by progress.
+    received: AtomicU64,
+}
+
+impl Rec {
+    /// Durable bytes in total (prefix + recorded ranges).
+    fn durable_total(&self) -> u64 {
+        self.durable.load(Ordering::Relaxed)
+            + lock(&self.ranges).iter().map(|(a, b)| b - a).sum::<u64>()
+    }
 }
 
 impl Observer for Rec {
@@ -281,21 +293,38 @@ impl Observer for Rec {
         *lock(&self.etag) = etag.map(String::from);
         *lock(&self.lm) = lm.map(String::from);
     }
-    fn progress(&self, _d: u64, _r: u64, _t: u64, _s: u64) {
+    fn progress(&self, _d: u64, r: u64, _t: u64, _s: u64) {
+        self.received.store(r, Ordering::Relaxed);
         self.progress_calls.fetch_add(1, Ordering::Relaxed);
     }
-    fn checkpoint(&self, durable: u64, _t: u64) {
+    fn started(&self, _o: u64, _t: u64) {
+        lock(&self.ranges).clear();
+    }
+    fn checkpoint_ranges(&self, durable: u64, t: u64, extra: &[(u64, u64)]) {
+        *lock(&self.ranges) = extra.to_vec();
+        self.record(durable, t);
+    }
+    fn checkpoint(&self, durable: u64, t: u64) {
+        lock(&self.ranges).clear();
+        self.record(durable, t);
+    }
+    fn restarted(&self, _r: &str) {
+        self.restarts.fetch_add(1, Ordering::Relaxed);
+        self.durable.store(0, Ordering::Relaxed);
+        lock(&self.ranges).clear();
+    }
+}
+
+impl Rec {
+    fn record(&self, durable: u64, _t: u64) {
         self.durable.store(durable, Ordering::Relaxed);
-        lock(&self.checkpoints).push(durable);
+        // Durable bytes overall (prefix + recorded ranges).
+        lock(&self.checkpoints).push(self.durable_total());
         if let Some((at, tok)) = &*lock(&self.cancel_at) {
             if durable >= *at {
                 tok.cancel();
             }
         }
-    }
-    fn restarted(&self, _r: &str) {
-        self.restarts.fetch_add(1, Ordering::Relaxed);
-        self.durable.store(0, Ordering::Relaxed);
     }
 }
 
@@ -315,6 +344,7 @@ fn test_cfg() -> TransferConfig {
         slow_window: Duration::from_secs(60),
         expected_bps: 0,
         space_check_interval: Duration::from_millis(100),
+        min_free_live: None,
         long_backoff_base: Duration::from_secs(2),
         long_backoff_cap: Duration::from_secs(4),
     }
@@ -343,6 +373,7 @@ fn job(mock: &Mock, path: &str, dir: &Path, size: Option<u64>, rec: &Rec) -> Tra
         etag: lock(&rec.etag).clone(),
         last_modified: lock(&rec.lm).clone(),
         durable_hint: Some(rec.durable.load(Ordering::Relaxed)),
+        durable_ranges: lock(&rec.ranges).clone(),
     }
 }
 
@@ -1065,6 +1096,7 @@ async fn download_manager_pause_resume_remove() {
     let part = naming::part_path(&fin);
     let len1 = std::fs::metadata(&part).unwrap().len();
     assert!(len1 > 0 && len1 < data.len() as u64);
+    let durable1 = env.app.db.download(id).unwrap().unwrap().bytes_done as u64;
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(
         std::fs::metadata(&part).unwrap().len(),
@@ -1077,7 +1109,9 @@ async fn download_manager_pause_resume_remove() {
     dm.resume(&env.app, id).unwrap();
     env.wait_for("completed", 20, |a| all_completed(a, &[id]))
         .await;
-    assert_eq!(min_start_after(&env.mock, requests_before), len1);
+    // Resume continues from the durable state (prefix + recorded ranges), not from 0.
+    let start = min_start_after(&env.mock, requests_before);
+    assert!(start >= durable1 && start > 0, "{start} vs {durable1}");
     assert_same_file(&fin, &data);
     // Subtitle sidecar gets removed with the files.
     let sub = fin.with_extension("en.srt");
@@ -1515,7 +1549,8 @@ async fn download_seg_parallel_byte_identical() {
     assert_eq!(n, data.len() as u64);
     assert_same_file(&final_of(dir.path()), &data);
     let log = mock.log();
-    assert_eq!(log.len(), 40, "one request per 512 KiB segment");
+    // About one request per 512 KiB segment (a few are split at the read-ahead window).
+    assert!((40..=56).contains(&log.len()), "{} requests", log.len());
     assert!(log.iter().all(|l| l.2 == 206));
     assert_eq!(rec.restarts.load(Ordering::Relaxed), 0);
     assert_eq!(lock(&rec.etag).as_deref(), Some("\"e40\""));
@@ -1579,10 +1614,21 @@ async fn download_seg_kill_midway_resumes_from_part_length() {
     let part = naming::part_path(&final_of(dir.path()));
     let part_len = std::fs::metadata(&part).unwrap().len();
     assert!(part_len >= 5 * MIB && part_len < 16 * MIB, "{part_len}");
-    assert_eq!(rec.durable.load(Ordering::Relaxed), part_len);
-    // The .part is a clean prefix of the file (written strictly in order).
+    // The durable prefix and every recorded range hold the right bytes; nothing was written
+    // beyond the bounded window past the prefix.
+    let prefix = rec.durable.load(Ordering::Relaxed);
+    let ranges = lock(&rec.ranges).clone();
     let got = std::fs::read(&part).unwrap();
-    assert!(got[..] == data[..part_len as usize]);
+    assert!(got[..prefix as usize] == data[..prefix as usize]);
+    for &(a, b) in &ranges {
+        assert!(
+            a > prefix && b <= part_len,
+            "{ranges:?} / {prefix} / {part_len}"
+        );
+        assert!(got[a as usize..b as usize] == data[a as usize..b as usize]);
+    }
+    assert!(part_len <= prefix + cfg.resume_window());
+    assert!(rec.durable_total() >= 5 * MIB);
     // Bounded read-ahead: nothing was requested beyond write position + window.
     let window = 4 * 512 * 1024;
     let n1 = mock.log().len();
@@ -1598,7 +1644,15 @@ async fn download_seg_kill_midway_resumes_from_part_length() {
     *lock(&rec.cancel_at) = None;
     let (_, errs) = run_until_done(&mock, p, dir.path(), Some(data.len() as u64), &rec, &cfg).await;
     assert!(errs.is_empty());
-    assert_eq!(min_start_after(&mock, n1), part_len);
+    // Resume continues each hole from its durable byte: nothing recorded is fetched again.
+    assert_eq!(min_start_after(&mock, n1), prefix);
+    for l in &mock.log()[n1..] {
+        let s = l.1.unwrap_or(0);
+        assert!(
+            !ranges.iter().any(|&(a, b)| s >= a && s < b),
+            "{s} in {ranges:?}"
+        );
+    }
     assert_same_file(&final_of(dir.path()), &data);
 }
 
@@ -1902,22 +1956,26 @@ async fn download_manager_picks_fastest_route_and_reroutes_when_slow() {
     assert!(kv.contains(&fast.base));
 
     // Mid-download the fast route degrades badly and the other one recovers: re-benchmark + switch.
-    let (e2, d2) = env.add_episode("srv", "62", "Routed", 1, 2, 12 * MIB as usize);
+    // (Degrade before e2 starts: it starts on the cached fast route, which no longer is.
+    // Waiting for progress first raced with e2 finishing at full speed.)
+    let (e2, d2) = env.add_episode("srv", "62", "Routed", 1, 2, 6 * MIB as usize);
     fast.add(e2.part_key.as_deref().unwrap(), (*d2).clone(), "etag-62");
+    // ~640 KB/s over 4 connections: far below its benchmark even on a loaded test machine.
+    fast.st.chunk_delay_ms.store(400, Ordering::Relaxed);
+    env.mock.st.chunk_delay_ms.store(0, Ordering::Relaxed);
+    let fast_before = fast.log().len();
     let i2 = env
         .app
         .downloads
         .enqueue(&env.app, &e2.item_ref(), None)
         .await
         .unwrap();
-    env.wait_for("e2 progress", 10, |a| {
-        a.db.download(i2).unwrap().unwrap().bytes_done > 0
-    })
-    .await;
-    fast.st.chunk_delay_ms.store(150, Ordering::Relaxed);
-    env.mock.st.chunk_delay_ms.store(0, Ordering::Relaxed);
     env.wait_for("e2", 30, |a| all_completed(a, &[i2])).await;
     assert_eq!(env.app.downloads.route_for("srv").unwrap().0, env.mock.base);
+    assert!(
+        fast.log().len() > fast_before,
+        "e2 started on the fast route"
+    );
     assert_same_file(
         Path::new(
             &env.app
@@ -2194,8 +2252,9 @@ async fn download_seg_unsynced_data_stays_bounded() {
     let cps = lock(&rec.checkpoints).clone();
     let mut prev = 0;
     for c in &cps {
+        // Unsynced data: one sync window plus what each connection buffers.
         assert!(
-            c - prev <= cfg.sync_bytes + cfg.segment_size,
+            c - prev <= cfg.sync_bytes + 6 * super::segmented::WRITE_CHUNK as u64 + MIB / 2,
             "unsynced span {} in {cps:?}",
             c - prev
         );
@@ -2467,6 +2526,7 @@ async fn download_live_partial_resume_matches_server() {
         etag: lock(&rec.etag).clone(),
         last_modified: lock(&rec.lm).clone(),
         durable_hint: Some(rec.durable.load(Ordering::Relaxed)),
+        durable_ranges: lock(&rec.ranges).clone(),
     };
     let cfg = TransferConfig {
         connections: 4,
@@ -2808,4 +2868,173 @@ async fn download_pending_deletes_spare_reused_paths() {
     let base_c = naming::final_path(&media, &c);
     add_pending_deletes(&env.app, std::slice::from_ref(&base_c));
     assert_ne!(target_path(&env.app, &c).unwrap(), base_c);
+}
+
+// ------------------------------------------------------------------ progress under interruptions
+
+/// Chaos regression: a slow server (~200 KB/s over 4 connections) and an interruption every
+/// few seconds, both abrupt (task dropped, no cleanup) and graceful (cancel). Durable progress
+/// must grow after every interruption and the file must complete byte-exact. (The old engine
+/// buffered whole segments in memory and saved nothing when interrupted more often than one
+/// segment took.)
+async fn interrupted_until_done(abrupt: bool) {
+    let mock = Mock::start().await;
+    let p = if abrupt {
+        "/library/parts/700/1/file.mkv"
+    } else {
+        "/library/parts/701/1/file.mkv"
+    };
+    let data = mock.add(p, gen(3 * MIB as usize / 2, 700), "e700");
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Arc::new(Rec::default());
+    let cfg = TransferConfig {
+        segment_size: 4 * MIB,
+        ..seg_cfg(4)
+    };
+    let limiter = Arc::new(RateLimiter::new(200 * 1024));
+    let mut last = 0u64;
+    for round in 0.. {
+        assert!(round < 20, "no completion after {round} interruptions");
+        let j = job(&mock, p, dir.path(), Some(data.len() as u64), &rec);
+        let cancel = CancellationToken::new();
+        let t = {
+            let (rec, cfg, limiter, cancel) =
+                (rec.clone(), cfg.clone(), limiter.clone(), cancel.clone());
+            tokio::spawn(
+                async move { run_transfer(&http(), &j, &cfg, &limiter, &cancel, &*rec).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        if abrupt {
+            t.abort();
+            let _ = t.await;
+        } else {
+            cancel.cancel();
+            match t.await.unwrap() {
+                Err(TransferError::Cancelled) => {}
+                Ok(_) => {}
+                r => panic!("{r:?}"),
+            }
+        }
+        if final_of(dir.path()).exists() {
+            break;
+        }
+        let now = rec.durable_total();
+        assert!(
+            now > last,
+            "round {round}: durable progress {now} did not grow from {last}"
+        );
+        last = now;
+    }
+    assert_same_file(&final_of(dir.path()), &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_progress_survives_abrupt_interruptions() {
+    interrupted_until_done(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_progress_survives_graceful_interruptions() {
+    interrupted_until_done(false).await;
+}
+
+/// A graceful stop in the middle of segments keeps everything received (less than one chunk
+/// may be in flight), and the resume continues each segment from where it stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_seg_graceful_stop_keeps_received_data() {
+    let mock = Mock::start().await;
+    let p = "/library/parts/702/1/file.mkv";
+    let data = mock.add(p, gen(8 * MIB as usize, 702), "e702");
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Rec::default();
+    let cfg = TransferConfig {
+        segment_size: 4 * MIB,
+        sync_interval: Duration::from_secs(3600), // only the stop's checkpoint counts
+        sync_bytes: 64 * MIB,
+        ..seg_cfg(4)
+    };
+    let limiter = RateLimiter::new(200 * 1024);
+    let cancel = CancellationToken::new();
+    let j = job(&mock, p, dir.path(), Some(data.len() as u64), &rec);
+    let stopper = {
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+            c.cancel();
+        })
+    };
+    let r = run_transfer(&http(), &j, &cfg, &limiter, &cancel, &rec).await;
+    stopper.await.unwrap();
+    assert_eq!(r, Err(TransferError::Cancelled));
+    let received = rec.received.load(Ordering::Relaxed);
+    let durable = rec.durable_total();
+    assert!(received > 300 * 1024, "received {received}");
+    // No segment (1 MiB+) finished, yet nothing received was lost.
+    assert!(
+        durable + 64 * 1024 >= received,
+        "durable {durable} vs received {received}"
+    );
+    let ranges = lock(&rec.ranges).clone();
+    assert!(ranges.len() >= 2, "{ranges:?}");
+    let n1 = mock.log().len();
+    let (_, errs) = run_until_done(
+        &mock,
+        p,
+        dir.path(),
+        Some(data.len() as u64),
+        &rec,
+        &seg_cfg(4),
+    )
+    .await;
+    assert!(errs.is_empty(), "{errs:?}");
+    for l in &mock.log()[n1..] {
+        let s = l.1.unwrap_or(0);
+        assert!(
+            !ranges.iter().any(|&(a, b)| s >= a && s < b),
+            "{s} in {ranges:?}"
+        );
+    }
+    assert_same_file(&final_of(dir.path()), &data);
+}
+
+/// Raising the free-space reserve affects transfers that are already running.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_running_transfer_follows_min_free_setting() {
+    for n in [1, 4] {
+        let mock = Mock::start().await;
+        let p = "/library/parts/703/1/file.mkv";
+        let data = mock.add(p, gen(4 * MIB as usize, 703), "e703");
+        let dir = tempfile::tempdir().unwrap();
+        transfer::set_test_free_space(dir.path(), Some(10 * MIB));
+        let rec = Rec::default();
+        let live = Arc::new(AtomicU64::new(MIB));
+        let cfg = TransferConfig {
+            min_free_bytes: MIB,
+            min_free_live: Some(live.clone()),
+            ..seg_cfg(n)
+        };
+        let limiter = RateLimiter::new(MIB);
+        let raise = {
+            let live = live.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                live.store(100 * MIB, Ordering::Relaxed);
+            })
+        };
+        let r = run_transfer(
+            &http(),
+            &job(&mock, p, dir.path(), Some(data.len() as u64), &rec),
+            &cfg,
+            &limiter,
+            &CancellationToken::new(),
+            &rec,
+        )
+        .await;
+        raise.await.unwrap();
+        assert!(
+            matches!(r, Err(TransferError::DiskFull(_))),
+            "connections={n}: {r:?}"
+        );
+    }
 }

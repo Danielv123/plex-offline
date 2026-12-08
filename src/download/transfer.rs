@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
+/// Upper bound of `connections` (the setting is clamped to this).
+pub const MAX_CONNECTIONS: u32 = 16;
+
 #[derive(Clone, Debug)]
 pub struct TransferConfig {
     /// Max time without receiving any body bytes before the connection is considered stalled.
@@ -43,6 +46,9 @@ pub struct TransferConfig {
     pub expected_bps: u64,
     /// How often the scheduler checks whether low-space pauses can resume.
     pub space_check_interval: Duration,
+    /// Live free-space reserve (the setting, updated while transfers run); overrides
+    /// `min_free_bytes` when set.
+    pub min_free_live: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Backoff for slow-to-heal conditions (scheduler `LongRetry`): base doubling to cap.
     pub long_backoff_base: Duration,
     pub long_backoff_cap: Duration,
@@ -65,6 +71,7 @@ impl Default for TransferConfig {
             slow_window: Duration::from_secs(60),
             expected_bps: 0,
             space_check_interval: Duration::from_secs(15),
+            min_free_live: None,
             long_backoff_base: Duration::from_secs(5 * 60),
             long_backoff_cap: Duration::from_secs(6 * 3600),
         }
@@ -76,15 +83,23 @@ impl TransferConfig {
     /// unsynced data is bounded by one sync interval worth of bytes plus one piece/buffer.
     /// Within this window we resume from the checkpoint (power-loss safety).
     pub fn resume_window(&self) -> u64 {
-        let seg = if self.connections > 1 {
-            self.segment_size
-        } else {
-            0
-        };
+        // Segmented: out-of-order writes stay within `connections * segment_size` past the
+        // contiguous written prefix, which itself is at most ~sync_bytes past the checkpoint.
+        // Sized for the most connections a previous session may have used, so a .part left by
+        // a segmented session is safe whatever engine/setting resumes it.
+        let seg = self.segment_size;
         self.sync_bytes
-            .max(seg.saturating_mul(self.connections as u64))
+            .saturating_add(seg.saturating_mul(MAX_CONNECTIONS as u64))
             + seg
             + (1 << 20)
+    }
+
+    /// Current free-space reserve: the live setting when attached, else `min_free_bytes`.
+    pub fn min_free(&self) -> u64 {
+        self.min_free_live
+            .as_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(self.min_free_bytes)
     }
 
     /// Long backoff (minutes -> hours) for the n-th consecutive slow-to-heal failure.
@@ -125,6 +140,10 @@ pub struct TransferJob {
     /// loss (where the file length may include unwritten blocks). Never trusted above the
     /// .part length.
     pub durable_hint: Option<u64>,
+    /// Segmented transfers: byte ranges `[a, b)` beyond `durable_hint` that were fsync'ed
+    /// (recorded via `Observer::checkpoint_ranges` for these validators and size). Only
+    /// trusted below the `.part` length and at or above the resume offset.
+    pub durable_ranges: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,13 +198,19 @@ impl std::error::Error for TransferError {}
 pub trait Observer: Send + Sync {
     /// The server's validators (store them; they are compared on the next resume).
     fn validators(&self, _etag: Option<&str>, _last_modified: Option<&str>) {}
-    /// Data is about to flow from `offset` of `total`.
+    /// Data is about to flow from `offset` of `total`. Previously recorded ranges no longer
+    /// apply until the next `checkpoint_ranges`.
     fn started(&self, _offset: u64, _total: u64) {}
     /// Throttled progress (every `progress_interval`). `done` is written to disk in order;
     /// `received` also counts fetched data still in memory (segmented transfers).
     fn progress(&self, _done: u64, _received: u64, _total: u64, _speed_bps: u64) {}
-    /// Everything up to `durable` is flushed and fsync'ed.
+    /// Everything up to `durable` is flushed and fsync'ed (and no ranges beyond it are).
     fn checkpoint(&self, _durable: u64, _total: u64) {}
+    /// Everything up to `durable` and every range in `extra` (`[a, b)`, beyond `durable`) is
+    /// flushed and fsync'ed. Persist both (pass `extra` back as `TransferJob::durable_ranges`).
+    fn checkpoint_ranges(&self, durable: u64, total: u64, _extra: &[(u64, u64)]) {
+        self.checkpoint(durable, total);
+    }
     /// The partial file was discarded and the transfer restarts from 0.
     fn restarted(&self, _reason: &str) {}
 }
@@ -386,11 +411,13 @@ pub async fn run_transfer(
     cancel: &CancellationToken,
     obs: &dyn Observer,
 ) -> Result<u64, TransferError> {
-    if cfg.connections > 1 {
+    // Recorded ranges (holes to fill) are only understood by the segmented engine.
+    if cfg.connections > 1 || !job.durable_ranges.is_empty() {
         if let Some(exp) = job.expected_size {
             let part_len = file_len(&job.part_path).await?;
-            let remaining = exp.saturating_sub(part_len.min(exp));
-            if remaining >= 2 * cfg.segment_size.max(1) {
+            let offset = resume_offset(part_len, job.durable_hint, cfg.resume_window());
+            let remaining = exp.saturating_sub(offset.min(exp));
+            if remaining >= 2 * cfg.segment_size.max(1) || !job.durable_ranges.is_empty() {
                 return super::segmented::run_segmented(http, job, cfg, limiter, cancel, obs).await;
             }
         }
@@ -512,7 +539,7 @@ pub(super) async fn run_single(
         }
         check_space(
             &dir,
-            cfg.min_free_bytes,
+            cfg.min_free(),
             job.expected_size.map(|e| e - offset.min(e)).unwrap_or(0),
         )
         .await?;
@@ -694,7 +721,7 @@ pub(super) async fn run_single(
                 obs.checkpoint(done, total);
                 since_sync = 0;
                 last_sync = Instant::now();
-                if let Err(e) = check_space(&dir, cfg.min_free_bytes, 0).await {
+                if let Err(e) = check_space(&dir, cfg.min_free(), 0).await {
                     return Err(e);
                 }
             }
