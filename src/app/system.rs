@@ -1,11 +1,15 @@
 //! OS integration: single instance, autostart, logging, free disk space.
-use anyhow::{bail, Context, Result};
+#[cfg(windows)]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Name of the per-user single-instance mutex.
 pub const SINGLETON_NAME: &str = "Local\\PlexOfflineSingleton";
 /// Registry value name under HKCU\...\Run.
+#[cfg(windows)]
 const RUN_VALUE: &str = "PlexOffline";
+#[cfg(windows)]
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// File in data_dir holding the UI URL of the running instance.
 const INSTANCE_FILE: &str = "instance-url.txt";
@@ -34,7 +38,20 @@ pub fn free_space(path: &Path) -> Option<u64> {
     let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
     (ok != 0).then_some(avail)
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut p: PathBuf = path.to_path_buf();
+    while !p.exists() {
+        p = p.parent()?.to_path_buf();
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    // SAFETY: valid NUL-terminated path and a zeroed out struct for statvfs to fill.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    (rc == 0).then(|| (st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+#[cfg(not(any(windows, unix)))]
 pub fn free_space(_path: &Path) -> Option<u64> {
     None
 }
@@ -440,7 +457,7 @@ mod tests {
     #[test]
     fn free_space_of_temp_dir() {
         let d = std::env::temp_dir();
-        if cfg!(windows) {
+        if cfg!(any(windows, unix)) {
             assert!(super::free_space(&d.join("does/not/exist")).unwrap() > 0);
         }
     }

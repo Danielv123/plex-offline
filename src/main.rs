@@ -5,10 +5,19 @@
 //!   --headless          no tray icon; run until Ctrl+C (testing / servers)
 //!   --data-dir <path>   use this data directory (db, logs, cache)
 //!   --autostart         started by Windows at logon: don't open the browser
+#[cfg(windows)]
 use plex_offline_core::{app, db, web};
 
+#[cfg(windows)]
 use std::path::PathBuf;
 
+/// The desktop shell (tray, browser UI) is Windows-only; Android has its own shell in android/.
+#[cfg(not(windows))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("the desktop app is Windows-only (Android: see android/)")
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 struct Args {
     headless: bool,
@@ -16,6 +25,7 @@ struct Args {
     data_dir: Option<PathBuf>,
 }
 
+#[cfg(windows)]
 fn parse_args() -> anyhow::Result<Args> {
     let mut a = Args::default();
     let mut it = std::env::args().skip(1);
@@ -38,6 +48,7 @@ fn parse_args() -> anyhow::Result<Args> {
     Ok(a)
 }
 
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
     let mut paths = app::Paths::detect();
@@ -87,7 +98,7 @@ fn main() -> anyhow::Result<()> {
 
     let addr = rt.block_on(async {
         app::start_services(&app);
-        app::tray::spawn_notifier(app.clone());
+        app::notify::spawn_notifier(app.clone());
         web::serve(app.clone()).await
     })?;
     let url = format!("http://{addr}/");
@@ -127,6 +138,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)

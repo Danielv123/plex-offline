@@ -1,7 +1,11 @@
 //! Application context shared by all services, plus process-level concerns
-//! (paths, logging, single instance, autostart, tray).
+//! (paths, logging, single instance, autostart, tray) and the platform seam.
+pub mod activity;
+pub mod notify;
 pub mod paths;
+pub mod platform;
 pub mod system;
+#[cfg(windows)]
 pub mod tray;
 
 use crate::db::Db;
@@ -12,6 +16,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 pub use paths::Paths;
+pub use platform::Platform;
 
 /// Everything a service may need. Constructed once in main and shared as `Arc<App>`.
 pub struct App {
@@ -23,12 +28,24 @@ pub struct App {
     pub sync: sync::SyncService,
     pub subs: subs::SubtitleService,
     pub player: player::Player,
+    /// OS integration (notifications, background work, browser, native player).
+    pub platform: Arc<dyn Platform>,
     /// Cancelled when the app is exiting. Every background task must watch it.
     pub shutdown: CancellationToken,
 }
 
 impl App {
+    /// App with this build's default platform (Windows desktop, or headless elsewhere).
     pub fn new(db: Db, paths: Paths) -> anyhow::Result<Arc<App>> {
+        Self::with_platform(db, paths, platform::default_platform())
+    }
+
+    /// App with a platform supplied by the shell (Android).
+    pub fn with_platform(
+        db: Db,
+        paths: Paths,
+        platform: Arc<dyn Platform>,
+    ) -> anyhow::Result<Arc<App>> {
         let (events, _) = broadcast::channel(1024);
         let client_id = db.client_id()?;
         Ok(Arc::new(App {
@@ -37,6 +54,7 @@ impl App {
             sync: sync::SyncService::new(),
             subs: subs::SubtitleService::new(),
             player: player::Player::new(),
+            platform,
             db,
             paths,
             events,
@@ -70,9 +88,29 @@ impl App {
     }
 }
 
+/// The platform reports a new default network: gate/kick downloads, and let sync and
+/// subtitles retry right away when a network appears.
+pub fn network_changed(app: &Arc<App>, net: download::network::NetworkState) {
+    if !app.downloads.set_network(app, net) {
+        return;
+    }
+    app.emit(AppEvent::NetworkChanged {
+        connected: net.connected,
+        metered: net.metered,
+        blocked: app.downloads.blocked_reason(app).map(str::to_string),
+    });
+    if net.connected {
+        app.sync.trigger();
+        app.subs.kick();
+    }
+}
+
 /// Start all background services. Called once from main inside the tokio runtime.
 pub fn start_services(app: &Arc<App>) {
     download::DownloadManager::start(app.clone());
     sync::SyncService::start(app.clone());
     subs::SubtitleService::start(app.clone());
+    if app.platform.wants_activity() {
+        activity::spawn_monitor(app.clone());
+    }
 }

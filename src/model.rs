@@ -273,6 +273,9 @@ pub struct Settings {
     pub prevent_sleep_while_downloading: bool,
     /// Desktop notifications (download finished/failed, subtitles arrived).
     pub notifications: bool,
+    /// Only download on unmetered networks (Wi-Fi/Ethernet). Only meaningful where the
+    /// platform reports metered networks (Android); default on there, off elsewhere.
+    pub wifi_only: bool,
 }
 
 impl Default for Settings {
@@ -298,6 +301,7 @@ impl Default for Settings {
             open_ui_on_start: true,
             prevent_sleep_while_downloading: true,
             notifications: true,
+            wifi_only: cfg!(target_os = "android"),
         }
     }
 }
@@ -335,6 +339,13 @@ pub enum AppEvent {
     ConnectivityChanged {
         server_id: String,
         online: bool,
+    },
+    /// The device's network changed (platform report; see `download::network`).
+    NetworkChanged {
+        connected: bool,
+        metered: bool,
+        /// Why downloads are held back now, if they are.
+        blocked: Option<String>,
     },
     SyncFinished {
         ok: bool,

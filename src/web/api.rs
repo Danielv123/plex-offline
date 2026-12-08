@@ -93,6 +93,8 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/rules/preview", post(rules_preview))
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/languages", get(languages_api))
+        .route("/api/platform", get(platform_info))
+        .route("/api/open-url", post(open_url))
         .route("/api/events", get(events))
 }
 
@@ -1762,7 +1764,9 @@ async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> Ap
         .filter(|l| !l.is_empty())
         .collect();
     if s.start_with_windows != old.start_with_windows {
-        crate::app::system::set_autostart(s.start_with_windows)
+        ctx.app
+            .platform
+            .set_autostart(s.start_with_windows)
             .map_err(|e| ApiError::from(e.context("autostart")))?;
     }
     ctx.app.db.save_settings(&s)?;
@@ -1812,7 +1816,9 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult {
             "failed": count(DownloadState::Failed),
             "completed": count(DownloadState::Completed),
             "speed_bps": ctx.live.total_speed(),
+            "blocked": app.downloads.blocked_reason(app),
         },
+        "platform": platform_json(app),
         "player": player_json(&ctx, false),
     })))
 }
@@ -1832,9 +1838,12 @@ async fn open_media_folder(State(ctx): State<Ctx>) -> ApiResult {
 
 async fn open_log_folder(State(ctx): State<Ctx>) -> ApiResult {
     let dir = ctx.app.paths.log_dir();
+    let app = ctx.app.clone();
     blocking(move || {
         std::fs::create_dir_all(&dir).ok();
-        open::that_detached(&dir).map_err(|e| anyhow::anyhow!("opening log folder: {e}"))
+        app.platform
+            .open_path(&dir)
+            .map_err(|e| anyhow::anyhow!("opening log folder: {e:#}"))
     })
     .await?;
     Ok(Json(json!({ "ok": true })))
@@ -2007,16 +2016,48 @@ static PICKER_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Native folder picker (the browser cannot provide real paths). Blocks until closed.
 async fn pick_folder(State(ctx): State<Ctx>) -> ApiResult {
     let initial = ctx.app.settings().media_dir;
+    let app = ctx.app.clone();
     let r = tokio::task::spawn_blocking(move || {
         let Ok(_g) = PICKER_OPEN.try_lock() else {
             return Err(anyhow::anyhow!("a folder picker is already open"));
         };
-        crate::app::system::pick_folder(Some(&initial), "Choose the media folder")
+        app.platform
+            .pick_folder(Some(&initial), "Choose the media folder")
     })
     .await
     .map_err(|e| ApiError::from(anyhow::anyhow!("picker failed: {e}")))?
     .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "path": r })))
+}
+
+/// What this platform supports (the UI hides the rest) and its network state.
+fn platform_json(app: &crate::app::App) -> Value {
+    let p = &app.platform;
+    json!({
+        "kind": p.kind(),
+        "features": p.features(),
+        "network": app.downloads.network(),
+        "downloads_blocked": app.downloads.blocked_reason(app),
+    })
+}
+
+async fn platform_info(State(ctx): State<Ctx>) -> ApiResult {
+    Ok(Json(platform_json(&ctx.app)))
+}
+
+#[derive(Deserialize)]
+struct OpenUrlBody {
+    url: String,
+}
+
+/// Open an https link in the user's browser (apps whose UI runs in an embedded webview).
+async fn open_url(State(ctx): State<Ctx>, Json(b): Json<OpenUrlBody>) -> ApiResult {
+    if !crate::app::platform::is_openable_url(&b.url) {
+        return Err(ApiError::bad("only https links can be opened"));
+    }
+    let app = ctx.app.clone();
+    blocking(move || app.platform.open_url(&b.url)).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Subtitle languages for pickers: [{code, code1, name}], common ones first.

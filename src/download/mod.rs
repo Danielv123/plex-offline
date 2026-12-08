@@ -11,6 +11,7 @@
 //! state + the last fsync'ed byte count (display, and a power-loss guard, see `TransferJob`).
 pub mod limiter;
 pub mod naming;
+pub mod network;
 pub mod route;
 mod segmented;
 #[cfg(test)]
@@ -255,6 +256,8 @@ struct Inner {
     /// Settings::yield_to_browsing (kept current by the scheduler loop).
     yield_enabled: std::sync::atomic::AtomicBool,
     low_space: Mutex<LowSpaceGate>,
+    /// Default network reported by the platform (Wi-Fi-only gating).
+    network: Mutex<network::NetworkState>,
 }
 
 /// Damps low-space pause/resume cycles: a download that pauses again soon after an automatic
@@ -334,6 +337,7 @@ impl Default for DownloadManager {
                 live: Mutex::new(HashMap::new()),
                 yield_enabled: std::sync::atomic::AtomicBool::new(true),
                 low_space: Mutex::new(LowSpaceGate::default()),
+                network: Mutex::new(network::NetworkState::default()),
             }),
         }
     }
@@ -784,6 +788,37 @@ impl DownloadManager {
         self.inner.notify.notify_one();
     }
 
+    /// Record the device's default network (from the platform). Returns true if it changed.
+    /// When downloads become allowed again, backoffs are cleared so they start right away.
+    pub fn set_network(&self, app: &App, net: network::NetworkState) -> bool {
+        let old = std::mem::replace(&mut *lock(&self.inner.network), net);
+        if old == net {
+            return false;
+        }
+        let wifi_only = app.settings().wifi_only;
+        let (before, after) = (
+            network::block_reason(wifi_only, old),
+            network::block_reason(wifi_only, net),
+        );
+        tracing::info!("network: {net:?} (downloads blocked: {after:?})");
+        if after.is_none() && (before.is_some() || net.connected) {
+            self.retry_now();
+        } else {
+            self.kick();
+        }
+        true
+    }
+
+    /// Current network as last reported by the platform.
+    pub fn network(&self) -> network::NetworkState {
+        *lock(&self.inner.network)
+    }
+
+    /// Why downloads can't run right now (Wi-Fi only on a metered network, no network).
+    pub fn blocked_reason(&self, app: &App) -> Option<&'static str> {
+        network::block_reason(app.settings().wifi_only, self.network())
+    }
+
     /// Clear all server/item backoffs and wake the scheduler (e.g. network came back).
     pub fn retry_now(&self) {
         lock(&self.inner.server_backoff).clear();
@@ -1218,6 +1253,27 @@ async fn resume_low_space(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) {
 /// Start queued downloads up to the concurrency limit. Returns how long until the next
 /// backoff expires (so the loop wakes in time).
 fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration> {
+    if let Some(why) = network::block_reason(s.wifi_only, *lock(&inner.network)) {
+        // Stop running transfers (they keep their .part and resume later) and start nothing.
+        let running: Vec<(i64, CancellationToken)> = lock(&inner.running)
+            .iter()
+            .map(|(id, r)| (*id, r.cancel.clone()))
+            .collect();
+        for (id, cancel) in running {
+            if set_state_if(
+                app,
+                id,
+                &[DownloadState::Downloading],
+                DownloadState::Queued,
+                None,
+            ) {
+                tracing::info!("download {id}: paused ({why})");
+                cancel.cancel();
+                emit_state_id(app, id);
+            }
+        }
+        return Ok(Duration::from_secs(5));
+    }
     let max = s.max_concurrent_downloads.max(1) as usize;
     let now = Instant::now();
     let mut next_wake = Duration::from_secs(5);

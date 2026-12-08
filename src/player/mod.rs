@@ -5,6 +5,7 @@
 pub mod install;
 mod logic;
 pub mod mpv;
+pub mod native;
 mod session;
 
 use crate::app::{App, Paths};
@@ -69,6 +70,8 @@ pub struct Player {
     lib: Mutex<Option<Arc<MpvLib>>>,
     lib_error: Mutex<Option<(Instant, String)>>,
     current: Mutex<Option<Arc<Active>>>,
+    /// Session on the platform player (Android), when the platform provides one.
+    native: Mutex<Option<Arc<native::NativeSession>>>,
     play_lock: Mutex<()>,
     next_id: AtomicU64,
     rt: Mutex<Option<tokio::runtime::Handle>>,
@@ -105,6 +108,9 @@ impl Player {
 
     /// Current playback state.
     pub fn status(&self) -> PlayerStatus {
+        if let Some(n) = self.native.lock().unwrap().as_ref() {
+            return n.status();
+        }
         match self.current.lock().unwrap().as_ref() {
             Some(a) => a.status.lock().unwrap().clone(),
             None => PlayerStatus::default(),
@@ -114,6 +120,12 @@ impl Player {
     /// Stop playback (reports the position). Returns false if nothing was playing.
     /// Blocks until the session has exited (max ~5 s).
     pub fn stop(&self) -> bool {
+        let native = self.native.lock().unwrap().clone();
+        if let Some(n) = native {
+            n.stop(STOP_WAIT);
+            self.clear_session(n.id);
+            return true;
+        }
         let cur = self.current.lock().unwrap().clone();
         let Some(a) = cur else { return false };
         a.quit();
@@ -222,10 +234,85 @@ impl Player {
     }
 
     fn clear_session(&self, id: u64) {
+        {
+            let mut n = self.native.lock().unwrap();
+            if n.as_ref().is_some_and(|s| s.id == id) {
+                *n = None;
+            }
+        }
         let mut cur = self.current.lock().unwrap();
         if cur.as_ref().is_some_and(|a| a.id == id) {
             *cur = None;
         }
+    }
+
+    /// Event from the platform player (see `native`). Call it from one worker thread per app,
+    /// in order, not from the OS UI thread: an end-of-episode event may block for a few
+    /// seconds while the next episode is looked up. Events for other sessions are ignored.
+    pub fn native_event(&self, session_id: u64, ev: native::NativePlayerEvent) {
+        let s = self.native.lock().unwrap().clone();
+        match s {
+            Some(s) if s.id == session_id => s.on_event(ev),
+            _ => tracing::debug!("player: event for inactive session {session_id}: {ev:?}"),
+        }
+    }
+
+    /// Pause/resume the platform player (no-op error when nothing plays there).
+    pub fn native_set_paused(&self, paused: bool) -> Result<()> {
+        let s = self.native.lock().unwrap().clone();
+        let s = s.ok_or_else(|| anyhow!("nothing is playing"))?;
+        s.backend().set_paused(s.id, paused)
+    }
+
+    /// Play on the platform player: same request building and watch logic as mpv.
+    fn play_native(
+        &self,
+        app: &Arc<App>,
+        np: Arc<dyn native::NativePlayer>,
+        r: &ItemRef,
+        from_start: bool,
+        mode: Mode,
+    ) -> Result<()> {
+        np.available()?;
+        let settings = app.settings();
+        let local = match mode {
+            Mode::Auto => app.db.item(r)?.filter(has_local_file),
+            Mode::Stream => None,
+        };
+        let rt = self.runtime();
+        let req = match local {
+            Some(item) => local_request(app, &settings, item, from_start)?,
+            None => {
+                let rt = rt
+                    .clone()
+                    .ok_or_else(|| anyhow!("no async runtime available for streaming"))?;
+                fetch_stream_request(app, &rt, &settings, r, from_start)?
+            }
+        };
+        self.stop();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let reporter = Arc::new(AppReporter {
+            app: app.clone(),
+            rt,
+            prefetch: Mutex::new(None),
+        });
+        tracing::info!(
+            "player: playing {} ({}) on {} from {} ms",
+            req.item.display_name(),
+            req.source.as_str(),
+            np.name(),
+            req.start_ms
+        );
+        let mut slot = self.native.lock().unwrap();
+        let s = native::NativeSession::start(
+            id,
+            np,
+            reporter,
+            req,
+            settings.audio_languages.clone(),
+        )?;
+        *slot = Some(s);
+        Ok(())
     }
 
     fn lib(&self, paths: &Paths) -> Result<Arc<MpvLib>> {
@@ -273,6 +360,9 @@ impl Player {
         extra: &[(&str, &str)],
     ) -> Result<()> {
         let _guard = self.play_lock.lock().unwrap();
+        if let Some(np) = app.platform.native_player() {
+            return self.play_native(app, np, r, from_start, mode);
+        }
         let settings = app.settings();
         let local = match mode {
             Mode::Auto => app.db.item(r)?.filter(has_local_file),
@@ -342,7 +432,9 @@ fn has_local_file(i: &Item) -> bool {
 
 fn open_external(app: &App, path: &str, why: &anyhow::Error) -> Result<()> {
     tracing::info!("player: libmpv unavailable ({why:#}); opening {path} externally");
-    open::that_detached(path).map_err(|e| anyhow!("opening {path}: {e}"))?;
+    app.platform
+        .open_path(Path::new(path))
+        .map_err(|e| anyhow!("opening {path}: {e:#}"))?;
     app.notice(
         "warning",
         "Opened in the system default player: playback progress won't be tracked. \

@@ -822,7 +822,56 @@ fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(windows))]
+/// Unix: `renameat2(RENAME_NOREPLACE)` (Linux 3.15+, i.e. every Android device we support),
+/// falling back to link + unlink, and finally to an existence check + rename on file systems
+/// that support neither (Android's FUSE-backed shared storage may refuse hard links).
+#[cfg(unix)]
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let unsupported = |e: &Error| {
+        matches!(
+            e.raw_os_error(),
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EOPNOTSUPP)
+        )
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (a, b) = (c(from)?, c(to)?);
+        // SAFETY: valid NUL-terminated paths; raw syscall because not every libc wraps it.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = Error::last_os_error();
+        if !unsupported(&e) {
+            return Err(e);
+        }
+    }
+    match std::fs::hard_link(from, to) {
+        Ok(()) => return std::fs::remove_file(from),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+        Err(e) if unsupported(&e) => {}
+        Err(e) => return Err(e),
+    }
+    // Last resort (narrow race; only our own app writes this directory on Android).
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(Error::from(ErrorKind::AlreadyExists));
+    }
+    std::fs::rename(from, to)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::hard_link(from, to)?;
     std::fs::remove_file(from)
@@ -854,6 +903,25 @@ pub async fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn move_no_replace_never_overwrites() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b, c) = (d.path().join("a"), d.path().join("b"), d.path().join("c"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"user file").unwrap();
+        let e = move_no_replace(&a, &b).unwrap_err();
+        assert!(
+            e.kind() == std::io::ErrorKind::AlreadyExists
+                || matches!(e.raw_os_error(), Some(80) | Some(183)),
+            "{e:?}"
+        );
+        assert_eq!(std::fs::read(&b).unwrap(), b"user file");
+        assert_eq!(std::fs::read(&a).unwrap(), b"new");
+        move_no_replace(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&c).unwrap(), b"new");
+    }
 
     #[test]
     fn download_parse_content_range() {

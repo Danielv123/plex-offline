@@ -10,6 +10,10 @@ pub struct Paths {
     pub data_dir: PathBuf,
     /// Directory containing the executable (where mpv-2.dll / libmpv-2.dll is looked up first).
     pub exe_dir: PathBuf,
+    /// Platform-chosen cache dir (Android: the app cache dir). None = `data_dir/cache`.
+    pub cache_override: Option<PathBuf>,
+    /// Platform-chosen default media dir (Android: app-specific external storage).
+    pub media_override: Option<PathBuf>,
 }
 
 impl Paths {
@@ -27,7 +31,12 @@ impl Paths {
                 .unwrap_or_else(|| exe_dir.clone())
                 .join("PlexOffline")
         };
-        Paths { data_dir, exe_dir }
+        Paths {
+            data_dir,
+            exe_dir,
+            cache_override: None,
+            media_override: None,
+        }
     }
 
     #[allow(dead_code)]
@@ -35,6 +44,18 @@ impl Paths {
         Paths {
             exe_dir: data_dir.clone(),
             data_dir,
+            cache_override: None,
+            media_override: None,
+        }
+    }
+
+    /// Mobile layout: everything chosen by the OS shell, no executable directory.
+    pub fn for_mobile(data_dir: PathBuf, cache_dir: PathBuf, media_dir: PathBuf) -> Paths {
+        Paths {
+            exe_dir: data_dir.clone(),
+            data_dir,
+            cache_override: Some(cache_dir),
+            media_override: Some(media_dir),
         }
     }
 
@@ -53,6 +74,9 @@ impl Paths {
     }
     /// Cached artwork etc.
     pub fn cache_dir(&self) -> PathBuf {
+        if let Some(c) = &self.cache_override {
+            return c.clone();
+        }
         self.data_dir.join("cache")
     }
     /// Directory where the libmpv DLL may be installed if not next to the exe.
@@ -60,6 +84,9 @@ impl Paths {
         self.data_dir.join("lib")
     }
     pub fn default_media_dir(&self) -> PathBuf {
+        if let Some(m) = &self.media_override {
+            return m.clone();
+        }
         if self.data_dir.starts_with(&self.exe_dir) {
             return self.data_dir.join("media");
         }

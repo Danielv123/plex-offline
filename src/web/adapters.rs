@@ -44,7 +44,9 @@ pub fn resume_all(app: &Arc<App>) -> Result<usize> {
 pub fn open_media_folder(app: &Arc<App>) -> Result<()> {
     let dir = PathBuf::from(app.settings().media_dir);
     std::fs::create_dir_all(&dir).ok();
-    open::that_detached(&dir).context("opening media folder")?;
+    app.platform
+        .open_path(&dir)
+        .context("opening media folder")?;
     Ok(())
 }
 

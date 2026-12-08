@@ -3038,3 +3038,52 @@ async fn download_running_transfer_follows_min_free_setting() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_manager_wifi_only_waits_for_unmetered_network() {
+    use super::network::{NetworkState, WAITING_FOR_WIFI};
+    let env = Env::new(2, 2048).await;
+    let mut s = env.app.db.settings().unwrap();
+    s.wifi_only = true;
+    env.app.db.save_settings(&s).unwrap();
+    let metered = NetworkState {
+        known: true,
+        connected: true,
+        metered: true,
+    };
+    let wifi = NetworkState {
+        metered: false,
+        ..metered
+    };
+    let (it, data) = env.add_episode("srv", "701", "Metered", 1, 1, 6 * MIB as usize);
+    DownloadManager::start(env.app.clone());
+    let dm = &env.app.downloads;
+    // On Wi-Fi it starts...
+    dm.set_network(&env.app, wifi);
+    let id = dm.enqueue(&env.app, &it.item_ref(), None).await.unwrap();
+    env.wait_for("progress", 10, |a| {
+        a.db.download(id).unwrap().unwrap().bytes_done >= MIB as i64
+    })
+    .await;
+    // ...switching to mobile data stops the transfer and keeps it queued.
+    assert!(dm.set_network(&env.app, metered));
+    assert_eq!(dm.blocked_reason(&env.app), Some(WAITING_FOR_WIFI));
+    env.wait_for("transfer stopped", 10, |a| {
+        !a.downloads.active_ids().contains(&id)
+    })
+    .await;
+    assert_eq!(env.state(id), DownloadState::Queued);
+    let fin = naming::final_path(&env.dir.path().join("media"), &it);
+    let part = naming::part_path(&fin);
+    let len1 = std::fs::metadata(&part).unwrap().len();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), len1, "kept downloading on metered");
+    assert_eq!(env.state(id), DownloadState::Queued);
+    // Turning the setting off allows metered downloads again (scheduler re-reads settings).
+    s.wifi_only = false;
+    env.app.db.save_settings(&s).unwrap();
+    assert_eq!(dm.blocked_reason(&env.app), None);
+    dm.kick();
+    env.wait_for("completed", 20, |a| all_completed(a, &[id])).await;
+    assert_same_file(&fin, &data);
+}

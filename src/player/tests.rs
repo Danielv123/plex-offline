@@ -895,3 +895,179 @@ fn smoke_stream_reconnects() {
         "{calls:?}"
     );
 }
+
+// ---------------------------------------------------------------- platform player seam
+
+use super::native::{
+    NativeEndReason, NativePlayRequest, NativePlayer, NativePlayerEvent as Ev, NativeSession,
+};
+
+#[derive(Default)]
+struct FakeNative {
+    played: Mutex<Vec<NativePlayRequest>>,
+    stops: AtomicU64,
+}
+
+impl NativePlayer for FakeNative {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn available(&self) -> Result<()> {
+        Ok(())
+    }
+    fn play(&self, req: &NativePlayRequest) -> Result<()> {
+        self.played.lock().unwrap().push(req.clone());
+        Ok(())
+    }
+    fn stop(&self, _session_id: u64) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+    fn set_paused(&self, _session_id: u64, _paused: bool) -> Result<()> {
+        Ok(())
+    }
+    fn seek(&self, _session_id: u64, _position_ms: i64) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn native_session(
+    r: PlayRequest,
+) -> (Arc<FakeNative>, Arc<Recorder>, Arc<NativeSession>) {
+    let np = Arc::new(FakeNative::default());
+    let rec = Arc::new(Recorder::default());
+    let s = NativeSession::start(7, np.clone(), rec.clone(), r, vec!["ja".into()]).unwrap();
+    (np, rec, s)
+}
+
+#[test]
+fn native_request_carries_headers_subs_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let srt = dir.path().join("e1.en.srt");
+    std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nhi\n").unwrap();
+    let mut r = req(item("e1", "http://srv/library/parts/1/file.mkv", 60_000, 1));
+    r.source = Source::Stream;
+    r.headers = Some(logic::http_header_fields("tok", "cid", "Plex Offline"));
+    r.start_ms = 12_000;
+    r.subs = vec![
+        SubSpec {
+            url: dir.path().join("missing.srt").to_string_lossy().into(),
+            title: None,
+            language: Some("en".into()),
+            forced: false,
+            hearing_impaired: false,
+        },
+        SubSpec {
+            url: srt.to_string_lossy().into(),
+            title: None,
+            language: Some("en".into()),
+            forced: false,
+            hearing_impaired: false,
+        },
+    ];
+    let n = super::native::to_native(&r, 3, &["ja".into()]);
+    assert_eq!(n.session_id, 3);
+    assert_eq!(n.source, "stream");
+    assert_eq!(n.start_ms, 12_000);
+    assert_eq!(n.headers.get("X-Plex-Token").map(String::as_str), Some("tok"));
+    assert_eq!(n.headers.get("X-Plex-Product").map(String::as_str), Some("Plex Offline"));
+    // The missing file is dropped; the existing one is preselected (preferred language).
+    assert_eq!(n.subtitles.len(), 1);
+    assert!(n.subtitles[0].selected);
+    assert_eq!(n.audio_languages, vec!["ja".to_string()]);
+    let json = serde_json::to_value(&n).unwrap();
+    assert_eq!(json["rating_key"], "e1");
+    // Events parse from the JSON the Kotlin side sends.
+    let ev: Ev = serde_json::from_str(
+        r#"{"type":"ended","position_ms":5,"duration_ms":10,"reason":"eof"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ev,
+        Ev::Ended { position_ms: 5, duration_ms: 10, reason: NativeEndReason::Eof, error: None }
+    );
+}
+
+#[test]
+fn native_session_reports_like_mpv() {
+    let (np, rec, s) = native_session(req(item("e1", "/m/e1.mkv", 100_000, 1)));
+    assert_eq!(np.played.lock().unwrap().len(), 1);
+    assert_eq!(s.status().backend.as_deref(), Some("fake"));
+    s.on_event(Ev::Loaded { duration_ms: 100_000 });
+    // First progress isn't reported until REPORT_EVERY elapsed; a pause is reported at once.
+    s.on_event(Ev::Progress { position_ms: 5_000, duration_ms: 100_000, paused: false });
+    s.on_event(Ev::Progress { position_ms: 6_000, duration_ms: 100_000, paused: true });
+    assert_eq!(rec.calls(), vec![Call::Progress("e1".into(), 6_000, 100_000, true)]);
+    s.on_event(Ev::Ended {
+        position_ms: 30_000,
+        duration_ms: 100_000,
+        reason: NativeEndReason::Stopped,
+        error: None,
+    });
+    assert_eq!(
+        rec.calls()[1..],
+        [Call::Stopped("e1".into(), 30_000, 100_000), Call::Finished]
+    );
+    assert!(s.is_done());
+    assert!(!s.status().active);
+    // Late events are ignored.
+    s.on_event(Ev::Progress { position_ms: 1, duration_ms: 1, paused: false });
+    assert_eq!(rec.calls().len(), 3);
+}
+
+#[test]
+fn native_session_eof_counts_as_watched_and_autoplays() {
+    let (np, rec, s) = native_session(req(item("e1", "/m/e1.mkv", 100_000, 1)));
+    rec.next.lock().unwrap().push(req(item("e2", "/m/e2.mkv", 90_000, 2)));
+    s.on_event(Ev::Progress { position_ms: 50_000, duration_ms: 100_000, paused: false });
+    assert_eq!(rec.prefetches.load(Ordering::SeqCst), 1, "prefetch near the end");
+    s.on_event(Ev::Ended {
+        position_ms: 99_000,
+        duration_ms: 100_000,
+        reason: NativeEndReason::Eof,
+        error: None,
+    });
+    // Full duration reported (watched), then the next episode starts in the same session.
+    assert_eq!(rec.calls(), vec![Call::Stopped("e1".into(), 100_000, 100_000)]);
+    let played = np.played.lock().unwrap().clone();
+    assert_eq!(played.len(), 2);
+    assert_eq!(played[1].rating_key, "e2");
+    assert_eq!(played[1].session_id, 7);
+    assert!(played[1].message.as_deref().unwrap().starts_with("Next: "));
+    assert!(!s.is_done());
+    assert_eq!(s.status().playing.unwrap().rating_key, "e2");
+    // Early EOF of a local file: position kept, user warned, session over.
+    s.on_event(Ev::Loaded { duration_ms: 90_000 });
+    s.on_event(Ev::Ended {
+        position_ms: 20_000,
+        duration_ms: 90_000,
+        reason: NativeEndReason::Eof,
+        error: None,
+    });
+    let calls = rec.calls();
+    assert_eq!(calls[1], Call::Stopped("e2".into(), 20_000, 90_000));
+    assert!(matches!(&calls[2], Call::Notice(m) if m.contains("ended early")));
+    assert_eq!(calls[3], Call::Finished);
+}
+
+#[test]
+fn native_session_load_error_and_unconfirmed_stop() {
+    let (_np, rec, s) = native_session(req(item("e1", "/m/e1.mkv", 100_000, 1)));
+    s.on_event(Ev::Ended {
+        position_ms: 0,
+        duration_ms: 0,
+        reason: NativeEndReason::Error,
+        error: Some("decoder".into()),
+    });
+    assert!(matches!(&rec.calls()[0], Call::Notice(m) if m.contains("Could not play") && m.contains("decoder")));
+    assert_eq!(rec.calls()[1], Call::Finished);
+
+    // A player that never confirms the stop: the last known position is still reported.
+    let (np, rec, s) = native_session(req(item("e1", "/m/e1.mkv", 100_000, 1)));
+    s.on_event(Ev::Progress { position_ms: 42_000, duration_ms: 100_000, paused: false });
+    s.stop(Duration::from_millis(50));
+    assert_eq!(np.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rec.calls(),
+        vec![Call::Stopped("e1".into(), 42_000, 100_000), Call::Finished]
+    );
+}

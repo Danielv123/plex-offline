@@ -282,7 +282,7 @@ function renderStatus() {
   } else {
     bar.appendChild(h('a', { class: 'item', href: '#/signin' }, 'Not signed in'));
   }
-  const dlTxt = d.downloading ? d.downloading + ' downloading' + (d.speed_bps ? ' · ' + fmtBytes(d.speed_bps) + '/s' : '') : (d.queued ? d.queued + ' queued' : 'Idle');
+  const dlTxt = d.downloading ? d.downloading + ' downloading' + (d.speed_bps ? ' · ' + fmtBytes(d.speed_bps) + '/s' : '') : (d.queued ? d.queued + ' queued' + (d.blocked ? ' · ' + d.blocked : '') : 'Idle');
   bar.appendChild(h('span', { class: 'item' }, dlTxt));
   if (d.failed) bar.appendChild(h('a', { class: 'item err-text', href: '#/downloads' }, d.failed + ' failed'));
   const cnt = (d.downloading || 0) + (d.queued || 0);
@@ -307,6 +307,14 @@ function renderStatus() {
 
 // ---------------- sign in ----------------
 let pinTimer = null;
+/** In the Android app the UI runs in a webview: hand external links to the system browser. */
+function openExternal(e) {
+  const p = S.status && S.status.platform;
+  if (!(p && p.features && p.features.open_url_via_api)) return;
+  e.preventDefault();
+  post('/api/open-url', { url: e.currentTarget.href }).catch(toastErr);
+}
+
 async function viewSignin(root, isCurrent) {
   if (S.auth && S.auth.signed_in) {
     root.appendChild(h('div', { class: 'empty' }, h('h2', null, 'You are signed in'),
@@ -322,7 +330,7 @@ async function viewSignin(root, isCurrent) {
     clear(pinBox).append(
       h('p', null, 'Approve the request on plex.tv (log in there if asked), then come back here.'),
       h('div', { class: 'row' },
-        h('a', { class: 'btn primary', href: pin.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open plex.tv'),
+        h('a', { class: 'btn primary', href: pin.url, target: '_blank', rel: 'noopener noreferrer', onclick: openExternal }, 'Open plex.tv'),
         h('button', { class: 'btn', onclick: startPin }, 'Start over')),
       h('p', { class: 'muted small' }, 'Request code: ', h('b', null, pin.code)),
       h('p', { class: 'muted small', id: 'pin-status', role: 'status' }, 'Waiting for approval…'));
@@ -1218,6 +1226,9 @@ async function viewSettings(root) {
     if (control && !control.id) control.id = uid('set');
     return [control ? h('label', { for: control.id }, label) : h('span', { class: 'label' }, label), input, help ? h('div', { class: 'help' }, help) : null];
   };
+  // Platform features (desktop-only settings are hidden elsewhere). Unknown = show everything.
+  const feat = (st && st.platform && st.platform.features) || null;
+  const has = (k) => !feat || !!feat[k];
   const playerBox = playerComponent(pl && pl.libmpv);
 
   // Media folder: native picker + live validation.
@@ -1234,6 +1245,7 @@ async function viewSettings(root) {
     } catch (e) { mediaOk = true; mediaMsg.textContent = 'Could not check the folder: ' + e.message; }
   };
   media.addEventListener('change', checkMedia);
+  if (!has('choose_media_dir')) media.readOnly = true;
   const choose = h('button', { class: 'btn small', type: 'button', onclick: act(async () => {
     toast('A folder picker opened on your desktop (it may be behind this window).', 'info', 5000);
     const r = await post('/api/pick-folder');
@@ -1273,7 +1285,8 @@ async function viewSettings(root) {
     } catch (ex) { toastErr(ex); }
   } },
   h('h2', { class: 'full' }, 'Downloads'),
-  row('Media folder', h('div', { class: 'row nowrap' }, media, choose)), h('div', { class: 'help' }, mediaMsg),
+  row('Media folder', h('div', { class: 'row nowrap' }, media, has('folder_picker') ? choose : null)), h('div', { class: 'help' }, mediaMsg),
+  feat && feat.wifi_only ? row('Download on Wi-Fi only', chk('wifi_only'), 'Downloads wait while the network is metered (mobile data) and continue on Wi-Fi.') : null,
   row('Simultaneous downloads', num('max_concurrent_downloads', 1, 10)),
   row('Pause for browsing', chk('yield_to_browsing'), 'Downloads slow down briefly while you use this page, so browsing stays fast.'),
   row('Connections per download', num('download_connections_per_file', 1, 8), 'Parallel connections per file (faster on slow links). Total = simultaneous downloads × this.'),
@@ -1284,7 +1297,7 @@ async function viewSettings(root) {
   row('Audio languages', list('audio_languages', 'e.g. en, ja'), 'Preferred audio, in order (2- or 3-letter codes or names).'),
   row('Watched threshold (%)', (f.watched_threshold = h('input', { type: 'number', min: 50, max: 100, value: Math.round((s.watched_threshold || 0.9) * 100) }))),
   row('Autoplay next episode', chk('autoplay_next')),
-  [h('span', { class: 'label' }, 'Player component'), playerBox],
+  has('libmpv_install') ? [h('span', { class: 'label' }, 'Player component'), playerBox] : null,
   h('h2', { class: 'full' }, 'Subtitles'),
   row('Subtitle languages', list('subtitle_languages', 'e.g. en, no'), 'In order of preference. 2- or 3-letter codes (en / eng) or names.'),
   row('Fetch subtitles automatically', chk('auto_subtitles')),
@@ -1292,15 +1305,15 @@ async function viewSettings(root) {
   row('OpenSubtitles username', text('opensubtitles_username')),
   row('OpenSubtitles password', pw('opensubtitles_password')),
   h('h2', { class: 'full' }, 'App'),
-  row('Start with Windows', chk('start_with_windows')),
-  row('Open this page on start', chk('open_ui_on_start')),
-  row('Keep PC awake while downloading', chk('prevent_sleep_while_downloading'), 'Prevents sleep only while a download is running.'),
-  row('Desktop notifications', chk('notifications'), 'Downloads finished or failed, subtitles ready (needs the tray icon).'),
-  row('Web UI port', port, portHelp),
+  has('autostart') ? row('Start with Windows', chk('start_with_windows')) : null,
+  has('open_ui_on_start') ? row('Open this page on start', chk('open_ui_on_start')) : null,
+  has('keep_awake') ? row('Keep PC awake while downloading', chk('prevent_sleep_while_downloading'), 'Prevents sleep only while a download is running.') : null,
+  has('tray') ? row('Desktop notifications', chk('notifications'), 'Downloads finished or failed, subtitles ready (needs the tray icon).') : row('Notifications', chk('notifications'), 'Downloads finished or failed, subtitles ready.'),
+  has('web_port') ? row('Web UI port', port, portHelp) : null,
   h('div', { class: 'full row', style: { marginTop: '10px' } },
     h('button', { class: 'btn primary', type: 'submit' }, 'Save settings'),
-    h('button', { class: 'btn', type: 'button', onclick: act(() => post('/api/open-media-folder')) }, 'Open media folder'),
-    h('button', { class: 'btn', type: 'button', onclick: act(() => post('/api/open-log-folder')) }, 'Open log folder'),
+    has('open_folders') ? h('button', { class: 'btn', type: 'button', onclick: act(() => post('/api/open-media-folder')) }, 'Open media folder') : null,
+    has('open_folders') ? h('button', { class: 'btn', type: 'button', onclick: act(() => post('/api/open-log-folder')) }, 'Open log folder') : null,
     h('button', { class: 'btn', type: 'button', title: 'Version, settings without passwords, server status and recent errors', onclick: act(copyDiagnostics) }, 'Copy diagnostics')));
   form.addEventListener('input', (e) => { if (!playerBox.contains(e.target)) markDirty(); });
   form.addEventListener('change', (e) => { if (!playerBox.contains(e.target)) markDirty(); });
@@ -1353,7 +1366,7 @@ function connectEvents() {
         if (S.subsDialog && S.subsDialog.sid === ev.server_id && S.subsDialog.rk === ev.rating_key) S.subsDialog.refresh();
         if (S.view === 'library') softRefresh(800);
         break;
-      case 'connectivity_changed': case 'sync_finished': statusSoon(100); break;
+      case 'connectivity_changed': case 'sync_finished': case 'network_changed': statusSoon(100); break;
       case 'player_state_changed':
         if (S.status) { S.status.player = { ...(S.status.player || {}), active: !!ev.playing, playing: ev.playing, position_ms: ev.position_ms, paused: ev.paused }; renderStatus(); }
         if (!ev.playing) statusSoon(300);
@@ -1543,7 +1556,10 @@ function dlLabel(d) {
   const pct = dlPct(d);
   switch (d.state) {
     case 'downloading': return 'Downloading' + (pct !== null ? ' ' + pct + '%' : '');
-    case 'queued': return 'Queued' + (d.queue_pos ? ' #' + d.queue_pos : '') + (d.error ? ' (waiting to retry)' : '');
+    case 'queued': {
+      const blocked = S.status && S.status.downloads && S.status.downloads.blocked;
+      return 'Queued' + (d.queue_pos ? ' #' + d.queue_pos : '') + (blocked ? ' — ' + blocked : d.error ? ' (waiting to retry)' : '');
+    }
     case 'paused': return 'Paused' + (pct ? ' at ' + pct + '%' : '');
     case 'failed': return 'Failed' + (d.error ? ' — ' + d.error : '');
     case 'completed': return 'Downloaded';

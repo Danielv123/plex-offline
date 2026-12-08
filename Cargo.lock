@@ -1943,6 +1943,7 @@ dependencies = [
  "dirs 6.0.0",
  "encoding_rs",
  "futures",
+ "libc",
  "libloading 0.8.9",
  "open",
  "rand 0.9.5",
