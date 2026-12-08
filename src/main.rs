@@ -73,9 +73,14 @@ fn main() -> anyhow::Result<()> {
     let instance = match app::system::single_instance(&mutex_name, &paths.data_dir)? {
         Ok(g) => g,
         Err(url) => {
-            tracing::info!("already running; opening its UI ({url:?})");
+            tracing::info!("already running; asking it to open its UI ({url:?})");
             if let (Some(url), false) = (url, args.headless) {
-                let _ = open::that_detached(url);
+                // The running instance opens a fresh bootstrap link itself (the secret never
+                // leaves it). If it cannot be reached, its plain URL shows how to get in.
+                if let Err(e) = app::system::ask_instance_to_show(&url) {
+                    tracing::warn!("cannot reach the running instance: {e:#}");
+                    let _ = open::that_detached(url);
+                }
             }
             return Ok(());
         }
@@ -101,6 +106,7 @@ fn main() -> anyhow::Result<()> {
         app::notify::spawn_notifier(app.clone());
         web::serve(app.clone()).await
     })?;
+    // Plain URL (no secret): the UI itself is opened through single-use bootstrap links.
     let url = format!("http://{addr}/");
     app::system::spawn_keep_awake(app.clone());
     instance.publish_url(&url);
@@ -117,7 +123,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if settings.open_ui_on_start && !args.autostart && !args.headless {
-        let _ = open::that_detached(&url);
+        let _ = open::that_detached(web::bootstrap_url(&app).unwrap_or_else(|| url.clone()));
     }
 
     if args.headless {
@@ -130,7 +136,10 @@ fn main() -> anyhow::Result<()> {
     tracing::info!("shutting down");
     app.shutdown.cancel();
     // Let running downloads flush and checkpoint what they have received.
-    rt.block_on(app.downloads.wait_stopped(std::time::Duration::from_secs(8)));
+    rt.block_on(
+        app.downloads
+            .wait_stopped(std::time::Duration::from_secs(8)),
+    );
     // Close the player window and record the final position (blocking, bounded wait).
     app.player.shutdown();
     rt.shutdown_timeout(std::time::Duration::from_secs(5));

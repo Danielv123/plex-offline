@@ -44,6 +44,10 @@ It's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothin
 
 Open the UI again by clicking the tray icon. Right-click the tray icon for pause/resume all, sync now, open the media folder, and quit.
 
+### Security
+
+The UI and its API listen only on 127.0.0.1, and each run of the app has its own secret. The tray icon opens the UI through a one-time link (valid for 60 seconds) that logs your browser in until the browser is closed. Other programs on the PC, including programs of other Windows users, and web sites cannot use the API. Opening the plain address (for example an old bookmark) shows a page asking you to open Plex Offline from its tray icon. Starting the exe again while it runs also opens the UI. On Android, other apps cannot use the API either.
+
 ### Portable mode
 
 If a folder named `data` (or a file named `portable.txt`) sits next to the exe, all settings, the database, the cache and logs are stored there. Otherwise they live in `%LOCALAPPDATA%\PlexOffline`. The default media folder is `Videos\Plex Offline`, or `data\media` in portable mode, and you can change it in Settings.

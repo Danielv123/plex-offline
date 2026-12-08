@@ -141,6 +141,37 @@ impl Drop for InstanceGuard {
     }
 }
 
+/// Second launch: ask the running instance at `base_url` (`http://127.0.0.1:<port>/`, from
+/// instance-url.txt) to open its UI. It opens a fresh bootstrap link in the default browser
+/// itself, so no secret is ever exchanged (`POST /api/instance/show`, no cookie needed).
+pub fn ask_instance_to_show(base_url: &str) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let hostport = base_url
+        .strip_prefix("http://")
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|h| h.starts_with("127.0.0.1:") && !h.contains('/'))
+        .context("unexpected instance URL")?;
+    let addr: std::net::SocketAddr = hostport.parse().context("instance address")?;
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    write!(
+        s,
+        "POST {} HTTP/1.1\r\nHost: {hostport}\r\n{}: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        crate::web::INSTANCE_SHOW_PATH,
+        crate::web::CSRF_HEADER,
+        crate::web::CSRF_VALUE,
+    )?;
+    let mut head = [0u8; 16];
+    let n = s.read(&mut head)?;
+    let line = String::from_utf8_lossy(&head[..n]);
+    match line.split_whitespace().nth(1) {
+        Some("204") | Some("429") => Ok(()),
+        other => anyhow::bail!("instance answered {other:?}"),
+    }
+}
+
 /// Try to become the single running instance for `data_dir`.
 /// Returns `Ok(Err(url))` if another instance runs (with its UI URL if known).
 /// `mutex_name` is normally [`SINGLETON_NAME`]; a custom data dir uses a suffixed name so a

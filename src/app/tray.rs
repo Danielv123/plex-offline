@@ -64,11 +64,14 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
     px
 }
 
-fn open_ui(url: &str, last: &mut Option<Instant>) {
+/// Open the UI in the default browser through a fresh single-use bootstrap link (which sets
+/// the session cookie; see web::auth).
+fn open_ui(app: &Arc<App>, fallback: &str, last: &mut Option<Instant>) {
     if last.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
         return;
     }
     *last = Some(Instant::now());
+    let url = crate::web::bootstrap_url(app).unwrap_or_else(|| fallback.to_string());
     if let Err(e) = open::that_detached(url) {
         tracing::warn!("cannot open browser: {e}");
     }
@@ -76,7 +79,8 @@ fn open_ui(url: &str, last: &mut Option<Instant>) {
 
 /// Run the tray event loop on the main thread. Returns when the user quits or
 /// `app.shutdown` is cancelled elsewhere (e.g. Ctrl+C).
-pub fn run(app: Arc<App>, rt: tokio::runtime::Handle, ui_url: String) -> anyhow::Result<()> {
+/// `base_url` is the server's plain URL, used only if no bootstrap link can be made.
+pub fn run(app: Arc<App>, rt: tokio::runtime::Handle, base_url: String) -> anyhow::Result<()> {
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
 
     let proxy = Mutex::new(event_loop.create_proxy());
@@ -182,14 +186,14 @@ pub fn run(app: Arc<App>, rt: tokio::runtime::Handle, ui_url: String) -> anyhow:
                 | TrayIconEvent::DoubleClick {
                     button: MouseButton::Left,
                     ..
-                } => open_ui(&ui_url, &mut last_open),
+                } => open_ui(&app, &base_url, &mut last_open),
                 _ => {}
             },
             Event::UserEvent(UserEvent::Menu(e)) => {
                 let id = e.id;
                 if id == *m_open.id() {
                     last_open = None;
-                    open_ui(&ui_url, &mut last_open);
+                    open_ui(&app, &base_url, &mut last_open);
                 } else if id == *m_pause.id() {
                     let app = app.clone();
                     rt.spawn(async move {

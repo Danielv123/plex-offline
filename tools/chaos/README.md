@@ -15,6 +15,8 @@ This harness runs end-to-end reliability tests of the real `plex-offline.exe` ag
 
 8. Interrupted-transfer durability (`durability.py`, results in `srv\durability.json`): `kills N 10 30` (hard kills; after each, the durable bytes, meaning `bytes_done` + the `download.ranges.*` ranges, must hold the right content and must grow; durable bytes must not be requested again), `graceful pause|shutdown`, `switchconn` (connections per file 4/1 alternating across pause/resume), `resent` (served bytes vs file size). `stoploss.py pause|shutdown|kill` reports, per stop, the bytes the server sent that were not durable afterwards (needs the fake server's `SENT` log lines). `appctl.py stop` shuts the app down gracefully (Ctrl+C to its own hidden console).
 
+The app's API needs a per-launch session cookie. Debug builds (only) take the secret from `PLEX_OFFLINE_DEV_API_SECRET` or `data\dev-api-secret.txt`; `appctl.py start` sets both, and `appctl.api()`/`appctl.headers()` send the matching cookie `po_s_<port>=<secret>`. For an app you start by hand, run `appctl.py start` once first or write the secret to `data\dev-api-secret.txt` yourself. Release builds ignore both, so the harness needs a debug build.
+
 On Git Bash, set `MSYS_NO_PATHCONV=1` before `appctl.py api ... /api/...`, or the path gets rewritten.
 
 `data\`, `media\`, `srv\` and `bin\` are generated and git ignores them.

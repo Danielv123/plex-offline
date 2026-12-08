@@ -1,12 +1,19 @@
 //! Local web UI + JSON API (axum), bound to 127.0.0.1 only.
 //!
-//! Security model: the server only listens on loopback, rejects requests whose `Host` header
-//! is not `127.0.0.1:<port>`/`localhost:<port>` (DNS rebinding), and requires the header
-//! `X-Requested-With: plex-offline` (plus a matching `Origin` when present) on every
-//! mutating request (CSRF from other web sites cannot set custom headers cross-origin
-//! without a CORS preflight, which we never answer).
+//! Security model:
+//! - the server only listens on loopback and rejects requests whose `Host` header is not
+//!   `127.0.0.1:<port>`/`localhost:<port>` (DNS rebinding);
+//! - every request (UI files included) needs the per-launch secret cookie (see [`auth`]):
+//!   other local processes (other Android apps, other Windows users) can reach the port but
+//!   get only a landing page and 401s. A UI window gets the cookie from a single-use
+//!   bootstrap URL minted in-process ([`bootstrap_url`]);
+//! - every mutating request needs `X-Requested-With: plex-offline` (plus a matching `Origin`
+//!   when present): other web sites cannot set custom headers cross-origin without a CORS
+//!   preflight, which we never answer. API requests labelled cross-site by the browser
+//!   (`Sec-Fetch-Site`) are rejected.
 pub mod adapters;
 mod api;
+pub mod auth;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +27,9 @@ use axum::routing::get;
 use axum::{Json, Router};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+pub use auth::{Auth, DEV_SECRET_ENV, DEV_SECRET_FILE};
 
 /// Header every mutating request must carry (value [`CSRF_VALUE`]).
 pub const CSRF_HEADER: &str = "x-requested-with";
@@ -33,6 +42,8 @@ pub struct Ctx {
     /// The port we are actually bound to (used for Host/Origin checks).
     pub port: u16,
     pub live: Arc<Live>,
+    /// Per-launch secret and bootstrap codes.
+    pub auth: Arc<Auth>,
 }
 
 /// Live download speeds derived from progress events (the only state the services do not
@@ -109,6 +120,23 @@ impl Live {
 }
 
 static LIVE: std::sync::OnceLock<Arc<Live>> = std::sync::OnceLock::new();
+
+/// Running web servers (normally one per process) by app, for [`bootstrap_url`].
+static SERVERS: Mutex<Vec<(Weak<App>, Arc<Auth>)>> = Mutex::new(Vec::new());
+
+/// A fresh single-use URL (`http://127.0.0.1:<port>/?k=<code>`, valid for 60 s) that logs a
+/// browser/webview into the UI served for `app` by [`serve`]: opening it sets the session
+/// cookie and redirects to `/`. Mint one each time a UI window is opened; never store or log
+/// it. `None` if [`serve`] has not been called for this app.
+pub fn bootstrap_url(app: &Arc<App>) -> Option<String> {
+    let mut servers = SERVERS.lock().unwrap();
+    servers.retain(|(w, _)| w.strong_count() > 0);
+    servers
+        .iter()
+        .rev()
+        .find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(app)))
+        .map(|(_, a)| a.bootstrap_url())
+}
 
 /// Live status of the running web server (for the tray tooltip).
 pub fn live() -> Option<Arc<Live>> {
@@ -218,6 +246,91 @@ fn static_file(name: &str, body: &'static str, ctype: &'static str) -> Response 
     (headers, body).into_response()
 }
 
+/// What a browser without the session cookie gets for `/` (no data, no script).
+fn landing(ctx: &Ctx) -> Response {
+    let how = if ctx.app.platform.features().tray {
+        "Open Plex Offline from its tray icon (or start it again) to get a fresh link."
+    } else {
+        "Close Plex Offline and open it again."
+    };
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Plex Offline</title><style>body{{font:16px/1.5 system-ui,sans-serif;\
+         background:#1b1b1b;color:#eee;display:grid;place-items:center;min-height:90vh;\
+         margin:0;padding:24px;text-align:center}}h1{{color:#e5a00d;font-size:22px}}\
+         p{{max-width:28em;color:#bbb}}</style></head><body><main><h1>Plex Offline</h1>\
+         <p>This page needs to be opened from the app.</p><p>{how}</p></main></body></html>"
+    );
+    let mut r = (
+        StatusCode::UNAUTHORIZED,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response();
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    );
+    r
+}
+
+fn unauthorized() -> Response {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "not signed in to this app session: open Plex Offline from the app",
+    )
+    .into_response()
+}
+
+/// `GET /?k=<code>`: the code (if valid) turns into the session cookie; the URL is cleaned.
+fn bootstrap(ctx: &Ctx, code: &str, has_cookie: bool) -> Response {
+    if ctx.auth.take_code(code) {
+        return (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, "/".to_string()),
+                (header::SET_COOKIE, ctx.auth.set_cookie()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+        )
+            .into_response();
+    }
+    if has_cookie {
+        // A stale link in an already signed-in window: just drop the code from the URL.
+        return (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+    }
+    landing(ctx)
+}
+
+/// `POST /api/instance/show` (no cookie needed): a second launch of the desktop app asks the
+/// running instance to open its UI. The instance opens a fresh bootstrap URL in the default
+/// browser itself; the caller learns nothing.
+async fn instance_show(State(ctx): State<Ctx>) -> Response {
+    if !ctx.app.platform.features().tray {
+        return ApiError::not_found("no such endpoint").into_response();
+    }
+    if !ctx.auth.show_allowed() {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let url = ctx.auth.bootstrap_url();
+    let app = ctx.app.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = app.platform.open_url(&url) {
+            tracing::warn!("cannot open the UI: {e:#}");
+        }
+    });
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Path of the unauthenticated "open the UI" request.
+pub const INSTANCE_SHOW_PATH: &str = "/api/instance/show";
+
 async fn index() -> Response {
     let mut r = static_file("index.html", INDEX_HTML, "text/html; charset=utf-8");
     r.headers_mut().insert(
@@ -271,17 +384,44 @@ async fn guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
             }
         }
     }
-    // Let downloads yield bandwidth while the user browses (cheap; not for the event stream).
-    if is_browsing_request(&req) {
-        ctx.app.downloads.ui_activity();
-    }
     if !safe {
         let marker = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
         if marker != Some(CSRF_VALUE) {
             return forbidden("missing X-Requested-With: plex-offline header");
         }
     }
-    let mut resp = next.run(req).await;
+    // Per-launch secret: everything below needs the session cookie, except the bootstrap link
+    // and the "show the UI" request of a second launch.
+    let has_cookie = ctx.auth.cookie_ok(headers);
+    let path = req.uri().path();
+    if safe && path == "/" {
+        if let Some(code) = req
+            .uri()
+            .query()
+            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("k=")))
+        {
+            return with_security_headers(bootstrap(&ctx, code, has_cookie));
+        }
+    }
+    if !has_cookie {
+        let open = *req.method() == Method::POST && path == INSTANCE_SHOW_PATH;
+        if !open {
+            let r = if safe && (path == "/" || path == "/index.html") {
+                landing(&ctx)
+            } else {
+                unauthorized()
+            };
+            return with_security_headers(r);
+        }
+    }
+    // Let downloads yield bandwidth while the user browses (cheap; not for the event stream).
+    if is_browsing_request(&req) {
+        ctx.app.downloads.ui_activity();
+    }
+    with_security_headers(next.run(req).await)
+}
+
+fn with_security_headers(mut resp: Response) -> Response {
     let h = resp.headers_mut();
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -335,6 +475,7 @@ pub fn router(ctx: Ctx) -> Router {
             "/favicon.ico",
             get(|| async { static_file("icon.svg", ICON_SVG, "image/svg+xml") }),
         )
+        .route(INSTANCE_SHOW_PATH, axum::routing::post(instance_show))
         .merge(api::routes())
         .fallback(|| async { ApiError::not_found("no such endpoint") })
         .layer(axum::middleware::from_fn_with_state(ctx.clone(), guard))
@@ -370,10 +511,16 @@ pub async fn serve(app: Arc<App>) -> anyhow::Result<SocketAddr> {
     let live = Arc::new(Live::default());
     let _ = LIVE.set(live.clone());
     spawn_tracker(app.clone(), live.clone());
+    let auth = Arc::new(Auth::new(addr.port(), &app.paths.data_dir));
+    SERVERS
+        .lock()
+        .unwrap()
+        .push((Arc::downgrade(&app), auth.clone()));
     let ctx = Ctx {
         app: app.clone(),
         port: addr.port(),
         live,
+        auth,
     };
     let router = router(ctx);
     let shutdown = app.shutdown.clone();

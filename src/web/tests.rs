@@ -8,6 +8,15 @@ use axum::http::Request as HttpRequest;
 use tower::ServiceExt;
 
 const PORT: u16 = 40999;
+const SECRET: &str = "test-secret-0123456789abcdef0123456789abcdef";
+
+fn test_auth() -> Arc<Auth> {
+    Arc::new(Auth::with_secret(PORT, SECRET))
+}
+
+fn cookie() -> String {
+    format!("po_s_{PORT}={SECRET}")
+}
 
 fn ctx() -> (Ctx, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -19,12 +28,19 @@ fn ctx() -> (Ctx, tempfile::TempDir) {
             app,
             port: PORT,
             live: Arc::new(Live::default()),
+            auth: test_auth(),
         },
         dir,
     )
 }
 
+/// A request from the signed-in UI (session cookie set).
 fn req(method: &str, uri: &str) -> axum::http::request::Builder {
+    anon(method, uri).header("cookie", cookie())
+}
+
+/// A request without the session cookie (another local process, a fresh browser).
+fn anon(method: &str, uri: &str) -> axum::http::request::Builder {
     HttpRequest::builder()
         .method(method)
         .uri(uri)
@@ -72,6 +88,7 @@ async fn web_rejects_foreign_host() {
     let r = HttpRequest::builder()
         .uri("/api/settings")
         .header("host", format!("localhost:{PORT}"))
+        .header("cookie", cookie())
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&c, r).await.0, StatusCode::OK);
@@ -928,6 +945,7 @@ async fn web_platform_power_battery_and_background_settings() {
         app: app.clone(),
         port: PORT,
         live: Arc::new(Live::default()),
+        auth: test_auth(),
     };
     let (_, v) = send(&c, req("GET", "/api/platform").body(Body::empty()).unwrap()).await;
     assert_eq!(v["kind"], "fake-mobile");
@@ -963,4 +981,318 @@ async fn web_platform_power_battery_and_background_settings() {
         v["downloads_blocked"],
         crate::download::network::HELD_IN_BACKGROUND
     );
+}
+
+async fn raw(ctx: &Ctx, r: HttpRequest<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = router(ctx.clone()).oneshot(r).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 10 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn web_requires_session_cookie() {
+    let (c, _d) = ctx();
+    // The landing page: no data, no script, no UI files.
+    for p in ["/", "/index.html"] {
+        let (s, h, body) = raw(&c, anon("GET", p).body(Body::empty()).unwrap()).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{p}");
+        assert!(body.contains("needs to be opened from the app"), "{body}");
+        assert!(!body.contains("app.js"), "{body}");
+        assert!(h["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'none'"));
+    }
+    for p in [
+        "/app.js",
+        "/app.css",
+        "/icon.svg",
+        "/favicon.ico",
+        "/api/status",
+        "/api/settings",
+        "/api/library",
+        "/api/downloads",
+        "/api/diagnostics",
+        "/api/events",
+        "/api/platform",
+        "/api/servers",
+        "/api/img?server=a&path=/x",
+        "/api/nope",
+    ] {
+        let (s, _, body) = raw(&c, anon("GET", p).body(Body::empty()).unwrap()).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{p}: {body}");
+        assert!(!body.contains("media_dir"), "{p}");
+    }
+    // Mutations with the CSRF header but no cookie (what another local process would send).
+    for (m, p, b) in [
+        (
+            "PUT",
+            "/api/settings",
+            serde_json::json!({"wifi_only": false}),
+        ),
+        ("POST", "/api/sync", serde_json::json!({})),
+        ("POST", "/api/auth/signout", serde_json::json!({})),
+        ("DELETE", "/api/downloads/1", serde_json::json!({})),
+        (
+            "POST",
+            "/api/items/s/1/subtitles/import",
+            serde_json::json!({"path": "C:/x.srt"}),
+        ),
+    ] {
+        let r = anon(m, p)
+            .header("content-type", "application/json")
+            .header(CSRF_HEADER, CSRF_VALUE)
+            .body(Body::from(b.to_string()))
+            .unwrap();
+        assert_eq!(raw(&c, r).await.0, StatusCode::UNAUTHORIZED, "{m} {p}");
+    }
+    // Wrong secret, right cookie name; right secret under another port's name.
+    for ck in [
+        format!("po_s_{PORT}=nope"),
+        format!("po_s_{}={SECRET}", PORT + 1),
+        format!("po_s={SECRET}"),
+    ] {
+        let r = anon("GET", "/api/status")
+            .header("cookie", ck)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(raw(&c, r).await.0, StatusCode::UNAUTHORIZED);
+    }
+    // Host checks still come first.
+    let r = HttpRequest::builder()
+        .uri("/api/status")
+        .header("host", "evil.example")
+        .header("cookie", cookie())
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&c, r).await.0, StatusCode::FORBIDDEN);
+    // With the cookie, everything works.
+    for p in [
+        "/",
+        "/app.js",
+        "/app.css",
+        "/icon.svg",
+        "/api/status",
+        "/api/settings",
+    ] {
+        let (s, _, _) = raw(&c, req("GET", p).body(Body::empty()).unwrap()).await;
+        assert_eq!(s, StatusCode::OK, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn web_bootstrap_code_works_once_and_expires() {
+    let (c, _d) = ctx();
+    let url = c.auth.bootstrap_url();
+    let path = url
+        .strip_prefix(&format!("http://127.0.0.1:{PORT}"))
+        .unwrap()
+        .to_string();
+    assert!(path.starts_with("/?k="), "{path}");
+    assert!(!path.contains(SECRET));
+    let (s, h, _) = raw(&c, anon("GET", &path).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(h["location"], "/");
+    let set = h["set-cookie"].to_str().unwrap();
+    assert_eq!(
+        set,
+        format!("po_s_{PORT}={SECRET}; HttpOnly; SameSite=Strict; Path=/")
+    );
+    // The cookie it set works.
+    let ck = set.split(';').next().unwrap().to_string();
+    let r = anon("GET", "/api/status")
+        .header("cookie", ck)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&c, r).await.0, StatusCode::OK);
+    // Single use.
+    let (s, h, body) = raw(&c, anon("GET", &path).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(h.get("set-cookie").is_none());
+    assert!(!body.contains(SECRET));
+    // A stale code in an already signed-in window just goes to the UI.
+    let (s, h, _) = raw(&c, req("GET", &path).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(h.get("set-cookie").is_none());
+    // Expired codes don't work.
+    let url = c.auth.bootstrap_url();
+    c.auth.expire_codes();
+    let path = &url[format!("http://127.0.0.1:{PORT}").len()..];
+    let (s, h, _) = raw(&c, anon("GET", path).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(h.get("set-cookie").is_none());
+    // Made-up codes neither.
+    let (s, _, _) = raw(&c, anon("GET", "/?k=00").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// A desktop-like platform (tray) that records the URLs it is asked to open.
+#[derive(Default)]
+struct FakeTray {
+    opened: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::app::platform::Platform for FakeTray {
+    fn kind(&self) -> &'static str {
+        "fake-tray"
+    }
+    fn features(&self) -> crate::app::platform::Features {
+        let mut f = crate::app::platform::HeadlessPlatform.features();
+        f.tray = true;
+        f
+    }
+    fn notify(&self, _n: &crate::app::platform::Notification) -> bool {
+        false
+    }
+    fn open_url(&self, url: &str) -> anyhow::Result<()> {
+        self.opened.lock().unwrap().push(url.to_string());
+        Ok(())
+    }
+    fn open_path(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn ctx_with(platform: Arc<dyn crate::app::platform::Platform>) -> (Ctx, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::for_dir(dir.path().to_path_buf());
+    paths.ensure().unwrap();
+    let app = App::with_platform(Db::open_in_memory().unwrap(), paths, platform).unwrap();
+    let c = Ctx {
+        app,
+        port: PORT,
+        live: Arc::new(Live::default()),
+        auth: test_auth(),
+    };
+    (c, dir)
+}
+
+#[tokio::test]
+async fn web_instance_show_needs_no_cookie_and_leaks_nothing() {
+    let show = || {
+        anon("POST", INSTANCE_SHOW_PATH)
+            .header(CSRF_HEADER, CSRF_VALUE)
+            .body(Body::empty())
+            .unwrap()
+    };
+    // No tray (Android, headless): nothing to show.
+    let (c, _d) = ctx_with(Arc::new(crate::app::platform::HeadlessPlatform));
+    assert_eq!(raw(&c, show()).await.0, StatusCode::NOT_FOUND);
+
+    // Desktop: the running instance opens a fresh bootstrap URL itself.
+    let fake = Arc::new(FakeTray::default());
+    let (c, _d) = ctx_with(fake.clone());
+    let (s, h, body) = raw(&c, show()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(h.get("set-cookie").is_none());
+    assert!(body.is_empty());
+    // Still needs the CSRF header (a web page cannot trigger it with a form post).
+    let r = anon("POST", INSTANCE_SHOW_PATH)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&c, r).await.0, StatusCode::FORBIDDEN);
+    // Rate limited.
+    assert_eq!(raw(&c, show()).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let url = loop {
+        if let Some(u) = fake.opened.lock().unwrap().first().cloned() {
+            break u;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let path = url
+        .strip_prefix(&format!("http://127.0.0.1:{PORT}"))
+        .unwrap()
+        .to_string();
+    let (s, h, _) = raw(&c, anon("GET", &path).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(h.get("set-cookie").is_some());
+    // Landing page wording on desktop.
+    let (_, _, body) = raw(&c, anon("GET", "/").body(Body::empty()).unwrap()).await;
+    assert!(body.contains("tray icon"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_bootstrap_url_for_served_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::for_dir(dir.path().to_path_buf());
+    paths.ensure().unwrap();
+    let fake = Arc::new(FakeTray::default());
+    let app = App::with_platform(Db::open_in_memory().unwrap(), paths, fake.clone()).unwrap();
+    assert!(bootstrap_url(&app).is_none());
+    let mut s = app.settings();
+    s.web_port = 0;
+    app.db.save_settings(&s).unwrap();
+    let addr = serve(app.clone()).await.unwrap();
+    let url = bootstrap_url(&app).unwrap();
+    assert!(
+        url.starts_with(&format!("http://127.0.0.1:{}/?k=", addr.port())),
+        "{url}"
+    );
+    assert_ne!(url, bootstrap_url(&app).unwrap());
+
+    // What the desktop binary publishes for a second launch holds no secret...
+    let base = format!("http://{addr}/");
+    let guard = crate::app::system::single_instance(
+        &format!("Local\\PlexOfflineTest-{}", std::process::id()),
+        dir.path(),
+    )
+    .unwrap()
+    .ok()
+    .unwrap();
+    guard.publish_url(&base);
+    let secret = SERVERS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&app)))
+        .map(|(_, a)| a.secret().to_string())
+        .unwrap();
+    let published = std::fs::read_to_string(dir.path().join("instance-url.txt")).unwrap();
+    assert_eq!(published, base);
+    for e in walkdir(dir.path()) {
+        let bytes = std::fs::read(&e).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(&secret),
+            "{} contains the secret",
+            e.display()
+        );
+    }
+    // ...and a second launch can still make the instance open its UI.
+    let b = base.clone();
+    tokio::task::spawn_blocking(move || crate::app::system::ask_instance_to_show(&b))
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..200 {
+        if !fake.opened.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let opened = fake.opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].starts_with(&format!("{base}?k=")), "{opened:?}");
+    drop(guard);
+    app.shutdown.cancel();
+}
+
+fn walkdir(p: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(p).unwrap().flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            out.extend(walkdir(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }

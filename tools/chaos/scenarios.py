@@ -164,7 +164,7 @@ def userfile_mid(rk, timeout=600):
 
 def sse_listener(events, stop):
     req = urllib.request.Request(appctl.base() + "/api/events",
-                                 headers={"X-Requested-With": "plex-offline"})
+                                 headers=appctl.headers())
     with urllib.request.urlopen(req, timeout=60) as r:
         while not stop.is_set():
             line = r.readline()

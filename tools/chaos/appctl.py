@@ -15,6 +15,16 @@ PIDFILE = os.path.join(C, "app.pid")
 PMS_PIDFILE = os.path.join(SRV, "pms.pid")
 PMS_PORT = 32555
 PMS = f"http://127.0.0.1:{PMS_PORT}"
+# The API needs the per-launch session cookie. Debug builds (only) take the secret from
+# PLEX_OFFLINE_DEV_API_SECRET or from data\dev-api-secret.txt (see src/web/auth.rs).
+DEV_SECRET = os.environ.get("PLEX_OFFLINE_DEV_API_SECRET") or "chaos-harness-dev-api-secret-0123456789"
+
+
+def write_dev_secret():
+    """Lets a debug build started by hand (README step 3) accept the harness too."""
+    os.makedirs(DATA, exist_ok=True)
+    with open(os.path.join(DATA, "dev-api-secret.txt"), "w") as f:
+        f.write(DEV_SECRET)
 
 
 def env():
@@ -28,10 +38,12 @@ def env():
     e.pop("http_proxy", None)
     e.pop("ALL_PROXY", None)
     e["RUST_BACKTRACE"] = "1"
+    e["PLEX_OFFLINE_DEV_API_SECRET"] = DEV_SECRET
     return e
 
 
 def start():
+    write_dev_secret()
     out = open(os.path.join(C, "app_stdout.txt"), "ab")
     # Own (hidden) console: hard kills use taskkill; graceful stops send Ctrl+C to that console
     # only (see stop_graceful), which reaches nothing but the app.
@@ -136,12 +148,19 @@ def base():
     raise RuntimeError("no instance url")
 
 
+def headers(extra=None):
+    """CSRF marker + session cookie (named after the port the app is bound to)."""
+    port = base().rsplit(":", 1)[1]
+    h = {"X-Requested-With": "plex-offline", "Cookie": f"po_s_{port}={DEV_SECRET}"}
+    h.update(extra or {})
+    return h
+
+
 def api(method, path, body=None, timeout=30):
     url = base() + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"X-Requested-With": "plex-offline",
-                                          "Content-Type": "application/json"})
+                                 headers=headers({"Content-Type": "application/json"}))
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read() or b"null")
 

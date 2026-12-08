@@ -47,6 +47,38 @@ No transcoding: original files only (for now).
   falling back to the system default player with no position tracking).
 - `web/` – axum JSON API + embedded single-page UI (served on 127.0.0.1:<web_port>).
 
+## Local web security (`web/mod.rs` guard, `web/auth.rs`)
+Loopback is not a trust boundary: any local process (another Android app with INTERNET, another
+Windows user, a sandboxed program) can find the port and send any header. So:
+- **Per-launch secret.** `web::serve` makes 256 random bits per process; it is never written to
+  disk or logged. Every route, the UI files included, needs the cookie
+  `po_s_<port>=<secret>` (constant-time compare; the port is in the name because cookies are not
+  port-scoped). Without it: `GET /` and `/index.html` get a small landing page with no data and
+  no script ("open it from the tray icon" / "open the app again"), everything else 401.
+- **Bootstrap links.** `web::bootstrap_url(&app) -> Option<String>` mints
+  `http://127.0.0.1:<port>/?k=<code>`: 128-bit code, single use, valid 60 s (at most 32 pending).
+  `GET /?k=<code>` consumes it, answers `303 → /` with
+  `Set-Cookie: po_s_<port>=…; HttpOnly; SameSite=Strict; Path=/` (a session cookie: kept until the
+  browser restarts; the tray can always mint a new link). A stale code in an already signed-in
+  window just redirects to `/`. fetch, EventSource and `<img>` are same-origin and send the
+  cookie by themselves.
+- **Who mints links.** Desktop: tray click / "Open", `open_ui_on_start`, and a second launch:
+  it reads `instance-url.txt` (plain `http://127.0.0.1:<port>/`, no secret) and sends
+  `POST /api/instance/show` (no cookie needed; needs the CSRF header; desktop/tray only; one per
+  2 s), and the running instance opens a fresh link in the default browser itself, so the caller
+  learns nothing. Android: the shell opens its webview on `web::bootstrap_url(&app)`.
+- **Kept from before:** Host must be `127.0.0.1:<port>`/`localhost:<port>` (DNS rebinding);
+  Origin must match when present; `/api/` requests the browser labels cross-site are rejected;
+  mutations need `X-Requested-With: plex-offline`; CSP `default-src 'self'`, `nosniff`,
+  `X-Frame-Options: DENY`, `no-referrer`.
+- **Residual risk.** Cookies are scoped by host, not port, so a local process that listens on
+  another 127.0.0.1 port and gets the user's desktop browser to open it could read the cookie.
+  That needs control of the user's own browser session, i.e. the same Windows user, who can
+  already read the data dir. Android webview cookies are private to the app.
+- **Test harnesses (debug builds only).** `PLEX_OFFLINE_DEV_API_SECRET`, else
+  `<data_dir>/dev-api-secret.txt` (32+ chars `[A-Za-z0-9-]`) replaces the random secret; release
+  builds never read either (`cfg(debug_assertions)`). `tools/chaos/appctl.py` uses this.
+
 ## Platform seam (`app/platform.rs`)
 `App.platform: Arc<dyn Platform>` is the only way the core reaches user-facing OS integration:
 `kind()`, `features()` (what the UI may offer), `notify()`, `download_activity()` (+
@@ -168,8 +200,10 @@ PlayerView, `media3Version` in `app/build.gradle.kts`):
   persisted, RECEIVE_BOOT_COMPLETED). Both paths call `core::start_with` (idempotent, one per
   process). If the activity is destroyed (BACK) while the process lives, a relaunch arrives as
   `RunEvent::ActivityRequested` and a new window is attached to that activity.
-- Web security is unchanged: the webview's Host/Origin are `127.0.0.1:<port>`, and it cannot
-  navigate anywhere else. The network security config permits cleartext for the Media3 player
+- Web security: the webview's Host/Origin are `127.0.0.1:<port>`, and it cannot navigate
+  anywhere else. It must be opened on `web::bootstrap_url(&app)` (single-use link that sets the
+  session cookie; see "Local web security"), never on the bare URL, which only shows a landing
+  page; other apps that find the port get 401s. The network security config permits cleartext for the Media3 player
   (LAN servers on http://<ip>:32400); release builds are not debuggable (no WebView remote
   debugging) and are signed with the key in `android/keystore/` (git-ignored, see README).
 - Edge-to-edge (`MainActivity`, `WebShell.kt`): transparent bars with light icons over the dark
