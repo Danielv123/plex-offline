@@ -75,8 +75,17 @@ object NativeBridge {
         -1
     }
 
-    /** Make sure the core runs in this process (starting it headless if needed). */
+    /** The application context, for Rust -> Kotlin calls (set before the core can start). */
+    fun attach(ctx: Context) {
+        if (appContext == null) appContext = ctx.applicationContext
+    }
+
+    /**
+     * Make sure the core runs in this process (starting it headless if needed). Blocks while
+     * the core starts: call it off the main thread.
+     */
     fun ensureCore(ctx: Context): Boolean {
+        attach(ctx)
         if (coreRunning()) return true
         val app = ctx.applicationContext
         return try {
@@ -112,11 +121,11 @@ object NativeBridge {
 
     // ---------------------------------------------------------------- Rust -> Kotlin
 
-    /** Called once by the core after it started. */
+    /** Called once by the core when it is built, before its services start. */
     @JvmStatic
     fun init(ctx: Context) {
         val app = ctx.applicationContext
-        appContext = app
+        attach(app)
         Notifications.createChannels(app)
         NetworkMonitor.start(app)
         Background.onCoreStarted(app)
@@ -151,11 +160,15 @@ object NativeBridge {
         return Notifications.showEvent(ctx, title, text, warning)
     }
 
-    /** JSON of `app::platform::DownloadActivity`, pushed whenever it changes. */
+    /**
+     * JSON of `app::platform::DownloadActivity`, pushed when it changes and every ~30 s.
+     * false = not taken (no context yet): the core sends it again.
+     */
     @JvmStatic
-    fun onDownloadActivity(json: String) {
-        val ctx = appContext ?: return
+    fun onDownloadActivity(json: String): Boolean {
+        val ctx = appContext ?: return false
         DownloadWork.update(ctx, DownloadActivity.parse(json))
+        return true
     }
 
     /** Open an https link in the browser (fallback when the Tauri opener has no activity). */

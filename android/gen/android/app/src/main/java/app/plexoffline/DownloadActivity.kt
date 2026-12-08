@@ -14,7 +14,18 @@ data class DownloadActivity(
     val bytesTotal: Long,
     val speedBps: Long,
     val blocked: String?,
+    /** Nothing transfers until the network changes (none, or metered with Wi-Fi only). */
+    val waitingNetwork: Boolean = false,
+    /** Nothing transfers and every queued download waits for a retry backoff: seconds left. */
+    val retryInSecs: Long? = null,
 ) {
+    /**
+     * Downloads are waiting but nothing can transfer for a while: no reason to keep a
+     * foreground job/service (wake + Wi-Fi locks, Android 15 dataSync budget) running.
+     */
+    val dormant: Boolean
+        get() = active && downloading == 0 && (waitingNetwork || (retryInSecs ?: 0L) >= 60L)
+
     companion object {
         val IDLE = DownloadActivity(false, 0, 0, 0, 0, null, 0, 0, 0, null)
 
@@ -31,6 +42,8 @@ data class DownloadActivity(
                 bytesTotal = o.optLong("bytes_total"),
                 speedBps = o.optLong("speed_bps"),
                 blocked = if (o.isNull("blocked")) null else o.optString("blocked"),
+                waitingNetwork = o.optBoolean("waiting_network"),
+                retryInSecs = if (o.isNull("retry_in_secs") || !o.has("retry_in_secs")) null else o.optLong("retry_in_secs"),
             )
         } catch (e: Exception) {
             IDLE

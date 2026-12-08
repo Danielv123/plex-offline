@@ -10,7 +10,9 @@ publish = false
 
 [lib]
 name = "plex_offline_android_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# cdylib: the Android .so; rlib: the desktop check binary. (No staticlib: that is only for iOS
+# and costs a ~800 MB archive per debug build.)
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

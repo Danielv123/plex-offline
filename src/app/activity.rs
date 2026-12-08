@@ -3,6 +3,7 @@
 //! changes (Android drives its foreground job and progress notification from this).
 use super::platform::DownloadActivity;
 use crate::app::App;
+use crate::download::network;
 use crate::model::{AppEvent, Download, DownloadState, ItemRef};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,6 +11,20 @@ use std::time::Duration;
 
 /// Re-evaluate at least this often while active (progress / speed updates).
 const TICK: Duration = Duration::from_secs(2);
+/// Send the current state again this often even if unchanged, so a platform that lost it
+/// (Android: process/service restarted, bridge not ready yet) converges.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// When every queued download waits for a backoff (`remaining` per queued download, None = may
+/// start now), the time until the earliest may start. None if any may start, or none is queued.
+pub fn earliest_retry(remaining: impl IntoIterator<Item = Option<Duration>>) -> Option<Duration> {
+    let mut min: Option<Duration> = None;
+    for r in remaining {
+        let r = r?;
+        min = Some(min.map_or(r, |m| m.min(r)));
+    }
+    min
+}
 
 /// Remembers which downloads belong to the current batch ("Downloading 2 of 5").
 #[derive(Default, Debug)]
@@ -83,6 +98,7 @@ impl BatchCounter {
             bytes_total: size,
             speed_bps: speed,
             blocked: if running.is_empty() { blocked } else { None },
+            ..Default::default()
         }
     }
 }
@@ -92,7 +108,7 @@ fn snapshot(app: &App, batch: &mut BatchCounter) -> DownloadActivity {
         return DownloadActivity::default();
     };
     let blocked = app.downloads.blocked_reason(app).map(str::to_string);
-    batch.summarise(
+    let mut a = batch.summarise(
         &all,
         |id| app.downloads.live_progress(id),
         |d| {
@@ -108,7 +124,20 @@ fn snapshot(app: &App, batch: &mut BatchCounter) -> DownloadActivity {
                 .unwrap_or_else(|| format!("item {}", d.rating_key))
         },
         blocked,
-    )
+    );
+    if a.active && a.downloading == 0 {
+        let net = app.downloads.network();
+        a.waiting_network = network::block_reason(app.settings().wifi_only, net).is_some();
+        if !a.waiting_network && !app.downloads.is_held() {
+            a.retry_in_secs = earliest_retry(
+                all.iter()
+                    .filter(|d| d.state == DownloadState::Queued)
+                    .map(|d| app.downloads.backoff_remaining(d)),
+            )
+            .map(|d| d.as_secs().max(1));
+        }
+    }
+    a
 }
 
 /// Push activity changes to the platform until shutdown (and a final idle state on exit).
@@ -117,10 +146,14 @@ pub fn spawn_monitor(app: Arc<App>) {
         let mut rx = app.events.subscribe();
         let mut batch = BatchCounter::default();
         let mut last: Option<DownloadActivity> = None;
+        let mut acked = false;
+        let mut sent_at = tokio::time::Instant::now();
         loop {
             let a = snapshot(&app, &mut batch);
-            if last.as_ref() != Some(&a) {
-                app.platform.download_activity(&a);
+            // Changed, not taken by the platform yet, or due for a heartbeat.
+            if last.as_ref() != Some(&a) || !acked || sent_at.elapsed() >= HEARTBEAT {
+                acked = app.platform.download_activity(&a);
+                sent_at = tokio::time::Instant::now();
                 last = Some(a);
             }
             let deadline = tokio::time::Instant::now() + TICK;
@@ -149,6 +182,63 @@ pub fn spawn_monitor(app: Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records pushes; refuses the first one (Android: bridge not ready yet).
+    #[derive(Default)]
+    struct Refusing {
+        pushes: std::sync::Mutex<Vec<DownloadActivity>>,
+    }
+    impl crate::app::platform::Platform for Refusing {
+        fn kind(&self) -> &'static str {
+            "refusing"
+        }
+        fn features(&self) -> crate::app::platform::Features {
+            crate::app::platform::HeadlessPlatform.features()
+        }
+        fn notify(&self, _n: &crate::app::platform::Notification) -> bool {
+            false
+        }
+        fn open_url(&self, _url: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn open_path(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn wants_activity(&self) -> bool {
+            true
+        }
+        fn download_activity(&self, a: &DownloadActivity) -> bool {
+            let mut p = self.pushes.lock().unwrap();
+            p.push(a.clone());
+            p.len() > 1
+        }
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_activity_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::app::Paths::for_dir(dir.path().to_path_buf());
+        paths.ensure().unwrap();
+        let fake = Arc::new(Refusing::default());
+        let app =
+            App::with_platform(crate::db::Db::open_in_memory().unwrap(), paths, fake.clone())
+                .unwrap();
+        spawn_monitor(app.clone());
+        tokio::time::sleep(TICK * 2 + Duration::from_millis(500)).await;
+        let n = fake.pushes.lock().unwrap().len();
+        // The idle state was refused once, then resent; once taken it is not repeated until
+        // it changes (or the heartbeat is due).
+        assert_eq!(n, 2, "{:?}", fake.pushes.lock().unwrap());
+        app.shutdown.cancel();
+    }
+
+    #[test]
+    fn earliest_retry_only_when_every_queued_download_waits() {
+        let s = Duration::from_secs;
+        assert_eq!(earliest_retry([]), None);
+        assert_eq!(earliest_retry([Some(s(90)), Some(s(30))]), Some(s(30)));
+        assert_eq!(earliest_retry([Some(s(90)), None]), None);
+    }
 
     fn dl(id: i64, state: DownloadState, done: i64, total: i64) -> Download {
         Download {

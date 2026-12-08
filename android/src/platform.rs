@@ -60,8 +60,8 @@ impl Platform for AndroidPlatform {
     fn wants_activity(&self) -> bool {
         true
     }
-    fn download_activity(&self, a: &DownloadActivity) {
-        bridge::download_activity(a);
+    fn download_activity(&self, a: &DownloadActivity) -> bool {
+        bridge::download_activity(a)
     }
     fn open_url(&self, url: &str) -> Result<()> {
         open_external(url);

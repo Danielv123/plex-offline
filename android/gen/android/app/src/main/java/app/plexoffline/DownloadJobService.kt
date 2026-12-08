@@ -6,14 +6,21 @@ import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
 
-/** User-initiated data transfer job (Android 14+), see DownloadWork. */
+/**
+ * User-initiated data transfer job (Android 14+), see DownloadWork. It runs until DownloadWork
+ * ends it (downloads idle or only waiting) or the system stops it; whether there is work is
+ * decided by the core's activity pushes, never from a possibly stale snapshot here.
+ */
 @RequiresApi(34)
 class DownloadJobService : JobService() {
     companion object {
         private const val TAG = "PlexOffline"
         @Volatile private var current: Pair<DownloadJobService, JobParameters>? = null
 
-        /** Downloads are idle: end the job. */
+        /** A job is running (started and not finished/stopped). */
+        val running: Boolean get() = current != null
+
+        /** End the job (DownloadWork.stop, after resetting its mode). */
         fun finish() {
             val (svc, params) = current ?: return
             current = null
@@ -22,13 +29,7 @@ class DownloadJobService : JobService() {
     }
 
     override fun onStartJob(params: JobParameters): Boolean {
-        DownloadWork.onWorkRunning(applicationContext, "job")
-        // Restarted by the system in a fresh process (killed, rebooted): run the core headless.
-        if (!NativeBridge.ensureCore(this)) {
-            DownloadWork.onStoppedBySystem(applicationContext, "the core could not start")
-            Log.w(TAG, "download job: the core could not start; finishing")
-            return false
-        }
+        // The notification first (required promptly), then the rest.
         setNotification(
             params,
             Notifications.PROGRESS_ID,
@@ -36,18 +37,30 @@ class DownloadJobService : JobService() {
             JOB_END_NOTIFICATION_POLICY_REMOVE,
         )
         current = Pair(this, params)
+        val ctx = applicationContext
+        DownloadWork.onWorkRunning(ctx, "job")
         DownloadWork.acquireLocks(this, wake = false)
-        NativeBridge.kick()
-        Log.i(TAG, "user-initiated download job running")
-        if (!DownloadWork.last.active) finish()
+        // Restarted by the system in a fresh process (killed, rebooted): start the core
+        // headless, off the main thread. Its first activity push tells DownloadWork whether
+        // there is anything to do (it ends the job when not).
+        Thread({
+            if (NativeBridge.ensureCore(ctx)) {
+                NativeBridge.kick()
+                Log.i(TAG, "user-initiated download job running")
+            } else {
+                Log.w(TAG, "download job: the core could not start; finishing")
+                DownloadWork.onStoppedBySystem(ctx, "job", "the core could not start")
+                finish()
+            }
+        }, "download-job").start()
         return true
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
         current = null
         val reason = if (Build.VERSION.SDK_INT >= 31) params.stopReason else -1
-        DownloadWork.onStoppedBySystem(applicationContext, "job stopped (reason $reason)")
+        DownloadWork.onStoppedBySystem(applicationContext, "job", "job stopped (reason $reason)")
         // Reschedule unless the user stopped it (Task Manager) or nothing is left.
-        return DownloadWork.last.active && reason != JobParameters.STOP_REASON_USER
+        return DownloadWork.last.active && !DownloadWork.last.dormant && reason != JobParameters.STOP_REASON_USER
     }
 }

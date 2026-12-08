@@ -54,6 +54,8 @@ object Background {
     @Volatile private var alive = 0
     private val runningJobs = HashSet<Int>()
     @Volatile private var lastPushed: Boolean? = null
+    /** When the pending JOB_WINDOW is due (elapsedRealtime; 0 = unknown, e.g. after a restart). */
+    private var windowDueAt = 0L
     /** Ordered, off the main thread: holding waits for transfers to checkpoint. */
     private val pusher = Executors.newSingleThreadExecutor { r -> Thread(r, "bg-policy") }
 
@@ -86,21 +88,26 @@ object Background {
 
     fun allowed(): Boolean = visible || DownloadWork.mode != null || windowRunning()
 
-    /** Re-evaluate and tell the core (deduplicated). */
+    /** Re-evaluate and tell the core (deduplicated, in order). */
     fun changed(ctx: Context) {
-        val a = allowed()
-        if (a == lastPushed) return
-        lastPushed = a
-        push(a)
-        if (!a && DownloadWork.last.active) scheduleWindow(ctx, 0L, "app left with work queued")
+        val a: Boolean
+        synchronized(this) {
+            a = allowed()
+            if (a == lastPushed) return
+            lastPushed = a
+            push(a)
+        }
+        val w = DownloadWork.last
+        if (!a && w.active) {
+            scheduleWindow(ctx, if (w.dormant) DownloadWork.nextWindowDelay(w) else 0L, "app left with work queued")
+        }
     }
 
-    private fun push(a: Boolean) {
-        pusher.execute {
-            if (NativeBridge.coreRunning()) {
-                Log.i(TAG, "downloads ${if (a) "allowed" else "held"} (visible=$visible work=${DownloadWork.mode} windows=${runningJobs.size})")
-                NativeBridge.setDownloadsAllowed(a)
-            }
+    /** Every policy change goes through the one executor, so they reach the core in order. */
+    private fun push(a: Boolean) = pusher.submit {
+        if (NativeBridge.coreRunning()) {
+            Log.i(TAG, "downloads ${if (a) "allowed" else "held"} (visible=$visible work=${DownloadWork.mode} windows=${runningJobs.size})")
+            NativeBridge.setDownloadsAllowed(a)
         }
     }
 
@@ -109,11 +116,13 @@ object Background {
         val a = allowed()
         // An activity being created (Tauri starts the core in onCreate, before onStart) will
         // allow downloads a moment later: don't hold in between.
-        if (a || alive == 0) {
-            lastPushed = a
-            push(a)
-        } else {
-            lastPushed = null
+        synchronized(this) {
+            if (a || alive == 0) {
+                lastPushed = a
+                push(a)
+            } else {
+                lastPushed = null
+            }
         }
         configFromCore(ctx)
     }
@@ -130,31 +139,46 @@ object Background {
      * next window if work is left. Blocking: call it from the job's worker thread.
      */
     fun jobEnded(ctx: Context, id: Int) {
-        synchronized(this) { runningJobs.remove(id) }
-        val a = allowed()
-        if (!a) {
-            lastPushed = false
-            // Synchronously, so the job is still alive while transfers checkpoint.
-            if (NativeBridge.coreRunning()) {
+        val hold = synchronized(this) {
+            runningJobs.remove(id)
+            if (allowed()) {
+                null
+            } else {
                 Log.i(TAG, "background window ended: holding downloads")
-                NativeBridge.setDownloadsAllowed(false)
+                lastPushed = false
+                push(false)
             }
-            Notifications.cancelProgress(ctx)
-            if (DownloadWork.last.active) scheduleWindow(ctx, NEXT_WINDOW_DELAY_MS, "work left after the window")
-        } else {
-            changed(ctx)
         }
+        if (hold == null) {
+            changed(ctx)
+            return
+        }
+        // Wait, so the job is still alive while transfers checkpoint.
+        try {
+            hold.get()
+        } catch (e: Exception) {
+            Log.w(TAG, "holding downloads: $e")
+        }
+        if (DownloadWork.mode == null) Notifications.cancelProgress(ctx)
+        val w = DownloadWork.last
+        if (w.active) scheduleWindow(ctx, DownloadWork.nextWindowDelay(w), "work left after the window")
     }
 
     private fun jobScheduler(ctx: Context) = ctx.getSystemService(JobScheduler::class.java)
 
-    /** One-off window ("continue soon"). No-op while one is running or already pending. */
+    /** One-off window ("continue soon"). No-op while one is running or a sooner one is pending. */
+    @Synchronized
     fun scheduleWindow(ctx: Context, delayMs: Long, why: String) {
-        synchronized(this) { if (JOB_WINDOW in runningJobs) return }
+        if (JOB_WINDOW in runningJobs) return
         val js = jobScheduler(ctx)
         val pending = js.getPendingJob(JOB_WINDOW)
-        // Keep a pending window, unless this one should run sooner (replaces e.g. the safety net).
-        if (pending != null && (delayMs > 0 || pending.minLatencyMillis == 0L)) return
+        val due = android.os.SystemClock.elapsedRealtime() + delayMs
+        // Keep a pending window unless this one should run sooner (replaces e.g. the safety
+        // net). Unknown due time (process restarted): only an immediate one replaces it.
+        if (pending != null) {
+            val keep = if (windowDueAt == 0L) delayMs > 0 || pending.minLatencyMillis == 0L else due >= windowDueAt
+            if (keep) return
+        }
         val cfg = config(ctx)
         fun builder(): JobInfo.Builder = JobInfo.Builder(JOB_WINDOW, ComponentName(ctx, BackgroundJobService::class.java))
             .setRequiredNetworkType(if (cfg.wifiOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
@@ -170,6 +194,7 @@ object Background {
         for (job in tries) {
             try {
                 if (js.schedule(job) == JobScheduler.RESULT_SUCCESS) {
+                    windowDueAt = due
                     Log.i(TAG, "background window scheduled ($why; delay ${delayMs / 1000}s, " +
                         "expedited=${Build.VERSION.SDK_INT >= 31 && job.isExpedited}, wifiOnly=${cfg.wifiOnly}, charging=${cfg.chargingOnly})")
                     return
@@ -181,10 +206,12 @@ object Background {
     }
 
     /** Nothing left to do: drop a pending window. */
+    @Synchronized
     fun cancelWindow(ctx: Context) {
-        synchronized(this) { if (JOB_WINDOW in runningJobs) return }
+        if (JOB_WINDOW in runningJobs) return
         val js = jobScheduler(ctx)
         if (js.getPendingJob(JOB_WINDOW) != null) js.cancel(JOB_WINDOW)
+        windowDueAt = 0L
     }
 
     /** Periodic sync + download window; rescheduled only when its constraints change. */
@@ -251,7 +278,11 @@ object Background {
         val js = jobScheduler(ctx)
         if (js.getPendingJob(JOB_WINDOW) != null && !windowRunning()) {
             js.cancel(JOB_WINDOW)
-            if (DownloadWork.last.active && !allowed()) scheduleWindow(ctx, 0L, "settings changed")
+            synchronized(this) { windowDueAt = 0L }
+            val w = DownloadWork.last
+            if (w.active && !allowed()) {
+                scheduleWindow(ctx, if (w.dormant) DownloadWork.nextWindowDelay(w) else 0L, "settings changed")
+            }
         }
     }
 

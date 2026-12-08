@@ -2367,8 +2367,11 @@ async fn download_manager_reports_live_received_bytes() {
             .is_some_and(|(r, s)| r > 0 && s > 0)
     })
     .await;
-    let (received, _) = env.app.downloads.live_progress(id).unwrap();
-    assert!(received as i64 >= env.app.db.download(id).unwrap().unwrap().bytes_done);
+    // The durable resume point first, then the live count (both only grow): live >= durable.
+    let durable = env.app.db.download(id).unwrap().unwrap().bytes_done;
+    if let Some((received, _)) = env.app.downloads.live_progress(id) {
+        assert!(received as i64 >= durable);
+    }
     env.wait_for("done", 20, |a| all_completed(a, &[id])).await;
     assert!(env.app.downloads.live_progress(id).is_none());
     let mut n = 0;

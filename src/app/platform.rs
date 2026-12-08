@@ -83,6 +83,13 @@ pub struct DownloadActivity {
     pub speed_bps: u64,
     /// Why nothing is transferring although downloads are waiting (e.g. "Waiting for Wi-Fi").
     pub blocked: Option<String>,
+    /// Nothing is transferring and nothing can start until the network changes (no network, or
+    /// Wi-Fi only on a metered one): the platform should not keep foreground work (wake/Wi-Fi
+    /// locks) alive for it, but wait for a suitable network instead.
+    pub waiting_network: bool,
+    /// Nothing is transferring and every queued download waits for a retry backoff (server
+    /// offline, errors): seconds until the earliest may start.
+    pub retry_in_secs: Option<u64>,
 }
 
 /// A user notification (download finished/failed, subtitles ready).
@@ -101,8 +108,12 @@ pub trait Platform: Send + Sync + 'static {
     /// Show a notification. Returns false if it could not be shown.
     fn notify(&self, n: &Notification) -> bool;
     /// Called by the activity monitor when the download activity changes (at most every ~2 s)
-    /// if `wants_activity()` is true. Android starts/updates/stops its background job here.
-    fn download_activity(&self, _a: &DownloadActivity) {}
+    /// and periodically (heartbeat) if `wants_activity()` is true. Android starts/updates/stops
+    /// its background job here. Returns false if the platform could not take it yet (it is
+    /// sent again on the next tick).
+    fn download_activity(&self, _a: &DownloadActivity) -> bool {
+        true
+    }
     /// Whether to run the activity monitor at all.
     fn wants_activity(&self) -> bool {
         false

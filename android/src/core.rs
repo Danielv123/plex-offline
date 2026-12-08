@@ -7,6 +7,7 @@
 use crate::platform::AndroidPlatform;
 use anyhow::{Context, Result};
 use plex_offline_core::app::{self, App, Paths};
+use plex_offline_core::download::network::NetworkState;
 use plex_offline_core::{db, web};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,10 +35,10 @@ struct Core {
 static CORE: OnceLock<Core> = OnceLock::new();
 static STARTING: Mutex<()> = Mutex::new(());
 
-/// The core's tokio runtime handle, once started (used by the JNI callbacks).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn runtime() -> Option<tokio::runtime::Handle> {
-    CORE.get().map(|c| c.rt.handle().clone())
+/// A fresh single-use URL that logs a UI window into the local web UI (sets its session
+/// cookie). Mint one per window; None before the core runs.
+pub fn bootstrap_url() -> Option<String> {
+    CORE.get().and_then(|c| web::bootstrap_url(&c.app))
 }
 
 /// Start the core from Tauri (idempotent) and return the local UI port.
@@ -63,6 +64,7 @@ pub fn start_with(dirs: Dirs) -> Result<Started> {
     }
     // App-specific external storage (Android/data/<pkg>/files/media): no permission needed,
     // visible to file managers / USB, removed with the app.
+    let no_external = dirs.external.is_none();
     let media_dir = dirs
         .external
         .map(|d| d.join("media"))
@@ -77,7 +79,21 @@ pub fn start_with(dirs: Dirs) -> Result<Started> {
         paths.cache_dir().display(),
         paths.default_media_dir().display()
     );
+    if no_external {
+        tracing::warn!(
+            "external storage unavailable: downloads go to internal storage ({}), not visible              to file managers",
+            paths.default_media_dir().display()
+        );
+    }
     std::fs::create_dir_all(paths.default_media_dir()).ok();
+    // Keep downloaded videos and their posters/thumbnails out of the gallery / Google Photos
+    // (the media scanner indexes Android/data on Android 8-10).
+    let nomedia = paths.default_media_dir().join(".nomedia");
+    if !nomedia.exists() {
+        if let Err(e) = std::fs::write(&nomedia, b"") {
+            tracing::warn!("cannot create {}: {e}", nomedia.display());
+        }
+    }
 
     let db = db::Db::open(&paths.db_file())?;
     db.requeue_interrupted()?;
@@ -87,6 +103,19 @@ pub fn start_with(dirs: Dirs) -> Result<Started> {
         .build()?;
     let platform = Arc::new(AndroidPlatform);
     let app = rt.block_on(async { App::with_platform(db, paths, platform) })?;
+    // Until NetworkMonitor reports (right below, in bridge::init) the network is unknown:
+    // treat it as absent so "Wi-Fi only" can't be bypassed by downloads starting first.
+    app.downloads.set_network(
+        &app,
+        NetworkState {
+            known: true,
+            connected: false,
+            metered: true,
+        },
+    );
+    // Before the services start: Kotlin's callbacks (network, background policy, download
+    // activity) need the bridge, and their first reports must not be lost.
+    crate::bridge::init(app.clone(), rt.handle().clone());
     let addr = rt.block_on(async {
         app::start_services(&app);
         app::notify::spawn_notifier(app.clone());
@@ -102,8 +131,6 @@ pub fn start_with(dirs: Dirs) -> Result<Started> {
     if CORE.set(core).is_err() {
         anyhow::bail!("core started twice");
     }
-    // Connectivity callbacks, notification channels, player event worker.
-    crate::bridge::init(app);
     tracing::info!("core running; UI at http://127.0.0.1:{port}/");
     Ok(Started { port })
 }

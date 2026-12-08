@@ -42,7 +42,11 @@ fn open_window(
     activity_id: Option<i32>,
 ) -> tauri::Result<()> {
     use tauri::Manager;
-    let url: url::Url = format!("http://127.0.0.1:{port}/")
+    // Every window (also one re-attached to a new activity) logs in with a fresh single-use
+    // bootstrap URL: the core turns it into the session cookie and redirects to `/`. The
+    // cookie then survives reloads and configuration changes (same webview).
+    let url: url::Url = core::bootstrap_url()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}/"))
         .parse()
         .expect("valid local URL");
     let label = match activity_id {

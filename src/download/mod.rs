@@ -865,6 +865,22 @@ impl DownloadManager {
         network::gate(app.settings().wifi_only, self.network(), self.is_held())
     }
 
+    /// How long `d` still waits for a retry backoff (its server's or its own), if it does.
+    pub fn backoff_remaining(&self, d: &Download) -> Option<Duration> {
+        let now = Instant::now();
+        [
+            lock(&self.inner.server_backoff)
+                .get(&d.server_id)
+                .map(|b| b.until),
+            lock(&self.inner.item_backoff).get(&d.id).map(|b| b.until),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|u| *u > now)
+        .max()
+        .map(|u| u - now)
+    }
+
     /// Clear all server/item backoffs and wake the scheduler (e.g. network came back).
     pub fn retry_now(&self) {
         lock(&self.inner.server_backoff).clear();

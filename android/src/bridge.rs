@@ -29,11 +29,13 @@ mod host {
     pub fn external_files_dir() -> Option<PathBuf> {
         None
     }
-    pub fn init(_app: Arc<App>) {}
+    pub fn init(_app: Arc<App>, _rt: tokio::runtime::Handle) {}
     pub fn notify(_n: &Notification) -> bool {
         false
     }
-    pub fn download_activity(_a: &DownloadActivity) {}
+    pub fn download_activity(_a: &DownloadActivity) -> bool {
+        true
+    }
     pub fn open_url(url: &str) -> anyhow::Result<()> {
         anyhow::bail!("cannot open {url} on this host")
     }
@@ -76,6 +78,8 @@ mod android {
     static CTX: OnceLock<GlobalRef> = OnceLock::new();
     static CLASS: OnceLock<GlobalRef> = OnceLock::new();
     static APP: OnceLock<Arc<App>> = OnceLock::new();
+    /// The core's runtime (set with APP, before the core's services start).
+    static RT: OnceLock<tokio::runtime::Handle> = OnceLock::new();
     static PLAYER_EVENTS: OnceLock<Mutex<Sender<(u64, String)>>> = OnceLock::new();
 
     fn vm() -> Result<&'static JavaVM> {
@@ -105,36 +109,65 @@ mod android {
         }
     }
 
-    /// Run `f` with an attached env and the NativeBridge class.
-    fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv, &JClass) -> Result<T>) -> Result<T> {
+    /// Run `f` on a thread attached to the VM inside its own JNI local frame: our threads stay
+    /// attached permanently, so local references would otherwise pile up until the thread
+    /// ends. Any pending Java exception is cleared on every path.
+    fn with_env<T>(f: impl FnOnce(&mut JNIEnv) -> Result<T>) -> Result<T> {
         let vm = vm()?;
         let mut env = vm.attach_current_thread_permanently()?;
-        let class = match CLASS.get() {
-            Some(c) => c,
-            None => {
-                // FindClass on a native thread only sees system classes: use the app loader.
-                let ctx = context();
-                let loader = env
-                    .call_method(&ctx, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-                    .l()?;
-                let name = env.new_string(BRIDGE_CLASS)?;
-                let cls = env
-                    .call_method(
-                        &loader,
-                        "loadClass",
-                        "(Ljava/lang/String;)Ljava/lang/Class;",
-                        &[JValue::Object(&name)],
-                    )
-                    .inspect_err(|_| clear_exception(&mut env))?
-                    .l()?;
-                let g = env.new_global_ref(cls)?;
-                CLASS.get_or_init(|| g)
-            }
-        };
-        let cls: &JClass = <&JClass>::from(class.as_obj());
-        let r = f(&mut env, cls);
+        let r = env.with_local_frame(16, |env| {
+            let r = f(env);
+            clear_exception(env);
+            r
+        });
         clear_exception(&mut env);
         r
+    }
+
+    /// Run `f` with an attached env (own local frame) and the NativeBridge class.
+    fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv, &JClass) -> Result<T>) -> Result<T> {
+        with_env(|env| {
+            let class = match CLASS.get() {
+                Some(c) => c,
+                None => {
+                    // FindClass on a native thread only sees system classes: use the app loader.
+                    let ctx = context();
+                    let loader = env
+                        .call_method(&ctx, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                        .l()?;
+                    let name = env.new_string(BRIDGE_CLASS)?;
+                    let cls = env
+                        .call_method(
+                            &loader,
+                            "loadClass",
+                            "(Ljava/lang/String;)Ljava/lang/Class;",
+                            &[JValue::Object(&name)],
+                        )?
+                        .l()?;
+                    let g = env.new_global_ref(cls)?;
+                    CLASS.get_or_init(|| g)
+                }
+            };
+            let cls: &JClass = <&JClass>::from(class.as_obj());
+            f(env, cls)
+        })
+    }
+
+    /// Never let a Rust panic unwind into the JVM (that aborts the process; in a headless
+    /// start it would become a crash loop of the restarted service).
+    fn guard<T>(what: &str, default: T, f: impl FnOnce() -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => v,
+            Err(p) => {
+                let msg = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                tracing::error!("panic in {what}: {msg}");
+                default
+            }
+        }
     }
 
     fn get_string(env: &mut JNIEnv, o: JObject) -> Result<Option<String>> {
@@ -147,9 +180,7 @@ mod android {
     }
 
     pub fn external_files_dir() -> Option<PathBuf> {
-        let r: Result<Option<String>> = (|| {
-            let vm = vm()?;
-            let mut env = vm.attach_current_thread_permanently()?;
+        let r: Result<Option<String>> = with_env(|env| {
             let ctx = context();
             let dir = env
                 .call_method(
@@ -165,10 +196,8 @@ mod android {
             let p = env
                 .call_method(&dir, "getAbsolutePath", "()Ljava/lang/String;", &[])?
                 .l()?;
-            let s = get_string(&mut env, p);
-            clear_exception(&mut env);
-            s
-        })();
+            get_string(env, p)
+        });
         match r {
             Ok(p) => p.map(PathBuf::from),
             Err(e) => {
@@ -178,9 +207,11 @@ mod android {
         }
     }
 
-    /// Called once the core runs: remember it, start the player event worker, and let the
-    /// Kotlin side register its callbacks (network, notification channels).
-    pub fn init(app: Arc<App>) {
+    /// Called once the core is built, before its services start: remember it, start the
+    /// player event worker, and let the Kotlin side register its callbacks (network,
+    /// notification channels, background policy), so their first reports aren't lost.
+    pub fn init(app: Arc<App>, rt: tokio::runtime::Handle) {
+        let _ = RT.set(rt);
         let _ = APP.set(app.clone());
         let (tx, rx) = channel::<(u64, String)>();
         let _ = PLAYER_EVENTS.set(Mutex::new(tx));
@@ -235,20 +266,23 @@ mod android {
         })
     }
 
-    pub fn download_activity(a: &DownloadActivity) {
+    /// True once Kotlin took it (false: not initialised yet; the monitor sends it again).
+    pub fn download_activity(a: &DownloadActivity) -> bool {
         let r = with_bridge(|env, cls| {
             let json = env.new_string(serde_json::to_string(a)?)?;
-            env.call_static_method(
-                cls,
-                "onDownloadActivity",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&json)],
-            )?;
-            Ok(())
+            Ok(env
+                .call_static_method(
+                    cls,
+                    "onDownloadActivity",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&json)],
+                )?
+                .z()?)
         });
-        if let Err(e) = r {
+        r.unwrap_or_else(|e| {
             tracing::warn!("download activity: {e:#}");
-        }
+            false
+        })
     }
 
     pub fn open_url(url: &str) -> Result<()> {
@@ -364,10 +398,12 @@ mod android {
         env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        let json = APP.get().map(|a| background_config_json(&a.settings())).unwrap_or_default();
-        env.new_string(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
+        guard("nativeBackgroundConfig", std::ptr::null_mut(), || {
+            let json = APP.get().map(|a| background_config_json(&a.settings())).unwrap_or_default();
+            env.new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut())
+        })
     }
 
     /// `NativeBridge.nativeSetDownloadsAllowed(allowed)`: Kotlin's background policy (app
@@ -379,13 +415,14 @@ mod android {
         _class: JClass,
         allowed: jboolean,
     ) {
-        let (Some(app), Some(rt)) = (APP.get(), crate::core::runtime()) else { return };
-        let app = app.clone();
-        rt.block_on(plex_offline_core::app::set_downloads_allowed(
-            &app,
-            allowed != 0,
-            std::time::Duration::from_secs(8),
-        ));
+        guard("nativeSetDownloadsAllowed", (), || {
+            let (Some(app), Some(rt)) = (APP.get(), RT.get()) else { return };
+            rt.block_on(plex_offline_core::app::set_downloads_allowed(
+                app,
+                allowed != 0,
+                std::time::Duration::from_secs(8),
+            ));
+        })
     }
 
     /// `NativeBridge.nativeSyncNow(timeoutMs)`: run a sync pass and wait for it.
@@ -396,17 +433,20 @@ mod android {
         _class: JClass,
         timeout_ms: jlong,
     ) -> jint {
-        let (Some(app), Some(rt)) = (APP.get(), crate::core::runtime()) else { return -1 };
-        let app = app.clone();
-        let t = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
-        match rt.block_on(plex_offline_core::app::sync_now(&app, t)) {
-            Some(true) => 1,
-            Some(false) => 0,
-            None => -1,
-        }
+        guard("nativeSyncNow", -1, || {
+            let (Some(app), Some(rt)) = (APP.get(), RT.get()) else { return -1 };
+            let t = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+            match rt.block_on(plex_offline_core::app::sync_now(app, t)) {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            }
+        })
     }
 
     /// `NativeBridge.nativeOnNetwork(connected, metered)`: default network changed.
+    /// Applied synchronously (cheap), so successive reports keep their order (Kotlin calls
+    /// it from one thread at a time, see NetworkMonitor).
     #[no_mangle]
     pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeOnNetwork(
         _env: JNIEnv,
@@ -414,17 +454,17 @@ mod android {
         connected: jboolean,
         metered: jboolean,
     ) {
-        let Some(app) = APP.get() else { return };
-        let net = NetworkState {
-            known: true,
-            connected: connected != 0,
-            metered: metered != 0,
-        };
-        let app = app.clone();
-        // Off the Android callback thread (settings read, db access).
-        if let Some(rt) = crate::core::runtime() {
-            rt.spawn(async move { plex_offline_core::app::network_changed(&app, net) });
-        }
+        guard("nativeOnNetwork", (), || {
+            let (Some(app), Some(rt)) = (APP.get(), RT.get()) else { return };
+            let net = NetworkState {
+                known: true,
+                connected: connected != 0,
+                metered: metered != 0,
+            };
+            // Inside the runtime: the services it wakes may spawn tasks.
+            let _rt = rt.enter();
+            plex_offline_core::app::network_changed(app, net);
+        })
     }
 
     /// `NativeBridge.nativeStartHeadless(appContext, dataDir, cacheDir, externalFilesDir)`:
@@ -432,8 +472,18 @@ mod android {
     /// Idempotent. Returns true when the core runs.
     #[no_mangle]
     pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeStartHeadless(
-        mut env: JNIEnv,
+        env: JNIEnv,
         _class: JClass,
+        ctx: JObject,
+        data: JString,
+        cache: JString,
+        external: JString,
+    ) -> jboolean {
+        guard("nativeStartHeadless", 0, move || start_headless(env, ctx, data, cache, external))
+    }
+
+    fn start_headless(
+        mut env: JNIEnv,
         ctx: JObject,
         data: JString,
         cache: JString,
@@ -461,6 +511,7 @@ mod android {
             })?;
             Ok(())
         })();
+        clear_exception(&mut env);
         match r {
             Ok(()) => 1,
             Err(e) => {
@@ -477,10 +528,13 @@ mod android {
         _env: JNIEnv,
         _class: JClass,
     ) {
-        let Some(app) = APP.get() else { return };
-        app.downloads.retry_now();
-        app.sync.trigger();
-        app.subs.kick();
+        guard("nativeKick", (), || {
+            let (Some(app), Some(rt)) = (APP.get(), RT.get()) else { return };
+            let _rt = rt.enter();
+            app.downloads.retry_now();
+            app.sync.trigger();
+            app.subs.kick();
+        })
     }
 
     /// `NativeBridge.nativeIsCoreRunning()`: lets services started by the system (job
@@ -501,11 +555,17 @@ mod android {
         session_id: jlong,
         json: JString,
     ) {
-        let Ok(json) = env.get_string(&json).map(String::from) else {
-            return;
-        };
-        if let Some(tx) = PLAYER_EVENTS.get() {
-            let _ = tx.lock().unwrap().send((session_id as u64, json));
-        }
+        guard("nativeOnPlayerEvent", (), move || {
+            let Ok(json) = env.get_string(&json).map(String::from) else {
+                clear_exception(&mut env);
+                return;
+            };
+            if let Some(tx) = PLAYER_EVENTS.get() {
+                let _ = tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send((session_id as u64, json));
+            }
+        })
     }
 }

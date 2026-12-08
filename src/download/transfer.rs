@@ -822,9 +822,44 @@ fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Unix: `renameat2(RENAME_NOREPLACE)` (Linux 3.15+, i.e. every Android device we support),
-/// falling back to link + unlink, and finally to an existence check + rename on file systems
-/// that support neither (Android's FUSE-backed shared storage may refuse hard links).
+/// Android device API level (`ro.build.version.sdk`; 0 if unknown).
+#[cfg(target_os = "android")]
+fn android_api_level() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let mut buf = [0u8; 92]; // PROP_VALUE_MAX
+        // SAFETY: NUL-terminated name; the buffer has PROP_VALUE_MAX bytes as required.
+        let n = unsafe {
+            libc::__system_property_get(
+                c"ro.build.version.sdk".as_ptr(),
+                buf.as_mut_ptr().cast(),
+            )
+        };
+        std::str::from_utf8(&buf[..n.clamp(0, 91) as usize])
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Whether the `renameat2` syscall may be used. Android's app seccomp filter only allows it
+/// from Android 11 (API 30); before that the process would be killed with SIGSYS.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn renameat2_allowed() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_api_level() >= 30
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
+
+/// Unix: `renameat2(RENAME_NOREPLACE)` (Linux 3.15+; on Android only from API 30, see
+/// [`renameat2_allowed`]), falling back to link + unlink, and finally to an existence check +
+/// rename on file systems that support neither (Android's FUSE-backed shared storage may
+/// refuse hard links).
 #[cfg(unix)]
 fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
@@ -835,7 +870,7 @@ fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         )
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
+    if renameat2_allowed() {
         use std::os::unix::ffi::OsStrExt;
         let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
         let (a, b) = (c(from)?, c(to)?);

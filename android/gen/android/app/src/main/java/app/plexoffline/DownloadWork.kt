@@ -29,22 +29,32 @@ import androidx.core.content.ContextCompat
  * same start is attempted: Android allows it on 8-11, and on 12+ only for apps exempt from
  * battery optimizations. When it isn't allowed, Background runs short windows instead.
  *
+ * While downloads only wait (for a network, or for a retry backoff: DownloadActivity.dormant)
+ * the job/service is stopped and its locks released; a Background window job with the right
+ * network constraint / delay continues later.
+ *
  * The Rust core does the actual downloading; this only drives process priority and the
- * notification from the `DownloadActivity` the core pushes.
+ * notification from the `DownloadActivity` the core pushes (on change and every ~30 s).
  */
 object DownloadWork {
     private const val TAG = "PlexOffline"
     const val JOB_ID = 4711
+    /** A just-started job/service gets this long to come up before it counts as gone. */
+    private const val START_GRACE_MS = 30_000L
+    /** Dormant this long before the foreground work is stopped (avoid flapping). */
+    private const val DORMANT_GRACE_MS = 20_000L
 
     @Volatile var last: DownloadActivity = DownloadActivity.IDLE
         private set
     /** "job" | "service" | null */
     @Volatile var mode: String? = null
         private set
+    private var modeSince = 0L
     /** Work wanted but could not be started (app in background): retry when visible. */
     @Volatile private var pending = false
     /** Last failed start from the background (don't retry on every progress update). */
     private var failedAt = 0L
+    private var dormantSince = 0L
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -53,30 +63,58 @@ object DownloadWork {
     fun update(ctx: Context, a: DownloadActivity) {
         last = a
         Background.rememberPendingWork(ctx, a.active)
-        if (a.active) {
-            // If the process dies (low memory, swiped away on some devices, crash), this
-            // persisted job restarts the core and the downloads; a no-op while they run.
-            Background.scheduleWindow(ctx, Background.SAFETY_WINDOW_DELAY_MS, "safety net while downloading")
-            when {
-                mode != null -> Notifications.updateProgress(ctx, a)
-                Background.visible || SystemClock.elapsedRealtime() - failedAt > 60_000 || failedAt == 0L -> {
-                    start(ctx)
-                    // Not promoted inside a background window: still show what it does.
-                    if (mode == null && Background.windowRunning()) Notifications.updateProgress(ctx, a)
-                }
-                Background.windowRunning() -> Notifications.updateProgress(ctx, a)
-            }
-        } else {
-            pending = false
-            Background.cancelWindow(ctx)
-            if (mode != null) stop(ctx) else Notifications.cancelProgress(ctx)
+        val now = SystemClock.elapsedRealtime()
+        // Never trust `mode` alone: the job/service may have ended without telling us.
+        if (mode != null && now - modeSince > START_GRACE_MS && !workAlive()) {
+            Log.w(TAG, "background download work ($mode) is gone; restarting it if needed")
+            setMode(null)
+            pending = a.active
+            releaseLocks()
         }
+        if (!a.active) {
+            pending = false
+            dormantSince = 0L
+            Background.cancelWindow(ctx)
+            if (mode != null) stop(ctx, "downloads idle") else Notifications.cancelProgress(ctx)
+            return
+        }
+        if (a.dormant) {
+            if (dormantSince == 0L) dormantSince = now
+            if (mode != null && now - dormantSince >= DORMANT_GRACE_MS) {
+                stop(ctx, if (a.waitingNetwork) "waiting for a network" else "waiting ${a.retryInSecs}s to retry")
+                pending = false
+                Background.scheduleWindow(ctx, nextWindowDelay(a), "continue when downloads can run")
+            }
+            if (mode != null || Background.windowRunning()) Notifications.updateProgress(ctx, a)
+            return
+        }
+        dormantSince = 0L
+        // If the process dies (low memory, swiped away on some devices, crash), this
+        // persisted job restarts the core and the downloads; a no-op while they run.
+        Background.scheduleWindow(ctx, Background.SAFETY_WINDOW_DELAY_MS, "safety net while downloading")
+        when {
+            mode != null -> Notifications.updateProgress(ctx, a)
+            Background.visible || failedAt == 0L || now - failedAt > 60_000 -> {
+                start(ctx)
+                // Not promoted inside a background window: still show what it does.
+                if (mode == null && Background.windowRunning()) Notifications.updateProgress(ctx, a)
+            }
+            Background.windowRunning() -> Notifications.updateProgress(ctx, a)
+        }
+    }
+
+    /** Delay of the next background window while work is left. */
+    fun nextWindowDelay(a: DownloadActivity): Long = when {
+        a.retryInSecs != null -> (a.retryInSecs * 1000).coerceIn(30_000L, Background.NEXT_WINDOW_DELAY_MS)
+        // The window's network constraint (unmetered with Wi-Fi only) does the waiting.
+        a.waitingNetwork -> 60_000L
+        else -> Background.NEXT_WINDOW_DELAY_MS
     }
 
     /** The app became visible: start work that couldn't be started from the background. */
     @Synchronized
     fun onAppVisible(ctx: Context) {
-        if (last.active && (mode == null || pending)) {
+        if (last.active && !last.dormant && (mode == null || pending)) {
             Log.i(TAG, "app visible: starting background download work")
             start(ctx)
         }
@@ -85,21 +123,34 @@ object DownloadWork {
     /** The job/service was (re)started by the system, e.g. in a fresh process. */
     @Synchronized
     fun onWorkRunning(ctx: Context, how: String) {
-        mode = how
+        setMode(how)
         Background.changed(ctx)
+    }
+
+    private fun setMode(m: String?) {
+        mode = m
+        modeSince = SystemClock.elapsedRealtime()
+    }
+
+    private fun workAlive(): Boolean = when (mode) {
+        "job" -> Build.VERSION.SDK_INT >= 34 && DownloadJobService.running
+        "service" -> DownloadService.running || DownloadService.startPending
+        else -> false
     }
 
     private fun start(ctx: Context) {
         if (Build.VERSION.SDK_INT >= 34 && scheduleJob(ctx)) {
-            mode = "job"
+            setMode("job")
             pending = false
             failedAt = 0L
             Background.changed(ctx)
             return
         }
         try {
+            DownloadService.stopRequested = false
+            DownloadService.startPending = true
             ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java))
-            mode = "service"
+            setMode("service")
             failedAt = 0L
             // On 34+ the service is only a stand-in: try the job again when visible.
             pending = Build.VERSION.SDK_INT >= 34
@@ -107,7 +158,8 @@ object DownloadWork {
             // ForegroundServiceStartNotAllowedException (background start, Android 12+
             // without a battery-optimization exemption): Background windows take over.
             Log.w(TAG, "cannot start the download service now: $e")
-            mode = null
+            DownloadService.startPending = false
+            setMode(null)
             pending = true
             failedAt = SystemClock.elapsedRealtime()
         }
@@ -137,9 +189,9 @@ object DownloadWork {
         }
     }
 
-    private fun stop(ctx: Context) {
-        Log.i(TAG, "downloads idle: stopping background work ($mode)")
-        mode = null
+    private fun stop(ctx: Context, why: String) {
+        Log.i(TAG, "$why: stopping background download work ($mode)")
+        setMode(null)
         Background.changed(ctx)
         if (Build.VERSION.SDK_INT >= 34) {
             DownloadJobService.finish()
@@ -147,17 +199,29 @@ object DownloadWork {
         }
         stopService(ctx)
         releaseLocks()
+        Notifications.cancelProgress(ctx)
     }
 
+    /**
+     * Stop the foreground service. One that was asked to start but hasn't called
+     * startForeground yet must not be stopped from outside (the system would crash the app:
+     * "did not then call startForeground"): it stops itself once it is in the foreground.
+     */
     private fun stopService(ctx: Context) {
-        ctx.stopService(Intent(ctx, DownloadService::class.java))
+        if (DownloadService.startPending) {
+            DownloadService.stopRequested = true
+            return
+        }
+        if (DownloadService.running) ctx.stopService(Intent(ctx, DownloadService::class.java))
     }
 
-    /** The job/service was stopped by the system (timeout, quota, user). */
+    /** The job/service (`which`) was stopped by the system (timeout, quota, user, failure). */
     @Synchronized
-    fun onStoppedBySystem(ctx: Context, why: String) {
-        Log.w(TAG, "background download work stopped by the system: $why")
-        mode = null
+    fun onStoppedBySystem(ctx: Context, which: String, why: String) {
+        Log.w(TAG, "background download work ($which) stopped: $why")
+        // A service stopping after the job took over (or vice versa) changes nothing.
+        if (mode != which) return
+        setMode(null)
         pending = last.active
         releaseLocks()
         Background.changed(ctx)
@@ -167,9 +231,10 @@ object DownloadWork {
     fun acquireLocks(ctx: Context, wake: Boolean) {
         if (wifiLock == null) {
             val wm = ctx.applicationContext.getSystemService(WifiManager::class.java)
+            // FULL_LOW_LATENCY only works while the app is in the foreground; HIGH_PERF keeps
+            // the radio at full speed in the background too (deprecated, still honoured).
             @Suppress("DEPRECATION")
-            val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            wifiLock = wm.createWifiLock(wifiMode, "PlexOffline:downloads").apply {
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PlexOffline:downloads").apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -185,10 +250,15 @@ object DownloadWork {
     }
 
     @Synchronized
+    fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
+
+    @Synchronized
     fun releaseLocks() {
         wifiLock?.let { if (it.isHeld) it.release() }
         wifiLock = null
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
+        releaseWakeLock()
     }
 }
