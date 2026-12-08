@@ -19,4 +19,9 @@ The app's API needs a per-launch session cookie. Debug builds (only) take the se
 
 On Git Bash, set `MSYS_NO_PATHCONV=1` before `appctl.py api ... /api/...`, or the path gets rewritten.
 
+Android (emulators with a userdebug image, so `adb root` works; the app must accept API calls through an `adb forward`, i.e. a build from before the per-launch API secret or one wired for it):
+- `android.py <serial> inject <pms_port>` writes the dummy sign-in, the fake server (`http://10.0.2.2:<pms_port>`) and test settings into the app's database (like `setupdb.py`); `block-tls on` rejects the app's outgoing port 443 so plex.tv is unreachable (re-apply after a reboot); `fwd`, `api`, `shot`, `ui`, `tap`, `files`, `sha` are helpers.
+- `achaos.py <statedir> <serial>:<pms_port>:<host_port> ...` runs the chaos cycles per device (kill -9, force-stop, `am kill`, screen off, Wi-Fi off with cellular up, airplane mode, Doze, battery saver, `adb reboot` without reopening the app, low storage), with an offline-watched item (server down) and a remotely watched item. One fake server per device (`fakepms.py <port> <statedir>/pms<port>`).
+- `averify.py <serial> <statedir>/pms<port> --expect .. --deleted .. --scrobble-once ..` is `verify.py` for the device (sha256 on the device, sidecars, cleanup, scrobbles, order, crashes).
+
 `data\`, `media\`, `srv\` and `bin\` are generated and git ignores them.
