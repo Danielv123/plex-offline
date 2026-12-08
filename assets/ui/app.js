@@ -19,6 +19,11 @@ function h(tag, attrs, ...children) {
       else el.setAttribute(k, String(v));
     }
   }
+  if (tag === 'input') {
+    // Phone keyboards: digits for numbers, a search key for search boxes.
+    if (el.type === 'number' && !el.hasAttribute('inputmode')) el.setAttribute('inputmode', 'numeric');
+    if (el.type === 'search' && !el.hasAttribute('enterkeyhint')) el.setAttribute('enterkeyhint', 'search');
+  }
   append(el, children);
   return el;
 }
@@ -105,7 +110,7 @@ function poster(src, title, opts = {}) {
   const box = h('div', { class: 'poster' + (opts.wide ? ' wide' : '') });
   const ph = h('div', { class: 'ph' }, title || '');
   if (src) {
-    const img = h('img', { src, alt: '', loading: 'lazy' });
+    const img = h('img', { src, alt: '', loading: 'lazy', decoding: 'async' });
     const missing = () => { img.remove(); if (!ph.isConnected) box.prepend(ph); };
     img.addEventListener('error', missing);
     // The server answers missing artwork with a 1x1 placeholder.
@@ -266,13 +271,22 @@ function renderStatus() {
   if (!st) { bar.appendChild(h('span', { class: 'item err-text' }, 'Not connected to Plex Offline')); return; }
   const d = st.downloads || {};
   if (st.signed_in) {
-    for (const s of st.servers || []) {
+    const servers = st.servers || [];
+    for (const s of servers) {
       const cls = s.online === true ? 'on' : s.online === false ? 'off' : '';
       const state = s.online === true ? 'online' : s.online === false ? 'offline' : 'not checked yet';
-      bar.appendChild(h('span', { class: 'item', title: s.name + ': ' + state + (s.last_error ? ' — ' + s.last_error : '') },
+      bar.appendChild(h('span', { class: 'item srv', title: s.name + ': ' + state + (s.last_error ? ' — ' + s.last_error : '') },
         h('i', { class: 'dot ' + cls, 'aria-hidden': 'true' }), h('span', { class: 'sr-only' }, state + ': '), s.name));
     }
-    if (!(st.servers || []).length) bar.appendChild(h('span', { class: 'item' }, 'No servers'));
+    if (!servers.length) bar.appendChild(h('span', { class: 'item' }, 'No servers'));
+    else {
+      // Phones: one summary instead of every server name.
+      const on = servers.filter((s) => s.online === true).length;
+      const off = servers.filter((s) => s.online === false).length;
+      const txt = off ? (on ? off + ' offline' : 'Offline') : on ? 'Online' : 'Checking…';
+      bar.appendChild(h('span', { class: 'item srv-sum', title: servers.map((s) => s.name + (s.online === false ? ' (offline)' : '')).join(', ') },
+        h('i', { class: 'dot ' + (off && !on ? 'off' : on ? 'on' : ''), 'aria-hidden': 'true' }), txt));
+    }
     const sync = st.sync || {};
     let syncTxt = 'never';
     if (sync.running) syncTxt = 'syncing…';
@@ -283,7 +297,7 @@ function renderStatus() {
     bar.appendChild(h('a', { class: 'item', href: '#/signin' }, 'Not signed in'));
   }
   const dlTxt = d.downloading ? d.downloading + ' downloading' + (d.speed_bps ? ' · ' + fmtBytes(d.speed_bps) + '/s' : '') : (d.queued ? d.queued + ' queued' + (d.blocked ? ' · ' + d.blocked : '') : 'Idle');
-  bar.appendChild(h('span', { class: 'item' }, dlTxt));
+  bar.appendChild(h(d.blocked ? 'a' : 'span', { class: 'item dl-sum' + (d.blocked && d.queued ? ' warn-text' : ''), href: d.blocked ? '#/downloads' : null }, dlTxt));
   if (d.failed) bar.appendChild(h('a', { class: 'item err-text', href: '#/downloads' }, d.failed + ' failed'));
   const cnt = (d.downloading || 0) + (d.queued || 0);
   const c = $('#dl-count');
@@ -299,11 +313,33 @@ function renderStatus() {
   bar.appendChild(h('span', { class: 'sep' }));
   const p = st.player;
   if (p && p.playing) {
-    bar.appendChild(h('span', { class: 'item playing' }, (p.paused ? '⏸ ' : '▶ ') + (p.title || 'Playing') + ' · ' + fmtClock(p.position_ms) + (p.duration_ms ? ' / ' + fmtClock(p.duration_ms) : ''),
-      h('button', { class: 'btn small', onclick: act(() => post('/api/player/stop')) }, 'Stop')));
+    bar.appendChild(h('span', { class: 'item playing nowplaying' },
+      h('span', { class: 'np-title', title: p.title || '' }, (p.paused ? '⏸ ' : '▶ ') + (p.title || 'Playing')),
+      h('span', { class: 'np-time' }, fmtClock(p.position_ms) + (p.duration_ms ? ' / ' + fmtClock(p.duration_ms) : '')),
+      h('button', { class: 'btn small', 'aria-label': 'Stop playback', onclick: act(() => post('/api/player/stop')) }, 'Stop')));
   }
   bar.appendChild(h('span', { class: 'item muted hide-sm' }, 'v' + st.version));
 }
+
+// ---------------- platform ----------------
+/** What the host offers (`/api/platform`, also in status). Unknown = desktop behaviour. */
+function platform() { return (S.status && S.status.platform) || null; }
+function isAndroid() { const p = platform(); return !!p && p.kind === 'android'; }
+function feature(k) { const p = platform(); return !p || !p.features || !!p.features[k]; }
+/** Android battery restrictions that can stop background downloads (`platform.power`), or null. */
+function powerIssue() {
+  const p = platform();
+  const pw = p && p.power;
+  if (!pw || !(p.features && p.features.battery_settings)) return null;
+  if (pw.background_restricted) return 'Android restricts Plex Offline in the background, so downloads stop when you leave the app.';
+  if (pw.power_save_mode) return 'Battery saver is on: Android may pause downloads while the app is in the background.';
+  return null;
+}
+const openBatterySettings = act(() => post('/api/battery-settings'));
+
+/** "this PC" / "this device" for user-facing text. */
+function here() { return isAndroid() ? 'this device' : 'this PC'; }
+const narrowMq = window.matchMedia('(max-width: 760px)');
 
 // ---------------- sign in ----------------
 let pinTimer = null;
@@ -348,7 +384,7 @@ async function viewSignin(root, isCurrent) {
   });
   pinBox.appendChild(h('button', { class: 'btn primary', onclick: startPin }, 'Sign in with plex.tv'));
 
-  const login = h('input', { type: 'text', autocomplete: 'username', required: true });
+  const login = h('input', { type: 'text', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', required: true });
   const pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const otp = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code' });
   const err = h('div', { 'aria-live': 'polite' });
@@ -429,13 +465,14 @@ function localActions(i, refresh) {
   if (!i.file_exists) btns.push(h('span', { class: 'tag err' }, 'File missing'));
   btns.push(h('button', { class: 'btn small primary', disabled: !i.file_exists, onclick: act(() => post('/api/play', { ...ref, from_start: false })) },
     resumable ? '▶ Resume ' + fmtClock(i.view_offset_ms) : '▶ Play'));
-  if (resumable) btns.push(h('button', { class: 'btn small', onclick: act(() => post('/api/play', { ...ref, from_start: true })) }, 'From start'));
+  if (resumable) btns.push(h('button', { class: 'btn small wide-only', onclick: act(() => post('/api/play', { ...ref, from_start: true })) }, 'From start'));
   btns.push(h('button', { class: 'btn small', onclick: () => openSubtitles(i.server_id, i.rating_key, i.display_name) }, 'Subtitles'));
   btns.push(moreMenu([
+    resumable ? { label: 'Play from the start', cls: 'narrow-only', fn: act(() => post('/api/play', { ...ref, from_start: true })) } : null,
     { label: i.watched ? 'Mark unwatched' : 'Mark watched', fn: act(() => setWatched(i.server_id, i.rating_key, !i.watched, i.display_name)) },
     i.show_rating_key ? { label: 'Show on Plex', fn: () => { location.hash = '#/browse/' + enc(i.server_id) + '/item/' + enc(i.rating_key); } } : null,
-    i.download_id ? { label: 'Delete from this PC', danger: true, fn: act(async () => {
-      if (!await confirmDialog('Delete download', 'Delete “' + i.display_name + '” from this PC? It stays on your Plex server.', 'Delete')) return;
+    i.download_id ? { label: 'Delete from ' + here(), danger: true, fn: act(async () => {
+      if (!await confirmDialog('Delete download', 'Delete “' + i.display_name + '” from ' + here() + '? It stays on your Plex server.', 'Delete')) return;
       await del('/api/downloads/' + i.download_id + '?delete_files=true');
       toast('Deleted', 'ok');
       refresh();
@@ -457,7 +494,7 @@ function libraryShow(root, lib, sid, showRk) {
       h('div', { class: 'meta' }, h('span', null, show.episode_count + ' downloaded'), h('span', null, show.unwatched_count + ' unwatched'), h('span', null, fmtBytes(show.size_bytes))),
       rule ? h('p', { class: 'muted' }, (rule.enabled ? 'Keeping the next ' + plural(rule.keep_unwatched, 'unwatched episode') + ' downloaded' : 'Rule paused') +
         (rule.delete_watched ? '; watched episodes are deleted after ' + rule.delete_after_hours + ' h' : '') + '.') : null,
-      h('div', { class: 'row' },
+      h('div', { class: 'row actionbar dock' },
         next ? h('button', { class: 'btn primary', onclick: act(() => post('/api/play', { server_id: sid, rating_key: next.rating_key, from_start: false })) },
           '▶ Play next: ' + epCode(next)) : null,
         h('a', { class: 'btn', href: '#/browse/' + enc(sid) + '/show/' + enc(showRk) }, 'More episodes on Plex')))));
@@ -498,9 +535,9 @@ function libraryMovie(root, lib, sid, rk) {
     h('div', { class: 'info' },
       h('h1', null, m.title),
       h('div', { class: 'meta' }, [m.year, fmtDur(m.duration_ms), fmtBytes(m.size_bytes), m.watched ? 'Watched' : null].filter(Boolean).map((x) => h('span', null, x))),
-      h('p', { class: 'summary' }, m.summary || ''),
+      h('p', { class: 'summary clamp' }, m.summary || ''),
       h('div', null, subTags(m)),
-      h('div', { class: 'row', style: { marginTop: '12px' } }, localActions(m, softRefresh)))));
+      h('div', { class: 'row actionbar dock' }, localActions(m, softRefresh)))));
 }
 
 // ---------------- browse (online) ----------------
@@ -543,6 +580,8 @@ async function viewBrowse(root, parts, params, isCurrent) {
   const sectionsBar = h('div', { class: 'pills' });
   const picker = serverPicker(sid);
   picker.setAttribute('aria-label', 'Server');
+  // Phones: detail pages keep only the search box (server + sections are one tap back).
+  if (sub === 'show' || sub === 'season' || sub === 'item') root.classList.add('browse-detail');
   root.appendChild(h('div', { class: 'toolbar' }, picker, searchForm,
     h('button', { class: 'btn small icon', title: 'Re-check servers', 'aria-label': 'Re-check servers', onclick: act(async () => { const r = await post('/api/servers/refresh'); S.servers = r.servers; await loadStatus(); softRefresh(0); }) }, '↻')));
   root.appendChild(sectionsBar);
@@ -583,7 +622,7 @@ function entryTile(sid, e) {
   const prog = e.duration_ms && e.view_offset_ms ? e.view_offset_ms / e.duration_ms : 0;
   const watched = e.kind === 'show' || e.kind === 'season' ? unwatched === 0 : (e.view_count || 0) > 0 && !prog;
   let badge = null, badgeTitle = null;
-  if (e.downloaded) { badge = '↓ offline'; badgeTitle = 'Downloaded to this PC'; }
+  if (e.downloaded) { badge = '↓ offline'; badgeTitle = 'Downloaded to ' + here(); }
   else if (e.download) { badge = dlLabel(e.download); badgeTitle = e.download.error || badge; }
   else if (unwatched) { badge = unwatched + ' unwatched'; badgeTitle = plural(unwatched, 'unwatched episode'); }
   const title = e.kind === 'episode' ? (e.show_title || e.title) : e.title;
@@ -762,8 +801,8 @@ async function browseShow(body, sid, showRk, focusSeasonRk) {
       h('h1', null, title),
       h('div', { class: 'meta' }, [head.year, plural(seasons.length, 'season'), plural(episodes.length, 'episode'), unwatched.length + ' unwatched', totalSize ? fmtBytes(totalSize) + ' in total' : null]
         .filter(Boolean).map((x) => h('span', null, x))),
-      head.summary ? h('p', { class: 'summary' }, head.summary) : null,
-      unwatched.length ? h('div', { class: 'row' }, h('label', { for: nInput.id = uid('n') }, 'Next unwatched episodes:'), nInput, dlOnce, keep) : h('p', { class: 'muted' }, 'You have watched every episode.'),
+      head.summary ? h('p', { class: 'summary clamp' }, head.summary) : null,
+      unwatched.length ? h('div', { class: 'row show-actions' }, h('label', { for: nInput.id = uid('n') }, 'Next unwatched episodes:'), nInput, dlOnce, keep) : h('p', { class: 'muted' }, 'You have watched every episode.'),
       unwatched.length ? h('p', { class: 'small muted' }, '“Download” fetches them once. “Keep updated” keeps the next N unwatched episodes downloaded as you watch.') : null,
       pendingAll.length ? h('div', { class: 'row' }, dlAll) : null,
       rule ? h('p', { class: 'small' }, h('span', { class: 'tag ok' }, 'Rule'), ' Keeping the next ' + plural(rule.keep_unwatched, 'unwatched episode') + ' downloaded' + (rule.enabled ? '' : ' (paused)') + '. ',
@@ -778,7 +817,7 @@ async function browseShow(body, sid, showRk, focusSeasonRk) {
     const season = seasonByIndex.get(idx);
     const uwP = eps.filter((e) => !isWatched(e) && pendingDl(e));
     const allP = eps.filter(pendingDl);
-    const header = h('div', { class: 'row spread' },
+    const header = h('div', { class: 'row spread season-head' },
       h('h2', null, season ? season.title : (idx === 0 ? 'Specials' : 'Season ' + idx)),
       season ? h('div', { class: 'row' },
         uwP.length && uwP.length !== allP.length ? h('button', { class: 'btn small', onclick: act(async () => {
@@ -808,7 +847,7 @@ function onlineItemActions(sid, e, opts = {}) {
   const playIt = (fromStart) => act(() => post('/api/play', { server_id: sid, rating_key: e.rating_key, from_start: fromStart }));
   out.push(h('button', { class: 'btn small primary', title: e.downloaded ? 'Play the downloaded file' : 'Stream from the server', onclick: playIt(false) },
     resumable ? '▶ Resume ' + fmtClock(e.view_offset_ms) : '▶ Play'));
-  if (resumable) out.push(h('button', { class: 'btn small', onclick: playIt(true) }, 'From start'));
+  if (resumable) out.push(h('button', { class: 'btn small wide-only', onclick: playIt(true) }, 'From start'));
   if (e.download && e.download.state === 'failed') {
     out.push(h('button', { class: 'btn small', title: e.download.error || '', onclick: act(async () => { await post('/api/downloads/' + e.download.id + '/retry'); softRefresh(200); }, 'Retrying') }, 'Retry download'));
   } else if (pendingDl(e)) {
@@ -818,6 +857,7 @@ function onlineItemActions(sid, e, opts = {}) {
     }) }, '↓ Download'));
   }
   out.push(moreMenu([
+    resumable ? { label: 'Play from the start', cls: 'narrow-only', fn: playIt(true) } : null,
     { label: watchedNow ? 'Mark unwatched' : 'Mark watched', fn: act(() => setWatched(sid, e.rating_key, !watchedNow, name)) },
     { label: e.downloaded ? 'Subtitles…' : 'Subtitles (fetch after download)…', fn: () => openSubtitles(sid, e.rating_key, name) },
     opts.noDetails ? null : { label: 'Details', fn: () => { location.hash = '#/browse/' + enc(sid) + '/item/' + enc(e.rating_key); } },
@@ -842,11 +882,11 @@ async function browseItem(body, sid, rk) {
       h('h1', null, isEp ? epCode(it) + ' · ' + it.title : it.title),
       isEp ? h('div', { class: 'muted' }, it.show_title) : null,
       h('div', { class: 'meta' }, [it.year, fmtDur(it.duration_ms), e.size_bytes ? fmtBytes(e.size_bytes) : null, it.container, (watch.view_count || 0) > 0 ? 'Watched' : null].filter(Boolean).map((x) => h('span', null, x))),
-      h('p', { class: 'summary' }, it.summary || ''),
+      h('p', { class: 'summary clamp' }, it.summary || ''),
       audio.length ? h('div', { class: 'small' }, h('span', { class: 'muted' }, 'Audio: '), audio.map((s) => s.display_title || langName(s.language_code) || s.codec).join(', ')) : null,
       h('div', { class: 'small' }, h('span', { class: 'muted' }, 'Subtitles on the server: '), subs.length ? subs.map((s) => (s.display_title || langName(s.language_code) || '?') + (s.key ? '' : ' (in the video)')).join(', ') : 'none'),
-      h('div', { class: 'row', style: { marginTop: '12px' } }, downloadState(e), onlineItemActions(sid, e, { noDetails: true }),
-        h('button', { class: 'btn small', title: e.downloaded ? '' : 'Choose subtitle languages now; they are fetched after the download', onclick: () => openSubtitles(sid, rk, isEp ? epCode(it) + ' ' + it.title : it.title) }, 'Subtitles…')))));
+      h('div', { class: 'row actionbar dock' }, downloadState(e), onlineItemActions(sid, e, { noDetails: true }),
+        h('button', { class: 'btn small wide-only', title: e.downloaded ? '' : 'Choose subtitle languages now; they are fetched after the download', onclick: () => openSubtitles(sid, rk, isEp ? epCode(it) + ' ' + it.title : it.title) }, 'Subtitles…')))));
 }
 
 // ---------------- downloads + rules ----------------
@@ -863,6 +903,20 @@ async function viewDownloads(root) {
       has((d) => d.state === 'paused') ? h('button', { class: 'btn', onclick: act(async () => { await post('/api/downloads/resume-all'); softRefresh(200); }) }, '▶ Resume all') : null,
       signedIn && has((d) => d.state === 'failed' || d.error) ? h('button', { class: 'btn', title: 'Retry failed and waiting downloads immediately', onclick: act(async () => { await post('/api/downloads/retry-now'); softRefresh(300); }, 'Retrying') }, 'Retry failed') : null,
       signedIn ? h('button', { class: 'btn', title: 'Check rules and watch state now', onclick: act(() => post('/api/sync'), 'Sync started') }, '↻ Sync now') : null)));
+  const blocked = blockedReason();
+  if (blocked && active.some((d) => d.state === 'queued' || d.state === 'downloading')) {
+    root.appendChild(h('div', { class: 'banner', role: 'status' },
+      h('div', { class: 'grow' }, h('b', null, blocked), h('div', { class: 'small' }, /wi-?fi/i.test(blocked)
+        ? 'Downloads continue by themselves when you are on Wi-Fi.'
+        : 'Downloads continue by themselves when the connection is back.')),
+      /wi-?fi/i.test(blocked) && feature('wifi_only') ? h('a', { class: 'btn small', href: '#/settings' }, 'Settings') : null));
+  }
+  const power = powerIssue();
+  if (power && active.some((d) => d.state === 'queued' || d.state === 'downloading')) {
+    root.appendChild(h('div', { class: 'banner', role: 'status' },
+      h('div', { class: 'grow' }, h('b', null, 'Background downloads may stop'), h('div', { class: 'small' }, power + ' Set battery usage to “Unrestricted” to keep them running.')),
+      h('button', { class: 'btn small', onclick: openBatterySettings }, 'Battery settings')));
+  }
   root.appendChild(h('h2', null, 'Queue (' + active.length + ')'));
   if (active.length) root.appendChild(h('p', { class: 'muted small' }, 'Downloads run top to bottom. Episodes of a show stay in episode order; moving one moves its show.'));
   if (!active.length) root.appendChild(h('div', { class: 'muted' }, signedIn ? 'The queue is empty. Pick something to download under Browse.' : 'The queue is empty.'));
@@ -906,24 +960,38 @@ function downloadRow(d) {
     actions.push(icon('Pause', '⏸', async () => { await post('/api/downloads/' + d.id + '/pause'); softRefresh(200); }));
     if (d.state === 'queued' && d.error) actions.push(h('button', { class: 'btn small', onclick: act(async () => { await post('/api/downloads/' + d.id + '/retry'); softRefresh(200); }) }, 'Retry now'));
   }
-  if (d.state === 'queued' || d.state === 'downloading' || d.state === 'paused') {
-    const mv = (action, title, glyph) => icon(title, glyph, async () => { await post('/api/downloads/' + d.id + '/' + action); softRefresh(150); });
+  const movable = d.state === 'queued' || d.state === 'downloading' || d.state === 'paused';
+  const move = async (action) => { await post('/api/downloads/' + d.id + '/' + action); softRefresh(150); };
+  if (movable) {
+    const mv = (action, title, glyph) => icon(title, glyph, () => move(action), 'wide-only');
     actions.push(mv('top', 'Move to top (whole show)', '⤒'), mv('up', 'Move up', '↑'), mv('down', 'Move down', '↓'), mv('bottom', 'Move to bottom', '⤓'));
   }
   if (d.state === 'completed') actions.push(h('button', { class: 'btn small', onclick: act(() => post('/api/play', { server_id: d.server_id, rating_key: d.rating_key, from_start: false })) }, '▶ Play'));
-  actions.push(icon('Remove', '✕', async () => {
+  const remove = async () => {
     const cb = h('input', { type: 'checkbox', checked: true });
     const ok = await confirmDialog('Remove download', 'Remove “' + d.name + '” from the list?', 'Remove', h('label', { class: 'check' }, cb, 'Also delete downloaded files'));
     if (!ok) return;
     await del('/api/downloads/' + d.id + '?delete_files=' + (cb.checked ? 'true' : 'false'));
     softRefresh(100);
-  }, 'danger'));
+  };
+  actions.push(icon('Remove', '✕', remove, 'danger wide-only'));
+  // Phones: queue order and removal live in the "⋯" sheet instead of five small buttons.
+  const sheet = moreMenu([
+    movable ? { label: '⤒ Move to top (whole show)', fn: act(() => move('top')) } : null,
+    movable ? { label: '↑ Move up', fn: act(() => move('up')) } : null,
+    movable ? { label: '↓ Move down', fn: act(() => move('down')) } : null,
+    movable ? { label: '⤓ Move to bottom', fn: act(() => move('bottom')) } : null,
+    { label: '✕ Remove…', danger: true, fn: act(remove) },
+  ], 'More actions for ' + d.name);
+  sheet.classList.add('narrow-only');
+  actions.push(sheet);
   return h('div', { class: 'dl ' + d.state, 'data-dl': d.id },
     h('div', { class: 'name', title: d.name }, d.name),
     h('div', { class: 'actions' }, actions),
     h('div', { class: 'progress' },
       h('div', { class: 'bar', role: 'progressbar', 'aria-label': 'Progress', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(pct)) }, h('i', { style: { width: pct.toFixed(1) + '%' } })),
       h('div', { class: 'sub' }, h('span', { class: 'state ' + d.state }, d.state), ' ', h('span', { class: 'dl-text' }, dlSubText(d)),
+        d.state === 'queued' && blockedReason() ? h('div', { class: 'warn-text' }, blockedReason()) : null,
         d.error && d.state !== 'completed' ? h('div', { class: (d.state === 'failed' ? 'err-text' : 'muted') + ' wrap' }, d.state === 'failed' ? d.error : 'Waiting: ' + d.error) : null)));
 }
 
@@ -944,7 +1012,7 @@ function rulesTable(rules) {
     tbody.appendChild(h('tr', null,
       td(0, h('div', null, r.kind === 'show' && r.target_rating_key ? h('a', { class: 'link', href: '#/browse/' + enc(r.server_id) + '/show/' + enc(r.target_rating_key) }, r.title) : r.title),
         h('div', { class: 'small muted' }, kindLabel + ' · ' + serverName(r.server_id))),
-      td(1, keep), td(2, delW), td(3, hours), td(4, spec), td(5, en),
+      td(1, keep), td(2, h('label', { class: 'check' }, delW)), td(3, hours), td(4, h('label', { class: 'check' }, spec)), td(5, h('label', { class: 'check' }, en)),
       td(6, h('span', { class: 'muted' }, (r.downloads_completed || 0) + ' of ' + (r.downloads_total || 0) + ' downloaded')),
       h('td', { class: 'actions-cell' }, h('div', { class: 'row' },
         h('button', { class: 'btn small', onclick: act(async () => {
@@ -966,7 +1034,7 @@ function rulesTable(rules) {
   const srv = h('select', { 'aria-label': 'Server' }, S.servers.map((s) => h('option', { value: s.id }, s.name)));
   const kind = h('select', { 'aria-label': 'Rule type' }, h('option', { value: 'on_deck' }, 'Continue Watching'), h('option', { value: 'watchlist' }, 'Watchlist'));
   const n = h('input', { type: 'number', min: 1, max: 100, value: 2, 'aria-label': 'Episodes to keep per show' });
-  const add = h('div', { class: 'row', style: { marginTop: '12px' } }, h('span', { class: 'muted' }, 'Add rule:'), kind, h('span', { class: 'muted' }, 'on'), srv, h('span', { class: 'muted' }, 'keep'), n,
+  const add = h('div', { class: 'row add-rule', style: { marginTop: '12px' } }, h('span', { class: 'muted' }, 'Add rule:'), kind, h('span', { class: 'muted' }, 'on'), srv, h('span', { class: 'muted' }, 'keep'), n,
     h('button', { class: 'btn small', onclick: act(async () => {
       const body = { server_id: srv.value, kind: kind.value, title: kind.value === 'on_deck' ? 'Continue Watching' : 'Watchlist', keep_unwatched: parseInt(n.value, 10) || 1 };
       let p = null;
@@ -1040,7 +1108,7 @@ async function openSubtitles(sid, rk, title) {
     if (d.online_error) body.appendChild(h('p', { class: 'small muted' }, 'Could not ask the server right now (' + d.online_error + '); showing what is known.'));
 
     if (downloaded) {
-      body.appendChild(h('h3', null, 'Subtitle files on this PC'));
+      body.appendChild(h('h3', null, 'Subtitle files on ' + here()));
       body.appendChild(d.local.length ? h('div', { class: 'list' }, d.local.map((s) => h('div', null,
         h('span', { class: 'tag sub', title: s.language || '' }, langName(s.language || 'und')),
         h('span', { class: 'grow', title: s.local_path }, s.title || s.local_path.split(/[\\/]/).pop()),
@@ -1094,10 +1162,10 @@ async function openSubtitles(sid, rk, title) {
       body.appendChild(results);
       if (lastResults) renderResults(lastResults);
 
-      body.appendChild(h('h3', null, 'Import a file'));
+      if (!isAndroid()) body.appendChild(h('h3', null, 'Import a file'));
       const path = h('input', { type: 'text', placeholder: 'C:\\path\\to\\subtitle.srt', 'aria-label': 'Subtitle file path', style: { flex: '1' } });
       const ilang = langSelect(lastLang, d.preferred, 'Subtitle language');
-      body.appendChild(h('div', { class: 'row' }, path, ilang,
+      if (!isAndroid()) body.appendChild(h('div', { class: 'row' }, path, ilang,
         h('button', { class: 'btn small', onclick: act(async () => { await post(base + '/import', { path: path.value, language: ilang.value || null }); refresh(); }, 'Imported') }, 'Import')));
     }
   };
@@ -1201,6 +1269,16 @@ function playerComponent(lib) {
   return box;
 }
 
+/** Fixed media location (Android app storage): where it is and how much room is left. */
+function storageRow(s, st, f) {
+  delete f.media_dir;
+  const free = st && st.disk_free_bytes !== null && st.disk_free_bytes !== undefined ? fmtBytes(st.disk_free_bytes) + ' free' : null;
+  return [h('span', { class: 'label' }, 'Storage'),
+    h('div', null, h('div', null, isAndroid() ? 'App storage on this device' : 'Media folder', free ? h('b', null, ' · ' + free) : null),
+      h('div', { class: 'small muted wrap' }, s.media_dir)),
+    isAndroid() ? h('div', { class: 'help' }, 'Downloads are kept in the app’s own storage. Uninstalling the app deletes them.') : null];
+}
+
 async function copyDiagnostics() {
   const { text } = await api('/api/diagnostics');
   try {
@@ -1216,11 +1294,11 @@ async function copyDiagnostics() {
 async function viewSettings(root) {
   const [s, st, pl] = await Promise.all([api('/api/settings'), api('/api/status').catch(() => null), api('/api/player').catch(() => null)]);
   const f = {};
-  const text = (k, ph) => (f[k] = h('input', { type: 'text', value: s[k] ?? '', placeholder: ph || '' }));
+  const text = (k, ph) => (f[k] = h('input', { type: 'text', value: s[k] ?? '', placeholder: ph || '', autocapitalize: 'none', spellcheck: 'false' }));
   const pw = (k) => (f[k] = h('input', { type: 'password', value: s[k] ?? '', autocomplete: 'new-password' }));
   const num = (k, min, max, step) => (f[k] = h('input', { type: 'number', value: s[k], min, max, step: step || 1 }));
   const chk = (k) => (f[k] = h('input', { type: 'checkbox', checked: s[k] }));
-  const list = (k, ph) => (f[k] = h('input', { type: 'text', value: (s[k] || []).join(', '), placeholder: ph }));
+  const list = (k, ph) => (f[k] = h('input', { type: 'text', value: (s[k] || []).join(', '), placeholder: ph, autocapitalize: 'none', spellcheck: 'false' }));
   const row = (label, input, help) => {
     const control = input.matches && input.matches('input, select, textarea') ? input : input.querySelector && input.querySelector('input, select, textarea');
     if (control && !control.id) control.id = uid('set');
@@ -1285,8 +1363,14 @@ async function viewSettings(root) {
     } catch (ex) { toastErr(ex); }
   } },
   h('h2', { class: 'full' }, 'Downloads'),
-  row('Media folder', h('div', { class: 'row nowrap' }, media, has('folder_picker') ? choose : null)), h('div', { class: 'help' }, mediaMsg),
+  has('choose_media_dir')
+    ? [row('Media folder', h('div', { class: 'row nowrap' }, media, has('folder_picker') ? choose : null)), h('div', { class: 'help' }, mediaMsg)]
+    : storageRow(s, st, f),
   feat && feat.wifi_only ? row('Download on Wi-Fi only', chk('wifi_only'), 'Downloads wait while the network is metered (mobile data) and continue on Wi-Fi.') : null,
+  has('background_jobs') && feat ? row('Background check (hours)', num('background_sync_hours', 1, 24), 'While the app is closed, Android checks rules and downloads new episodes about this often.') : null,
+  has('background_jobs') && feat ? row('Background check only while charging', chk('background_charging_only')) : null,
+  has('battery_settings') && feat ? [h('span', { class: 'label' }, 'Battery'), h('div', null, h('button', { class: 'btn small', type: 'button', onclick: openBatterySettings }, 'Battery settings…'),
+    h('div', { class: 'small muted', style: { marginTop: '4px' } }, powerIssue() || 'If downloads stop in the background, allow Plex Offline to run without battery restrictions.'))] : null,
   row('Simultaneous downloads', num('max_concurrent_downloads', 1, 10)),
   row('Pause for browsing', chk('yield_to_browsing'), 'Downloads slow down briefly while you use this page, so browsing stays fast.'),
   row('Connections per download', num('download_connections_per_file', 1, 8), 'Parallel connections per file (faster on slow links). Total = simultaneous downloads × this.'),
@@ -1482,28 +1566,31 @@ function moreMenu(items, label = 'More actions') {
   const wrap = h('div', { class: 'menu-wrap' });
   const btn = h('button', { class: 'btn small icon', type: 'button', 'aria-label': label, title: label, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, '⋯');
   const close = () => {
-    if (openMenu && openMenu.wrap === wrap) { openMenu.pop.remove(); openMenu = null; btn.setAttribute('aria-expanded', 'false'); }
+    if (openMenu && openMenu.wrap === wrap) { openMenu.pop.remove(); if (openMenu.shade) openMenu.shade.remove(); openMenu = null; btn.setAttribute('aria-expanded', 'false'); }
   };
   btn.addEventListener('click', (ev) => {
     ev.preventDefault(); ev.stopPropagation();
     if (openMenu && openMenu.wrap === wrap) { close(); return; }
     if (openMenu) openMenu.close();
-    const pop = h('div', { class: 'menu', role: 'menu' }, items.filter(Boolean).map((it) => h('button', {
-      class: 'menu-item' + (it.danger ? ' danger' : ''), role: 'menuitem', type: 'button',
+    // Phones show the menu as an action sheet over a shade (tapping the shade closes it).
+    const shade = h('div', { class: 'menu-shade', 'aria-hidden': 'true', onclick: (e) => { e.preventDefault(); e.stopPropagation(); close(); } });
+    const pop = h('div', { class: 'menu', role: 'menu', 'aria-label': label }, h('div', { class: 'menu-title', 'aria-hidden': 'true' }, label.replace(/^More actions for /, '')), items.filter(Boolean).map((it) => h('button', {
+      class: 'menu-item' + (it.danger ? ' danger' : '') + (it.cls ? ' ' + it.cls : ''), role: 'menuitem', type: 'button',
       onclick: (e) => { e.preventDefault(); e.stopPropagation(); close(); btn.focus(); it.fn(e); },
     }, it.label)));
     pop.addEventListener('keydown', (e) => {
-      const list = [...pop.querySelectorAll('button')];
+      const list = [...pop.querySelectorAll('button')].filter((b) => b.getClientRects().length);
       const i = list.indexOf(document.activeElement);
       if (e.key === 'ArrowDown') { e.preventDefault(); list[(i + 1) % list.length].focus(); }
       if (e.key === 'ArrowUp') { e.preventDefault(); list[(i - 1 + list.length) % list.length].focus(); }
     });
-    wrap.appendChild(pop);
+    // As a sheet it must escape the row's stacking context (docked bars), so it goes to <body>.
+    (narrowMq.matches ? document.body : wrap).append(shade, pop);
     // Open towards the side with room (never off-screen).
-    if (pop.getBoundingClientRect().left < 4) { pop.style.right = 'auto'; pop.style.left = '0'; }
-    openMenu = { wrap, pop, btn, close };
+    if (!narrowMq.matches && pop.getBoundingClientRect().left < 4) { pop.style.right = 'auto'; pop.style.left = '0'; }
+    openMenu = { wrap, pop, shade, btn, close };
     btn.setAttribute('aria-expanded', 'true');
-    const first = pop.querySelector('button');
+    const first = [...pop.querySelectorAll('button')].find((b) => b.getClientRects().length);
     if (first) first.focus();
   });
   wrap.appendChild(btn);
@@ -1549,6 +1636,9 @@ function langSelect(value, preferred, label) {
   if (m) sel.value = m.code;
   return sel;
 }
+
+/** "Waiting for Wi-Fi" / "Waiting for a network connection" while downloads are held back. */
+function blockedReason() { return (S.status && S.status.downloads && S.status.downloads.blocked) || null; }
 
 function dlBytes(d) { return d.bytes_received ?? d.bytes_done ?? 0; }
 function dlPct(d) { return d.bytes_total ? Math.min(100, Math.floor(100 * dlBytes(d) / d.bytes_total)) : null; }
@@ -1615,7 +1705,7 @@ async function viewLibrary(root, parts, isCurrent) {
   const empty = !lib.shows.length && !lib.movies.length;
   if (signedOut && empty) {
     root.appendChild(h('div', { class: 'empty' }, h('h2', null, 'Sign in to get started'),
-      h('p', null, 'Sign in with your Plex account to pick shows and movies to keep on this PC.'),
+      h('p', null, 'Sign in with your Plex account to pick shows and movies to keep on ' + here() + '.'),
       h('a', { class: 'btn primary', href: '#/signin' }, 'Sign in')));
     return;
   }
@@ -1689,7 +1779,7 @@ async function viewLibrary(root, parts, isCurrent) {
     if (shows.length) {
       grids.appendChild(h('h2', null, 'TV shows'));
       grids.appendChild(h('div', { class: 'grid' }, shows.map(({ s }) => h('a', { class: 'tile', href: '#/library/show/' + enc(s.server_id) + '/' + enc(s.show_rating_key) },
-        poster(localThumb(s.server_id, s.show_rating_key), s.title, { badge: s.unwatched_count ? s.unwatched_count + ' unwatched' : null, badgeTitle: plural(s.unwatched_count, 'unwatched episode') + ' on this PC', watched: !s.unwatched_count }),
+        poster(localThumb(s.server_id, s.show_rating_key), s.title, { badge: s.unwatched_count ? s.unwatched_count + ' unwatched' : null, badgeTitle: plural(s.unwatched_count, 'unwatched episode') + ' on ' + here(), watched: !s.unwatched_count }),
         h('div', { class: 't', title: s.title }, s.title),
         h('div', { class: 's' }, plural(s.episode_count, 'episode') + ' · ' + fmtBytes(s.size_bytes))))));
     }
@@ -1734,7 +1824,7 @@ async function previewOnboarding() {
 }
 
 function subTags(i) {
-  const tags = (i.subtitles || []).map((l) => h('span', { class: 'tag sub', title: 'Subtitle file on this PC: ' + langName(l) + ' (' + l + ')' }, 'CC ' + langName(l)));
+  const tags = (i.subtitles || []).map((l) => h('span', { class: 'tag sub', title: 'Subtitle file on ' + here() + ': ' + langName(l) + ' (' + l + ')' }, 'CC ' + langName(l)));
   for (const w of i.subtitle_wants || []) {
     if (w.state === 'done') continue;
     if ((i.subtitles || []).some((l) => l.startsWith(w.language) || w.language.startsWith(l))) continue;
@@ -1766,9 +1856,10 @@ async function onHashChange() {
   window.scrollTo(0, 0);
 }
 
-/** Help & about (Settings → Help). */
+/** Help & about (Settings → Help). Text follows the platform (desktop or Android app). */
 async function viewHelp(root) {
   const st = S.status || await api('/api/status').catch(() => ({}));
+  const android = isAndroid();
   const sep = (st.data_dir || '').includes('/') ? '/' : '\\';
   const code = (t) => h('code', null, t);
   const keys = [
@@ -1776,38 +1867,68 @@ async function viewHelp(root) {
     ['j', 'Next subtitle track'], ['#', 'Next audio track'], ['f', 'Fullscreen on/off'], ['m', 'Mute'],
     ['9 / 0', 'Volume down / up'], ['q', 'Quit and remember the position'],
   ];
+  const openBtn = (path) => feature('open_folders') ? [' ', h('button', { class: 'btn small', onclick: act(() => post(path)) }, 'Open')] : null;
   const section = (title, ...body) => h('section', { class: 'card help-card' }, h('h2', null, title), ...body);
-  root.append(
+  append(root, [
     h('a', { class: 'back', href: '#/settings' }, '← Settings'),
     h('h1', null, 'Help & about'),
-    h('p', { class: 'muted' }, 'Plex Offline ' + (st.version ? 'v' + st.version : '') + ' keeps movies and episodes from your Plex servers on this PC so you can watch them without a connection.'),
+    h('p', { class: 'muted' }, 'Plex Offline ' + (st.version ? 'v' + st.version : '') + ' keeps movies and episodes from your Plex servers on ' + here() + ' so you can watch them without a connection.'),
     section('Downloading',
       h('ul', null,
         h('li', null, h('b', null, 'Download once: '), 'pick a movie, an episode, a season or the next N episodes of a show under Browse.'),
         h('li', null, h('b', null, 'Rules (“Keep updated”): '), 'a show rule always keeps the next N unwatched episodes downloaded, strictly in episode order. When you watch one, the next is fetched. A Continue Watching rule does this for every show in your Plex Continue Watching list; a Watchlist rule for your Plex watchlist.'),
         h('li', null, h('b', null, 'Cleanup: '), 'a rule can also delete the episodes it downloaded once they are watched, after a number of hours (off by default; set it per rule on the Downloads page).'),
-        h('li', null, h('b', null, 'Interrupted downloads '), 'resume where they stopped, also after a restart or a lost connection. Downloads pause when the disk gets too full (see Settings).'))),
+        h('li', null, h('b', null, 'Interrupted downloads '), 'resume where they stopped, also after a restart or a lost connection. Downloads pause when the storage gets too full (see Settings).'),
+        android ? h('li', null, h('b', null, 'Wi-Fi only: '), 'by default downloads run only on Wi-Fi. On mobile data the queue shows “Waiting for Wi-Fi” and continues by itself on Wi-Fi. You can change this in Settings.') : null,
+        android ? h('li', null, h('b', null, 'In the background: '), 'downloads keep running when you leave the app or turn the screen off; a notification shows the progress.') : null)),
+    android ? section('If downloads stop in the background',
+      h('p', null, 'Some phones stop apps in the background to save battery. If downloads only continue while the app is open, open Android ',
+        h('b', null, 'Settings → Apps → Plex Offline → App battery usage'), ' (on some phones: ', h('b', null, 'Battery'), ') and choose ', h('b', null, '“Unrestricted”'), '.'),
+      feature('battery_settings') && platform() ? h('p', null, h('button', { class: 'btn', onclick: openBatterySettings }, 'Open battery settings')) : null,
+      h('p', { class: 'muted small' }, 'Allow notifications for Plex Offline too: Android shows background downloads as a notification.')) : null,
     section('Watching and resume',
       h('ul', null,
-        h('li', null, 'Press ▶ Play or Resume in the Library. The built-in player remembers where you stopped; quitting with ', code('q'), ' saves the position.'),
+        android
+          ? h('li', null, 'Press ▶ Play or Resume in the Library. The player remembers where you stopped.')
+          : h('li', null, 'Press ▶ Play or Resume in the Library. The built-in player remembers where you stopped; quitting with ', code('q'), ' saves the position.'),
         h('li', null, 'Watch progress and “watched” marks sync both ways with Plex. Offline changes are uploaded when the server is reachable again.'),
         h('li', null, 'An item counts as watched when you pass the watched threshold (Settings, default 90%).'),
         h('li', null, 'Items that are not downloaded can be streamed from Browse while the server is online.'))),
-    section('Player keyboard shortcuts',
+    android ? null : section('Player keyboard shortcuts',
       h('table', { class: 'keys' }, h('tbody', null, keys.map(([k, d]) => h('tr', null, h('td', null, h('kbd', null, k)), h('td', null, d)))))),
     section('Subtitles',
-      h('p', null, 'Subtitles in your preferred languages are fetched automatically (from your Plex server, optionally OpenSubtitles) when a download finishes. Use “Subtitles…” on any item to choose languages ahead of time, search manually or import a file. In the player, ', code('j'), ' switches subtitle tracks.')),
+      h('p', null, 'Subtitles in your preferred languages are fetched automatically (from your Plex server, optionally OpenSubtitles) when a download finishes. Use “Subtitles…” on any item to choose languages ahead of time' + (android ? ' or search manually.' : ', search manually or import a file. In the player, '), android ? null : code('j'), android ? null : ' switches subtitle tracks.')),
     section('Files and folders',
       h('ul', null,
-        h('li', null, h('b', null, 'Media: '), code(st.media_dir || '?'), ' ', h('button', { class: 'btn small', onclick: act(() => post('/api/open-media-folder')) }, 'Open')),
+        h('li', null, h('b', null, android ? 'Downloads (app storage): ' : 'Media: '), code(st.media_dir || '?'), openBtn('/api/open-media-folder'),
+          android ? h('div', { class: 'small muted' }, (st.disk_free_bytes !== null && st.disk_free_bytes !== undefined ? fmtBytes(st.disk_free_bytes) + ' free. ' : '') + 'Uninstalling the app deletes the downloads.') : null),
         h('li', null, h('b', null, 'App data (database, settings, artwork cache): '), code(st.data_dir || '?')),
-        h('li', null, h('b', null, 'Logs: '), code((st.data_dir || '?') + sep + 'logs'), ' ', h('button', { class: 'btn small', onclick: act(() => post('/api/open-log-folder')) }, 'Open'), ' (kept for 7 days)'),
-        h('li', null, h('b', null, 'Portable mode: '), 'put a folder named ', code('data'), ' (or an empty file ', code('portable.txt'), ') next to plex-offline.exe and everything is stored there, so the app runs from a USB drive. Otherwise data lives in ', code('%LOCALAPPDATA%\\PlexOffline'), '.'))),
+        h('li', null, h('b', null, 'Logs: '), code((st.data_dir || '?') + sep + 'logs'), openBtn('/api/open-log-folder'), ' (kept for 7 days)'),
+        android ? null : h('li', null, h('b', null, 'Portable mode: '), 'put a folder named ', code('data'), ' (or an empty file ', code('portable.txt'), ') next to plex-offline.exe and everything is stored there, so the app runs from a USB drive. Otherwise data lives in ', code('%LOCALAPPDATA%\\PlexOffline'), '.'))),
     section('Troubleshooting',
       h('ul', null,
         h('li', null, 'The status bar at the bottom shows server connectivity, sync and downloads. Failed downloads retry automatically; use Retry on the Downloads page to try immediately.'),
         h('li', null, 'For bug reports use Settings → Copy diagnostics (no passwords or tokens are included).'),
-        h('li', null, 'This page is served only to this PC (127.0.0.1). The tray icon has the same main actions.'))));
+        android ? null : h('li', null, 'This page is served only to this PC (127.0.0.1). The tray icon has the same main actions.')))]);
+}
+
+/** Phones: keep the focused field above the on-screen keyboard and hide the bottom bars meanwhile. */
+function keyboardAware() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  let full = vv.height, width = vv.width;
+  const typing = () => { const a = document.activeElement; return !!a && a.matches('input:not([type=checkbox]):not([type=radio]), textarea'); };
+  const check = () => {
+    if (Math.abs(vv.width - width) > 40) { width = vv.width; full = vv.height; } // rotated
+    full = Math.max(full, vv.height);
+    document.body.classList.toggle('kb-open', typing() && vv.height < full * 0.78);
+  };
+  vv.addEventListener('resize', check);
+  document.addEventListener('focusout', () => setTimeout(check, 60));
+  document.addEventListener('focusin', (e) => {
+    if (!typing() || !window.matchMedia('(pointer: coarse)').matches) return;
+    setTimeout(() => { if (document.activeElement === e.target) e.target.scrollIntoView({ block: 'center' }); }, 350);
+  });
 }
 
 // ---------------- boot ----------------
@@ -1816,7 +1937,12 @@ let skipHash = false;
 window.addEventListener('hashchange', onHashChange);
 window.addEventListener('beforeunload', (e) => { if (S.leaveGuard && !S.leaveGuard()) { e.preventDefault(); e.returnValue = ''; } });
 document.addEventListener('keydown', onGlobalKey);
-document.addEventListener('click', (e) => { if (openMenu && !openMenu.wrap.contains(e.target)) openMenu.close(); });
+document.addEventListener('click', (e) => { if (openMenu && !openMenu.wrap.contains(e.target) && !openMenu.pop.contains(e.target)) openMenu.close(); });
+// Long summaries are clamped on phones; tap to expand.
+document.addEventListener('click', (e) => { const p = e.target.closest && e.target.closest('.summary.clamp'); if (p && narrowMq.matches) p.classList.toggle('open'); });
+// The status bar can wrap (phones, now playing): the page reserves exactly its height.
+if (window.ResizeObserver) new ResizeObserver(() => document.documentElement.style.setProperty('--sbh', $('#statusbar').offsetHeight + 'px')).observe($('#statusbar'));
+keyboardAware();
 (async function boot() {
   await Promise.all([loadAuth(), loadStatus()]);
   await render();

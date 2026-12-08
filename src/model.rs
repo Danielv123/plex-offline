@@ -276,6 +276,11 @@ pub struct Settings {
     /// Only download on unmetered networks (Wi-Fi/Ethernet). Only meaningful where the
     /// platform reports metered networks (Android); default on there, off elsewhere.
     pub wifi_only: bool,
+    /// Android: how often the background job syncs and downloads while the app is closed
+    /// (hours, 1..=24).
+    pub background_sync_hours: u32,
+    /// Android: background jobs only run while charging.
+    pub background_charging_only: bool,
 }
 
 impl Default for Settings {
@@ -302,6 +307,8 @@ impl Default for Settings {
             prevent_sleep_while_downloading: true,
             notifications: true,
             wifi_only: cfg!(target_os = "android"),
+            background_sync_hours: 2,
+            background_charging_only: false,
         }
     }
 }

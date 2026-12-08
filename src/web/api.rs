@@ -95,6 +95,7 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/languages", get(languages_api))
         .route("/api/platform", get(platform_info))
         .route("/api/open-url", post(open_url))
+        .route("/api/battery-settings", post(battery_settings))
         .route("/api/events", get(events))
 }
 
@@ -1739,6 +1740,7 @@ async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> Ap
         return Err(ApiError::bad("web_port must be >= 1024"));
     }
     s.sync_interval_secs = s.sync_interval_secs.clamp(30, 86_400);
+    s.background_sync_hours = s.background_sync_hours.clamp(1, 24);
     s.media_dir = s.media_dir.trim().to_string();
     if !s.media_dir.is_empty() {
         let p = std::path::Path::new(&s.media_dir);
@@ -1770,6 +1772,7 @@ async fn settings_put(State(ctx): State<Ctx>, Json(mut s): Json<Settings>) -> Ap
             .map_err(|e| ApiError::from(e.context("autostart")))?;
     }
     ctx.app.db.save_settings(&s)?;
+    ctx.app.platform.settings_changed(&s);
     ctx.app.downloads.kick();
     ctx.app.sync.trigger();
     ctx.app.subs.kick();
@@ -2038,7 +2041,23 @@ fn platform_json(app: &crate::app::App) -> Value {
         "features": p.features(),
         "network": app.downloads.network(),
         "downloads_blocked": app.downloads.blocked_reason(app),
+        "downloads_held": app.downloads.is_held(),
+        "power": p.power_status(),
     })
+}
+
+/// Open the OS battery-optimization page (Android: the "allow running in the background"
+/// prompt, or the app's battery settings when already exempt).
+async fn battery_settings(State(ctx): State<Ctx>) -> ApiResult {
+    if !ctx.app.platform.features().battery_settings {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not supported on this platform",
+        ));
+    }
+    let app = ctx.app.clone();
+    blocking(move || app.platform.open_battery_settings()).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn platform_info(State(ctx): State<Ctx>) -> ApiResult {

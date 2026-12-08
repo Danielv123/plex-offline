@@ -854,3 +854,113 @@ async fn web_show_poster_falls_back_to_local_episode_thumb() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+/// A mobile-like platform that records the calls the web layer makes.
+#[derive(Default)]
+struct FakeMobile {
+    battery_opened: std::sync::atomic::AtomicU32,
+    settings_seen: std::sync::Mutex<Vec<(u32, bool)>>,
+}
+
+impl crate::app::platform::Platform for FakeMobile {
+    fn kind(&self) -> &'static str {
+        "fake-mobile"
+    }
+    fn features(&self) -> crate::app::platform::Features {
+        let mut f = crate::app::platform::HeadlessPlatform.features();
+        f.background_jobs = true;
+        f.battery_settings = true;
+        f
+    }
+    fn notify(&self, _n: &crate::app::platform::Notification) -> bool {
+        false
+    }
+    fn open_url(&self, _url: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn open_path(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn settings_changed(&self, s: &crate::model::Settings) {
+        self.settings_seen
+            .lock()
+            .unwrap()
+            .push((s.background_sync_hours, s.background_charging_only));
+    }
+    fn power_status(&self) -> Option<crate::app::platform::PowerStatus> {
+        Some(crate::app::platform::PowerStatus {
+            ignoring_battery_optimizations: false,
+            background_restricted: true,
+            power_save_mode: false,
+            device_idle: false,
+        })
+    }
+    fn open_battery_settings(&self) -> anyhow::Result<()> {
+        self.battery_opened
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn web_platform_power_battery_and_background_settings() {
+    // Desktop/headless: no power info, battery page not supported.
+    let (c, _d) = ctx();
+    let (s, v) = send(&c, req("GET", "/api/platform").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["power"].is_null(), "{v}");
+    assert_eq!(v["downloads_held"], false);
+    assert_eq!(v["features"]["battery_settings"], false);
+    let (s, _) = send(
+        &c,
+        json_req("POST", "/api/battery-settings", serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED);
+
+    // Mobile platform.
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::for_dir(dir.path().to_path_buf());
+    paths.ensure().unwrap();
+    let fake = Arc::new(FakeMobile::default());
+    let app = App::with_platform(Db::open_in_memory().unwrap(), paths, fake.clone()).unwrap();
+    let c = Ctx {
+        app: app.clone(),
+        port: PORT,
+        live: Arc::new(Live::default()),
+    };
+    let (_, v) = send(&c, req("GET", "/api/platform").body(Body::empty()).unwrap()).await;
+    assert_eq!(v["kind"], "fake-mobile");
+    assert_eq!(v["features"]["background_jobs"], true);
+    assert_eq!(v["power"]["background_restricted"], true, "{v}");
+    assert_eq!(v["power"]["ignoring_battery_optimizations"], false);
+    let (s, _) = send(
+        &c,
+        json_req("POST", "/api/battery-settings", serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        fake.battery_opened
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Background settings are clamped and handed to the platform.
+    let mut st = serde_json::to_value(app.settings()).unwrap();
+    st["background_sync_hours"] = serde_json::json!(99);
+    st["background_charging_only"] = serde_json::json!(true);
+    let (s, v) = send(&c, json_req("PUT", "/api/settings", st)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["background_sync_hours"], 24);
+    assert_eq!(*fake.settings_seen.lock().unwrap(), vec![(24, true)]);
+
+    // A platform hold shows up as the blocked reason.
+    app.downloads.set_held(true);
+    let (_, v) = send(&c, req("GET", "/api/platform").body(Body::empty()).unwrap()).await;
+    assert_eq!(v["downloads_held"], true);
+    assert_eq!(
+        v["downloads_blocked"],
+        crate::download::network::HELD_IN_BACKGROUND
+    );
+}

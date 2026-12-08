@@ -42,6 +42,28 @@ pub struct Features {
     /// Links to external sites (plex.tv sign-in) must be opened through `POST /api/open-url`
     /// (the UI runs inside an app webview, not a browser tab).
     pub open_url_via_api: bool,
+    /// Downloads/sync also run from OS-scheduled background jobs: the settings
+    /// `background_sync_hours` and `background_charging_only` are meaningful.
+    pub background_jobs: bool,
+    /// `POST /api/battery-settings` can open the OS battery-optimization page and
+    /// `/api/platform` reports `power`.
+    pub battery_settings: bool,
+}
+
+/// Power/background restrictions that affect background downloads (Android).
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct PowerStatus {
+    /// The app is exempt from battery optimizations (it may start its foreground download
+    /// service from the background and is less affected by Doze/App Standby).
+    pub ignoring_battery_optimizations: bool,
+    /// The user restricted the app's background activity (Android 9+ "Restricted"): background
+    /// jobs barely run.
+    pub background_restricted: bool,
+    /// Battery saver is on.
+    pub power_save_mode: bool,
+    /// The device is in Doze (idle) right now.
+    pub device_idle: bool,
 }
 
 /// Snapshot of download activity, pushed to the platform (foreground service notification).
@@ -101,6 +123,16 @@ pub trait Platform: Send + Sync + 'static {
     fn native_player(&self) -> Option<Arc<dyn NativePlayer>> {
         None
     }
+    /// Settings were saved (Android: reschedule background jobs with new constraints).
+    fn settings_changed(&self, _s: &crate::model::Settings) {}
+    /// Battery/background restrictions, where the platform has them.
+    fn power_status(&self) -> Option<PowerStatus> {
+        None
+    }
+    /// Open the OS page where the user can exempt the app from battery optimizations.
+    fn open_battery_settings(&self) -> Result<()> {
+        anyhow::bail!("not supported on this platform")
+    }
 }
 
 /// The platform for this build when the shell doesn't provide one.
@@ -137,6 +169,8 @@ impl Platform for DesktopPlatform {
             open_ui_on_start: true,
             web_port: true,
             open_url_via_api: false,
+            background_jobs: false,
+            battery_settings: false,
         }
     }
     fn notify(&self, n: &Notification) -> bool {
@@ -176,6 +210,8 @@ impl Platform for HeadlessPlatform {
             open_ui_on_start: false,
             web_port: true,
             open_url_via_api: false,
+            background_jobs: false,
+            battery_settings: false,
         }
     }
     fn notify(&self, n: &Notification) -> bool {

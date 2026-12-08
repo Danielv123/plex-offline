@@ -3087,3 +3087,36 @@ async fn download_manager_wifi_only_waits_for_unmetered_network() {
     env.wait_for("completed", 20, |a| all_completed(a, &[id])).await;
     assert_same_file(&fin, &data);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn download_manager_hold_checkpoints_and_resumes() {
+    use super::network::HELD_IN_BACKGROUND;
+    let env = Env::new(2, 2048).await;
+    let (it, data) = env.add_episode("srv", "711", "Held", 1, 1, 8 * MIB as usize);
+    DownloadManager::start(env.app.clone());
+    let dm = &env.app.downloads;
+    let id = dm.enqueue(&env.app, &it.item_ref(), None).await.unwrap();
+    env.wait_for("progress", 10, |a| {
+        a.db.download(id).unwrap().unwrap().bytes_done >= MIB as i64
+    })
+    .await;
+    // The background window ends: transfers stop gracefully and stay queued.
+    dm.hold_and_checkpoint(Duration::from_secs(10)).await;
+    assert!(dm.is_held());
+    assert!(dm.active_ids().is_empty(), "transfer still running after the checkpoint");
+    assert_eq!(env.state(id), DownloadState::Queued);
+    assert_eq!(dm.blocked_reason(&env.app), Some(HELD_IN_BACKGROUND));
+    let done = env.app.db.download(id).unwrap().unwrap().bytes_done;
+    assert!(done > 0, "checkpoint kept no progress");
+    let fin = naming::final_path(&env.dir.path().join("media"), &it);
+    let part = naming::part_path(&fin);
+    let len1 = std::fs::metadata(&part).unwrap().len();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), len1, "kept downloading while held");
+    // Next window: resumes and completes byte-exactly.
+    assert!(dm.set_held(false));
+    assert!(!dm.set_held(false));
+    assert_eq!(dm.blocked_reason(&env.app), None);
+    env.wait_for("completed", 20, |a| all_completed(a, &[id])).await;
+    assert_same_file(&fin, &data);
+}

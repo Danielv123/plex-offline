@@ -22,8 +22,10 @@ class DownloadJobService : JobService() {
     }
 
     override fun onStartJob(params: JobParameters): Boolean {
+        DownloadWork.onWorkRunning(applicationContext, "job")
         // Restarted by the system in a fresh process (killed, rebooted): run the core headless.
         if (!NativeBridge.ensureCore(this)) {
+            DownloadWork.onStoppedBySystem(applicationContext, "the core could not start")
             Log.w(TAG, "download job: the core could not start; finishing")
             return false
         }
@@ -44,7 +46,7 @@ class DownloadJobService : JobService() {
     override fun onStopJob(params: JobParameters): Boolean {
         current = null
         val reason = if (Build.VERSION.SDK_INT >= 31) params.stopReason else -1
-        DownloadWork.onStoppedBySystem("job stopped (reason $reason)")
+        DownloadWork.onStoppedBySystem(applicationContext, "job stopped (reason $reason)")
         // Reschedule unless the user stopped it (Task Manager) or nothing is left.
         return DownloadWork.last.active && reason != JobParameters.STOP_REASON_USER
     }

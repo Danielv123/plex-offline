@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0e1014">
+<meta name="color-scheme" content="dark">
 <title>Plex Offline</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
@@ -12,10 +14,10 @@
 <header class="topbar">
   <a class="brand" href="#/library"><img src="/icon.svg" alt=""><span>Plex Offline</span></a>
   <nav class="tabs" id="tabs" aria-label="Main">
-    <a href="#/library" data-tab="library">Library</a>
-    <a href="#/browse" data-tab="browse">Browse</a>
-    <a href="#/downloads" data-tab="downloads">Downloads <span class="count" id="dl-count"></span><span class="count err" id="dl-failed"></span></a>
-    <a href="#/settings" data-tab="settings">Settings</a>
+    <a href="#/library" data-tab="library"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M10 9.2v4.6l4-2.3z" fill="currentColor"/><path d="M8 21h8"/></svg><span class="tl">Library</span></a>
+    <a href="#/browse" data-tab="browse"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg><span class="tl">Browse</span></a>
+    <a href="#/downloads" data-tab="downloads"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10.5l5 5 5-5"/><path d="M5 19.5h14"/></svg><span class="tl">Downloads</span> <span class="count" id="dl-count"></span><span class="count err" id="dl-failed"></span></a>
+    <a href="#/settings" data-tab="settings"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="tl">Settings</span></a>
   </nav>
   <div class="account" id="account"></div>
 </header>

@@ -5,13 +5,23 @@
 //! Kotlin -> Rust: `NativeBridge.native*` external functions exported below.
 //!
 //! On non-Android hosts (desktop `cargo check`) every call is a no-op.
-use plex_offline_core::app::platform::{DownloadActivity, Notification};
+use plex_offline_core::app::platform::{DownloadActivity, Notification, PowerStatus};
 use plex_offline_core::app::App;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(target_os = "android")]
 pub use android::*;
+
+/// Settings the Kotlin job scheduler needs (it caches them for boot-time scheduling).
+pub fn background_config_json(s: &plex_offline_core::model::Settings) -> String {
+    serde_json::json!({
+        "wifi_only": s.wifi_only,
+        "background_sync_hours": s.background_sync_hours,
+        "background_charging_only": s.background_charging_only,
+    })
+    .to_string()
+}
 
 #[cfg(not(target_os = "android"))]
 mod host {
@@ -36,6 +46,13 @@ mod host {
     pub fn player_command(_id: u64, _cmd: &str, _arg: i64) -> anyhow::Result<()> {
         anyhow::bail!("The Android player is not available on this host")
     }
+    pub fn background_config_changed(_json: &str) {}
+    pub fn power_status() -> Option<PowerStatus> {
+        None
+    }
+    pub fn open_battery_settings() -> anyhow::Result<()> {
+        anyhow::bail!("not available on this host")
+    }
 }
 #[cfg(not(target_os = "android"))]
 pub use host::*;
@@ -45,7 +62,7 @@ mod android {
     use super::*;
     use anyhow::{anyhow, Context, Result};
     use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-    use jni::sys::{jboolean, jlong};
+    use jni::sys::{jboolean, jint, jlong, jstring};
     use jni::{JNIEnv, JavaVM};
     use plex_offline_core::download::network::NetworkState;
     use plex_offline_core::player::native::NativePlayerEvent;
@@ -294,7 +311,100 @@ mod android {
         })
     }
 
+    /// Settings that shape the background jobs changed (JSON, see `background_config`).
+    pub fn background_config_changed(json: &str) {
+        let r = with_bridge(|env, cls| {
+            let j = env.new_string(json)?;
+            env.call_static_method(
+                cls,
+                "onBackgroundConfig",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&j)],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            tracing::warn!("background config: {e:#}");
+        }
+    }
+
+    pub fn power_status() -> Option<PowerStatus> {
+        let r = with_bridge(|env, cls| {
+            let o = env
+                .call_static_method(cls, "powerStatus", "()Ljava/lang/String;", &[])?
+                .l()?;
+            get_string(env, o)
+        });
+        match r {
+            Ok(Some(json)) => serde_json::from_str(&json)
+                .inspect_err(|e| tracing::warn!("power status {json}: {e}"))
+                .ok(),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!("power status: {e:#}");
+                None
+            }
+        }
+    }
+
+    pub fn open_battery_settings() -> Result<()> {
+        with_bridge(|env, cls| {
+            let o = env
+                .call_static_method(cls, "openBatterySettings", "()Ljava/lang/String;", &[])?
+                .l()?;
+            result_of(env, o)
+        })
+    }
+
     // ------------------------------------------------------------ Kotlin -> Rust
+
+    /// `NativeBridge.nativeBackgroundConfig()`: JSON of `background_config` ("" before start).
+    #[no_mangle]
+    pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeBackgroundConfig(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let json = APP.get().map(|a| background_config_json(&a.settings())).unwrap_or_default();
+        env.new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// `NativeBridge.nativeSetDownloadsAllowed(allowed)`: Kotlin's background policy (app
+    /// visible, foreground job/service, or a background window running). Disallowing waits
+    /// (up to ~8 s) until running transfers saved their progress: call it off the main thread.
+    #[no_mangle]
+    pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeSetDownloadsAllowed(
+        _env: JNIEnv,
+        _class: JClass,
+        allowed: jboolean,
+    ) {
+        let (Some(app), Some(rt)) = (APP.get(), crate::core::runtime()) else { return };
+        let app = app.clone();
+        rt.block_on(plex_offline_core::app::set_downloads_allowed(
+            &app,
+            allowed != 0,
+            std::time::Duration::from_secs(8),
+        ));
+    }
+
+    /// `NativeBridge.nativeSyncNow(timeoutMs)`: run a sync pass and wait for it.
+    /// 1 = ok, 0 = failed, -1 = timed out / core not running. Blocks: not on the main thread.
+    #[no_mangle]
+    pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeSyncNow(
+        _env: JNIEnv,
+        _class: JClass,
+        timeout_ms: jlong,
+    ) -> jint {
+        let (Some(app), Some(rt)) = (APP.get(), crate::core::runtime()) else { return -1 };
+        let app = app.clone();
+        let t = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+        match rt.block_on(plex_offline_core::app::sync_now(&app, t)) {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        }
+    }
 
     /// `NativeBridge.nativeOnNetwork(connected, metered)`: default network changed.
     #[no_mangle]

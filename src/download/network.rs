@@ -8,6 +8,12 @@ pub const WAITING_FOR_WIFI: &str = "Waiting for Wi-Fi";
 /// Shown while the device has no usable network.
 pub const WAITING_FOR_NETWORK: &str = "Waiting for a network connection";
 
+/// Shown while the platform holds downloads back between background run windows (Android:
+/// the app is not visible and no foreground job/service may run; periodic jobs make progress
+/// in short bursts).
+pub const HELD_IN_BACKGROUND: &str =
+    "Continues in the background in short bursts; open the app for full speed";
+
 /// The device's current default network as reported by the platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -32,6 +38,12 @@ pub fn block_reason(wifi_only: bool, net: NetworkState) -> Option<&'static str> 
         return Some(WAITING_FOR_WIFI);
     }
     None
+}
+
+/// Why downloads must not run now: the network reason first (more useful to the user), else
+/// the platform's background hold.
+pub fn gate(wifi_only: bool, net: NetworkState, held: bool) -> Option<&'static str> {
+    block_reason(wifi_only, net).or(held.then_some(HELD_IN_BACKGROUND))
 }
 
 #[cfg(test)]
@@ -60,6 +72,15 @@ mod tests {
         // No network at all.
         assert_eq!(block_reason(true, net(false, false)), Some(WAITING_FOR_NETWORK));
         assert_eq!(block_reason(false, net(false, true)), Some(WAITING_FOR_NETWORK));
+    }
+
+    #[test]
+    fn background_hold_ranks_after_network_reasons() {
+        assert_eq!(gate(true, net(true, false), false), None);
+        assert_eq!(gate(true, net(true, false), true), Some(HELD_IN_BACKGROUND));
+        assert_eq!(gate(false, NetworkState::default(), true), Some(HELD_IN_BACKGROUND));
+        assert_eq!(gate(true, net(true, true), true), Some(WAITING_FOR_WIFI));
+        assert_eq!(gate(true, net(false, false), true), Some(WAITING_FOR_NETWORK));
     }
 
     #[test]

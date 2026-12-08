@@ -93,6 +93,10 @@ object Notifications {
         }
     }
 
+    fun cancelProgress(ctx: Context) {
+        NotificationManagerCompat.from(ctx).cancel(PROGRESS_ID)
+    }
+
     fun showEvent(ctx: Context, title: String, text: String, warning: Boolean): Boolean {
         if (!canPost(ctx)) return false
         val n = NotificationCompat.Builder(ctx, CHANNEL_EVENTS)

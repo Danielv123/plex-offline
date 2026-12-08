@@ -202,19 +202,24 @@ const APP_JS: &str = include_str!("../../assets/ui/app.js");
 const APP_CSS: &str = include_str!("../../assets/ui/app.css");
 const ICON_SVG: &str = include_str!("../../assets/ui/icon.svg");
 
-fn static_file(body: &'static str, ctype: &'static str) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, ctype),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        body,
-    )
-        .into_response()
+fn static_file(name: &str, body: &'static str, ctype: &'static str) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, ctype),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    // Debug builds only: serve the UI from disk (PLEX_OFFLINE_UI_DIR) for quick UI iteration.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("PLEX_OFFLINE_UI_DIR") {
+        if let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) {
+            return (headers, bytes).into_response();
+        }
+    }
+    let _ = name;
+    (headers, body).into_response()
 }
 
 async fn index() -> Response {
-    let mut r = static_file(INDEX_HTML, "text/html; charset=utf-8");
+    let mut r = static_file("index.html", INDEX_HTML, "text/html; charset=utf-8");
     r.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -316,19 +321,19 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/index.html", get(index))
         .route(
             "/app.js",
-            get(|| async { static_file(APP_JS, "text/javascript; charset=utf-8") }),
+            get(|| async { static_file("app.js", APP_JS, "text/javascript; charset=utf-8") }),
         )
         .route(
             "/app.css",
-            get(|| async { static_file(APP_CSS, "text/css; charset=utf-8") }),
+            get(|| async { static_file("app.css", APP_CSS, "text/css; charset=utf-8") }),
         )
         .route(
             "/icon.svg",
-            get(|| async { static_file(ICON_SVG, "image/svg+xml") }),
+            get(|| async { static_file("icon.svg", ICON_SVG, "image/svg+xml") }),
         )
         .route(
             "/favicon.ico",
-            get(|| async { static_file(ICON_SVG, "image/svg+xml") }),
+            get(|| async { static_file("icon.svg", ICON_SVG, "image/svg+xml") }),
         )
         .merge(api::routes())
         .fallback(|| async { ApiError::not_found("no such endpoint") })

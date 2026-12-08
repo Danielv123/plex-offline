@@ -1,7 +1,9 @@
 //! `Platform` implementation for Android. Most calls go to Kotlin through [`crate::bridge`].
 use crate::bridge;
 use anyhow::Result;
-use plex_offline_core::app::platform::{DownloadActivity, Features, Notification, Platform};
+use plex_offline_core::app::platform::{
+    DownloadActivity, Features, Notification, Platform, PowerStatus,
+};
 use plex_offline_core::player::native::{NativePlayRequest, NativePlayer};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -48,6 +50,8 @@ impl Platform for AndroidPlatform {
             open_ui_on_start: false,
             web_port: false,
             open_url_via_api: true,
+            background_jobs: true,
+            battery_settings: true,
         }
     }
     fn notify(&self, n: &Notification) -> bool {
@@ -72,10 +76,19 @@ impl Platform for AndroidPlatform {
     fn native_player(&self) -> Option<Arc<dyn NativePlayer>> {
         Some(Arc::new(AndroidPlayer))
     }
+    fn settings_changed(&self, s: &plex_offline_core::model::Settings) {
+        bridge::background_config_changed(&bridge::background_config_json(s));
+    }
+    fn power_status(&self) -> Option<PowerStatus> {
+        bridge::power_status()
+    }
+    fn open_battery_settings(&self) -> Result<()> {
+        bridge::open_battery_settings()
+    }
 }
 
-/// The Media3 player lives in Kotlin (`NativeBridge.player*`). Until it is implemented the
-/// Kotlin side reports itself unavailable and every play fails with that message.
+/// The Media3 (ExoPlayer) player lives in Kotlin (`NativeBridge.player*` → `PlayerBridge`,
+/// `PlayerActivity`); its events come back through `bridge::nativeOnPlayerEvent`.
 pub struct AndroidPlayer;
 
 impl NativePlayer for AndroidPlayer {
@@ -101,5 +114,10 @@ impl NativePlayer for AndroidPlayer {
     }
     fn seek(&self, session_id: u64, position_ms: i64) -> Result<()> {
         bridge::player_command(session_id, "seek", position_ms)
+    }
+    fn closed(&self, session_id: u64) {
+        if let Err(e) = bridge::player_command(session_id, "close", 0) {
+            tracing::warn!("player close: {e:#}");
+        }
     }
 }

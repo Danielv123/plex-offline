@@ -258,6 +258,8 @@ struct Inner {
     low_space: Mutex<LowSpaceGate>,
     /// Default network reported by the platform (Wi-Fi-only gating).
     network: Mutex<network::NetworkState>,
+    /// Platform hold between background windows (see `set_held`).
+    held: std::sync::atomic::AtomicBool,
 }
 
 /// Damps low-space pause/resume cycles: a download that pauses again soon after an automatic
@@ -338,6 +340,7 @@ impl Default for DownloadManager {
                 yield_enabled: std::sync::atomic::AtomicBool::new(true),
                 low_space: Mutex::new(LowSpaceGate::default()),
                 network: Mutex::new(network::NetworkState::default()),
+                held: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -814,9 +817,52 @@ impl DownloadManager {
         *lock(&self.inner.network)
     }
 
-    /// Why downloads can't run right now (Wi-Fi only on a metered network, no network).
+    /// Hold all transfers (platform: the app may not run downloads now, e.g. an Android
+    /// background window ended). Running transfers stop gracefully at the next scheduler pass
+    /// and keep their byte-exact resume point. Returns true if it changed.
+    pub fn set_held(&self, held: bool) -> bool {
+        if self.inner.held.swap(held, Ordering::SeqCst) == held {
+            return false;
+        }
+        tracing::info!(
+            "downloads {}",
+            if held { "held (background window ended)" } else { "may run" }
+        );
+        if held {
+            self.kick();
+        } else {
+            self.retry_now();
+        }
+        true
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.inner.held.load(Ordering::SeqCst)
+    }
+
+    /// Hold transfers and wait (bounded) until running ones have saved their progress.
+    pub async fn hold_and_checkpoint(&self, timeout: Duration) {
+        self.set_held(true);
+        // The scheduler cancels running transfers on its next pass (woken by the kick).
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            let held_off = lock(&self.inner.running)
+                .values()
+                .all(|r| r.cancel.is_cancelled());
+            if held_off {
+                break;
+            }
+            self.kick();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.wait_stopped(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await;
+    }
+
+    /// Why downloads can't run right now (Wi-Fi only on a metered network, no network, held
+    /// by the platform between background windows).
     pub fn blocked_reason(&self, app: &App) -> Option<&'static str> {
-        network::block_reason(app.settings().wifi_only, self.network())
+        network::gate(app.settings().wifi_only, self.network(), self.is_held())
     }
 
     /// Clear all server/item backoffs and wake the scheduler (e.g. network came back).
@@ -1253,7 +1299,8 @@ async fn resume_low_space(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) {
 /// Start queued downloads up to the concurrency limit. Returns how long until the next
 /// backoff expires (so the loop wakes in time).
 fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration> {
-    if let Some(why) = network::block_reason(s.wifi_only, *lock(&inner.network)) {
+    let held = inner.held.load(Ordering::SeqCst);
+    if let Some(why) = network::gate(s.wifi_only, *lock(&inner.network), held) {
         // Stop running transfers (they keep their .part and resume later) and start nothing.
         let running: Vec<(i64, CancellationToken)> = lock(&inner.running)
             .iter()

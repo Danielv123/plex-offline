@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 
@@ -24,6 +25,10 @@ import androidx.core.content.ContextCompat
  * (onTimeout) stops the service gracefully; the core keeps its byte-exact resume point, and
  * the work is restarted the next time the app is visible.
  *
+ * From the background (a Background window job, or work queued while the app is closed) the
+ * same start is attempted: Android allows it on 8-11, and on 12+ only for apps exempt from
+ * battery optimizations. When it isn't allowed, Background runs short windows instead.
+ *
  * The Rust core does the actual downloading; this only drives process priority and the
  * notification from the `DownloadActivity` the core pushes.
  */
@@ -38,6 +43,8 @@ object DownloadWork {
         private set
     /** Work wanted but could not be started (app in background): retry when visible. */
     @Volatile private var pending = false
+    /** Last failed start from the background (don't retry on every progress update). */
+    private var failedAt = 0L
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -45,11 +52,24 @@ object DownloadWork {
     @Synchronized
     fun update(ctx: Context, a: DownloadActivity) {
         last = a
+        Background.rememberPendingWork(ctx, a.active)
         if (a.active) {
-            if (mode == null) start(ctx) else Notifications.updateProgress(ctx, a)
+            // If the process dies (low memory, swiped away on some devices, crash), this
+            // persisted job restarts the core and the downloads; a no-op while they run.
+            Background.scheduleWindow(ctx, Background.SAFETY_WINDOW_DELAY_MS, "safety net while downloading")
+            when {
+                mode != null -> Notifications.updateProgress(ctx, a)
+                Background.visible || SystemClock.elapsedRealtime() - failedAt > 60_000 || failedAt == 0L -> {
+                    start(ctx)
+                    // Not promoted inside a background window: still show what it does.
+                    if (mode == null && Background.windowRunning()) Notifications.updateProgress(ctx, a)
+                }
+                Background.windowRunning() -> Notifications.updateProgress(ctx, a)
+            }
         } else {
             pending = false
-            if (mode != null) stop(ctx)
+            Background.cancelWindow(ctx)
+            if (mode != null) stop(ctx) else Notifications.cancelProgress(ctx)
         }
     }
 
@@ -62,23 +82,36 @@ object DownloadWork {
         }
     }
 
+    /** The job/service was (re)started by the system, e.g. in a fresh process. */
+    @Synchronized
+    fun onWorkRunning(ctx: Context, how: String) {
+        mode = how
+        Background.changed(ctx)
+    }
+
     private fun start(ctx: Context) {
         if (Build.VERSION.SDK_INT >= 34 && scheduleJob(ctx)) {
             mode = "job"
             pending = false
+            failedAt = 0L
+            Background.changed(ctx)
             return
         }
         try {
             ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java))
             mode = "service"
+            failedAt = 0L
             // On 34+ the service is only a stand-in: try the job again when visible.
             pending = Build.VERSION.SDK_INT >= 34
         } catch (e: Exception) {
-            // ForegroundServiceStartNotAllowedException (background start, Android 12+).
+            // ForegroundServiceStartNotAllowedException (background start, Android 12+
+            // without a battery-optimization exemption): Background windows take over.
             Log.w(TAG, "cannot start the download service now: $e")
             mode = null
             pending = true
+            failedAt = SystemClock.elapsedRealtime()
         }
+        Background.changed(ctx)
     }
 
     private fun scheduleJob(ctx: Context): Boolean {
@@ -107,6 +140,7 @@ object DownloadWork {
     private fun stop(ctx: Context) {
         Log.i(TAG, "downloads idle: stopping background work ($mode)")
         mode = null
+        Background.changed(ctx)
         if (Build.VERSION.SDK_INT >= 34) {
             DownloadJobService.finish()
             ctx.getSystemService(JobScheduler::class.java).cancel(JOB_ID)
@@ -121,11 +155,12 @@ object DownloadWork {
 
     /** The job/service was stopped by the system (timeout, quota, user). */
     @Synchronized
-    fun onStoppedBySystem(why: String) {
+    fun onStoppedBySystem(ctx: Context, why: String) {
         Log.w(TAG, "background download work stopped by the system: $why")
         mode = null
         pending = last.active
         releaseLocks()
+        Background.changed(ctx)
     }
 
     @Synchronized

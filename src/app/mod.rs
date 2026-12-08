@@ -105,6 +105,43 @@ pub fn network_changed(app: &Arc<App>, net: download::network::NetworkState) {
     }
 }
 
+/// The platform allows or forbids running transfers now (Android: background windows).
+/// Forbidding checkpoints running transfers first (bounded by `timeout`).
+pub async fn set_downloads_allowed(app: &Arc<App>, allowed: bool, timeout: std::time::Duration) {
+    let changed = if allowed {
+        app.downloads.set_held(false)
+    } else {
+        let was = app.downloads.is_held();
+        app.downloads.hold_and_checkpoint(timeout).await;
+        !was
+    };
+    if changed {
+        let net = app.downloads.network();
+        app.emit(AppEvent::NetworkChanged {
+            connected: net.connected,
+            metered: net.metered,
+            blocked: app.downloads.blocked_reason(app).map(str::to_string),
+        });
+    }
+}
+
+/// Run one sync pass now (pull watch state, push pending changes, apply rules → enqueue) and
+/// wait for it to finish (bounded). Returns whether it succeeded; None on timeout.
+pub async fn sync_now(app: &Arc<App>, timeout: std::time::Duration) -> Option<bool> {
+    let mut rx = app.events.subscribe();
+    app.sync.trigger();
+    let wait = async {
+        loop {
+            match rx.recv().await {
+                Ok(AppEvent::SyncFinished { ok, .. }) => return Some(ok),
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    };
+    tokio::time::timeout(timeout, wait).await.ok().flatten()
+}
+
 /// Start all background services. Called once from main inside the tokio runtime.
 pub fn start_services(app: &Arc<App>) {
     download::DownloadManager::start(app.clone());

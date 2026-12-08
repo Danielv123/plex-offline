@@ -51,6 +51,30 @@ object NativeBridge {
      */
     @JvmStatic external fun nativeStartHeadless(ctx: Context, dataDir: String, cacheDir: String, externalFilesDir: String): Boolean
 
+    /** JSON {wifi_only, background_sync_hours, background_charging_only}; "" before start. */
+    @JvmStatic external fun nativeBackgroundConfig(): String
+
+    /** Background policy (see Background). false blocks until transfers checkpointed. */
+    @JvmStatic external fun nativeSetDownloadsAllowed(allowed: Boolean)
+
+    /** Run a sync pass and wait: 1 ok, 0 failed, -1 timeout. Blocks. */
+    @JvmStatic external fun nativeSyncNow(timeoutMs: Long): Int
+
+    fun setDownloadsAllowed(allowed: Boolean) {
+        try {
+            nativeSetDownloadsAllowed(allowed)
+        } catch (e: Throwable) {
+            Log.w(TAG, "setDownloadsAllowed: $e")
+        }
+    }
+
+    fun syncNow(timeoutMs: Long): Int = try {
+        nativeSyncNow(timeoutMs)
+    } catch (e: Throwable) {
+        Log.w(TAG, "syncNow: $e")
+        -1
+    }
+
     /** Make sure the core runs in this process (starting it headless if needed). */
     fun ensureCore(ctx: Context): Boolean {
         if (coreRunning()) return true
@@ -95,7 +119,29 @@ object NativeBridge {
         appContext = app
         Notifications.createChannels(app)
         NetworkMonitor.start(app)
+        Background.onCoreStarted(app)
         Log.i(TAG, "native bridge ready")
+    }
+
+    /** Settings that shape background jobs changed (JSON as nativeBackgroundConfig). */
+    @JvmStatic
+    fun onBackgroundConfig(json: String) {
+        val ctx = appContext ?: return
+        Background.storeConfig(ctx, json)
+    }
+
+    /** JSON of Rust `app::platform::PowerStatus`. */
+    @JvmStatic
+    fun powerStatus(): String? {
+        val ctx = appContext ?: return null
+        return Background.powerStatus(ctx)
+    }
+
+    /** Open the battery-optimization page. null = ok, else an error message. */
+    @JvmStatic
+    fun openBatterySettings(): String? {
+        val ctx = appContext ?: return "not initialised"
+        return Background.openBatterySettings(ctx)
     }
 
     /** Event notification (download finished/failed, subtitles ready). */
