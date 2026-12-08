@@ -218,9 +218,10 @@ object DownloadWork {
     /** The job/service (`which`) was stopped by the system (timeout, quota, user, failure). */
     @Synchronized
     fun onStoppedBySystem(ctx: Context, which: String, why: String) {
-        Log.w(TAG, "background download work ($which) stopped: $why")
-        // A service stopping after the job took over (or vice versa) changes nothing.
+        // A service stopping after the job took over (or vice versa), or after we stopped it
+        // ourselves, changes nothing.
         if (mode != which) return
+        Log.w(TAG, "background download work ($which) stopped: $why")
         setMode(null)
         pending = last.active
         releaseLocks()

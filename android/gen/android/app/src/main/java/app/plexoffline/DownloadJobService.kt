@@ -59,6 +59,8 @@ class DownloadJobService : JobService() {
     override fun onStopJob(params: JobParameters): Boolean {
         current = null
         val reason = if (Build.VERSION.SDK_INT >= 31) params.stopReason else -1
+        // Our own cancel (DownloadWork.stop) is not a system stop.
+        if (reason == JobParameters.STOP_REASON_CANCELLED_BY_APP) return false
         DownloadWork.onStoppedBySystem(applicationContext, "job", "job stopped (reason $reason)")
         // Reschedule unless the user stopped it (Task Manager) or nothing is left.
         return DownloadWork.last.active && !DownloadWork.last.dormant && reason != JobParameters.STOP_REASON_USER

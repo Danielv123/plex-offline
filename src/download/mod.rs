@@ -367,6 +367,10 @@ fn emit_state_id(app: &App, id: i64) {
 }
 
 /// Conditional state transition (avoids races between the scheduler, transfers and the UI).
+///
+/// A download with an unpersisted state (see `Db::set_download_override`) is in that state:
+/// the transition applies if it is in `from`, and then also overwrites the stale row. A
+/// successful write makes the row authoritative again.
 fn set_state_if(
     app: &App,
     id: i64,
@@ -374,6 +378,14 @@ fn set_state_if(
     to: DownloadState,
     error: Option<&str>,
 ) -> bool {
+    let mut from = from.to_vec();
+    if let Some((state, _)) = app.db.download_override(id) {
+        if !from.contains(&state) {
+            return false;
+        }
+        // The row still says what it said when the write failed (any state).
+        from = DownloadState::ALL.to_vec();
+    }
     let from_list = from
         .iter()
         .map(|s| format!("'{}'", s.as_str()))
@@ -388,10 +400,25 @@ fn set_state_if(
         .db
         .with(|c| c.execute(&sql, params![id, to.as_str(), error, now_ms()]))
     {
-        Ok(n) => n > 0,
+        Ok(n) => {
+            if n > 0 {
+                app.db.clear_download_override(id);
+            }
+            n > 0
+        }
         Err(e) => {
             tracing::warn!("download {id}: state update failed: {e:#}");
             false
+        }
+    }
+}
+
+/// Write unpersisted states (see `Db::set_download_override`) once the database accepts
+/// writes again (space was freed).
+fn persist_overrides(app: &App) {
+    for (id, (state, error)) in app.db.download_overrides() {
+        if set_state_if(app, id, &[state], state, error.as_deref()) {
+            tracing::info!("download {id}: {} state saved", state.as_str());
         }
     }
 }
@@ -1257,8 +1284,10 @@ fn retry_failed(app: &Arc<App>) {
     }
 }
 
-/// Auto-resume downloads paused for low disk space once space is available again.
+/// Auto-resume downloads paused for low disk space once space is available again (also those
+/// whose pause could not be written: the database was on the full disk).
 async fn resume_low_space(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) {
+    persist_overrides(app);
     let Ok(all) = app.db.downloads() else { return };
     if !all.iter().any(|d| {
         d.state == DownloadState::Paused
@@ -1618,13 +1647,30 @@ fn handle_outcome(
         Outcome::LowSpace(msg) => {
             let text = format!("{LOW_SPACE_PREFIX}{msg}");
             tracing::warn!("download {id}: {text}");
-            if set_state_if(
+            let mut paused = set_state_if(
                 app,
                 id,
                 &[DownloadState::Downloading],
                 DownloadState::Paused,
                 Some(&text),
-            ) {
+            );
+            if !paused
+                && app
+                    .db
+                    .download(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|d| d.state == DownloadState::Downloading)
+            {
+                // The disk is completely full and the database lives on it: the pause can't be
+                // written. Keep it in memory (all readers see it; the auto-resume checks it and
+                // writes it once space is back) instead of leaving a stuck "downloading" row.
+                tracing::warn!("download {id}: low-space pause kept in memory until it can be saved");
+                app.db
+                    .set_download_override(id, DownloadState::Paused, Some(text.clone()));
+                paused = true;
+            }
+            if paused {
                 emit_state_id(app, id);
                 if lock(&inner.low_space).paused(id, Instant::now()) {
                     app.notice(

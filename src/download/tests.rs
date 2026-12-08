@@ -2756,6 +2756,66 @@ async fn download_low_space_single_criterion_no_flapping() {
     env.app.shutdown.cancel();
 }
 
+/// Disk completely full: the database (same partition) can't save the low-space pause either.
+/// The pause must still take effect (no stuck "downloading" row at 0 B/s), show its notice, be
+/// saved once the database accepts writes, and resume when space is freed.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_full_disk_pause_survives_failed_db_write() {
+    let env = Env::new(1, 2048).await;
+    let mut s = env.app.db.settings().unwrap();
+    s.min_free_space_mb = 100;
+    env.app.db.save_settings(&s).unwrap();
+    transfer::set_test_free_space(env.dir.path(), Some(10_000 * MIB));
+    let (it, _) = env.add_episode("srv", "502", "Full", 1, 1, 16 * MIB as usize);
+    let mut events = env.app.events.subscribe();
+    DownloadManager::start(env.app.clone());
+    let id = env
+        .app
+        .downloads
+        .enqueue(&env.app, &it.item_ref(), None)
+        .await
+        .unwrap();
+    env.wait_for("transferring", 10, |a| {
+        a.downloads.live_progress(id).is_some_and(|(r, _)| r > 0)
+    })
+    .await;
+    let raw_state = |a: &App| -> String {
+        a.db.with(|c| c.query_row("SELECT state FROM downloads WHERE id=?1", [id], |r| r.get(0)))
+            .unwrap()
+    };
+    let low_space = |a: &App| {
+        let d = a.db.download(id).unwrap().unwrap();
+        d.state == DownloadState::Paused
+            && d.error.as_deref().unwrap_or("").starts_with(LOW_SPACE_PREFIX)
+    };
+
+    // No space left, and every database write fails ("database or disk is full").
+    env.app.db.with(|c| c.execute_batch("PRAGMA query_only=ON")).unwrap();
+    transfer::set_test_free_space(env.dir.path(), Some(0));
+    env.wait_for("low-space pause (in memory)", 10, low_space).await;
+    assert_eq!(raw_state(&env.app), "downloading", "the row could not be written");
+    assert!(env.app.downloads.live_progress(id).is_none(), "transfer stopped");
+    let mut notices = 0;
+    while let Ok(ev) = events.try_recv() {
+        if let AppEvent::Notice { message, .. } = ev {
+            if message.starts_with("Downloads paused") {
+                notices += 1;
+            }
+        }
+    }
+    assert_eq!(notices, 1, "the low-space notice is shown even though the pause wasn't saved");
+
+    // The database accepts writes again (some space freed, not enough to resume): saved.
+    env.app.db.with(|c| c.execute_batch("PRAGMA query_only=OFF")).unwrap();
+    env.wait_for("pause saved", 10, |a| raw_state(a) == "paused").await;
+    assert!(low_space(&env.app));
+
+    // Enough space: resumes from its resume point and completes.
+    transfer::set_test_free_space(env.dir.path(), Some(10_000 * MIB));
+    env.wait_for("auto-resume and finish", 30, |a| all_completed(a, &[id])).await;
+    env.app.shutdown.cancel();
+}
+
 #[test]
 fn download_low_space_gate_backs_off_quick_repauses() {
     let mut g = LowSpaceGate::default();

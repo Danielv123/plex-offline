@@ -125,6 +125,14 @@ pub enum DownloadState {
 }
 
 impl DownloadState {
+    pub const ALL: [DownloadState; 5] = [
+        DownloadState::Queued,
+        DownloadState::Downloading,
+        DownloadState::Paused,
+        DownloadState::Completed,
+        DownloadState::Failed,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             DownloadState::Queued => "queued",

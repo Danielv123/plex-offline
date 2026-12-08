@@ -3,12 +3,19 @@
 use crate::model::*;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// A download state that could not be written (see [`Db::set_download_override`]).
+type StateOverride = (DownloadState, Option<String>);
 
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// Download states that are true but not yet persisted (the disk, database included, was
+    /// full). Every download read applies them, so all readers see the real state.
+    overrides: Arc<Mutex<HashMap<i64, StateOverride>>>,
 }
 
 const SCHEMA_VERSION: i64 = 1;
@@ -146,7 +153,42 @@ impl Db {
         )?;
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
+            overrides: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    // ---------- download state overrides ----------
+
+    /// Record download `id`'s real state when writing it failed (disk full: the database is on
+    /// the same partition). Download reads report it until [`clear_download_override`] (after
+    /// a successful state write).
+    ///
+    /// [`clear_download_override`]: Db::clear_download_override
+    pub fn set_download_override(&self, id: i64, state: DownloadState, error: Option<String>) {
+        self.lock_overrides().insert(id, (state, error));
+    }
+    pub fn download_override(&self, id: i64) -> Option<StateOverride> {
+        self.lock_overrides().get(&id).cloned()
+    }
+    pub fn clear_download_override(&self, id: i64) {
+        self.lock_overrides().remove(&id);
+    }
+    /// Ids with an unpersisted state.
+    pub fn download_overrides(&self) -> Vec<(i64, StateOverride)> {
+        self.lock_overrides()
+            .iter()
+            .map(|(id, o)| (*id, o.clone()))
+            .collect()
+    }
+    fn lock_overrides(&self) -> std::sync::MutexGuard<'_, HashMap<i64, StateOverride>> {
+        self.overrides.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn apply_override(&self, mut d: Download) -> Download {
+        if let Some((state, error)) = self.lock_overrides().get(&d.id) {
+            d.state = *state;
+            d.error = error.clone();
+        }
+        d
     }
 
     /// Run a closure with the connection. Keep closures short.
@@ -422,6 +464,7 @@ impl Db {
             )
             .optional()
         })
+        .map(|d| d.map(|d| self.apply_override(d)))
     }
     pub fn download_for(&self, r: &ItemRef) -> Result<Option<Download>> {
         self.with(|c| {
@@ -435,17 +478,19 @@ impl Db {
             )
             .optional()
         })
+        .map(|d| d.map(|d| self.apply_override(d)))
     }
     /// All downloads ordered by priority then creation.
     pub fn downloads(&self) -> Result<Vec<Download>> {
-        self.with(|c| {
+        let rows: Vec<Download> = self.with(|c| {
             let mut st = c.prepare(&format!(
                 "SELECT {} FROM downloads ORDER BY priority, created_at, id",
                 Self::DL_COLS
             ))?;
             let rows = st.query_map([], Self::row_dl)?;
             rows.collect()
-        })
+        })?;
+        Ok(rows.into_iter().map(|d| self.apply_override(d)).collect())
     }
     /// Next queued downloads in priority order (excluding the given ids).
     pub fn next_queued(&self, limit: usize) -> Result<Vec<Download>> {
