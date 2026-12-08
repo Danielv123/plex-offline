@@ -105,6 +105,8 @@ dependencies {
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
     implementation("androidx.media3:media3-datasource:$media3Version")
+    // Streams go through OkHttp so the Plex token can be dropped on cross-host redirects.
+    implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     if (ffmpegAudio) {
         implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
     }

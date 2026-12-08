@@ -36,6 +36,13 @@ object PlayerBridge {
     /** A request waiting for its activity to start (main thread only). */
     private var pending: PlayRequest? = null
     private var pendingTimeout: Runnable? = null
+    /**
+     * Sessions whose player was closed (Back, PiP dismissed, stop, ...), newest last (main
+     * thread only). The core may still be looking up the next episode of such a session when
+     * the user closes the "Up next" screen; its autoplay must not reopen the player.
+     */
+    private val closedSessions = ArrayDeque<Long>()
+    private const val CLOSED_SESSIONS_KEPT = 32
 
     fun unavailableReason(): String? = null
 
@@ -68,7 +75,20 @@ object PlayerBridge {
         return null
     }
 
+    /** The player of [sessionId] was closed (main thread). */
+    fun sessionClosed(sessionId: Long) {
+        if (closedSessions.contains(sessionId)) return
+        closedSessions.addLast(sessionId)
+        while (closedSessions.size > CLOSED_SESSIONS_KEPT) closedSessions.removeFirst()
+    }
+
     private fun deliver(ctx: Context, req: PlayRequest) {
+        if (closedSessions.contains(req.sessionId)) {
+            // Autoplay for a session the user already closed: don't reopen; end it at once.
+            Log.i(TAG, "player: session ${req.sessionId} was closed; not playing the next item")
+            sendEnded(req.sessionId, -1, 0, "stopped", null)
+            return
+        }
         val a = activity
         if (a != null && !a.isFinishing && !a.isDestroyed) {
             // Same session = the next episode (stay as we are, e.g. in PiP); another session

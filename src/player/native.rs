@@ -238,6 +238,10 @@ pub struct NativeSession {
     st: Mutex<State>,
     status: Mutex<PlayerStatus>,
     done: (Mutex<bool>, Condvar),
+    /// Set by [`Self::stop`]. Autoplay checks it, under this lock, right before it starts the
+    /// next episode: a stop that lands while the next one is being looked up (after the
+    /// player already sent `ended`) must not open a new item nobody tracks any more.
+    cancelled: Mutex<bool>,
 }
 
 impl NativeSession {
@@ -268,6 +272,7 @@ impl NativeSession {
             st: Mutex::new(State::new(req)),
             status: Mutex::new(status),
             done: (Mutex::new(false), Condvar::new()),
+            cancelled: Mutex::new(false),
         });
         backend.play(&native)?;
         s.emit();
@@ -285,6 +290,7 @@ impl NativeSession {
     /// Stop and wait (bounded) for the player's final `Ended`. If it never comes, the last
     /// known position is reported here so it isn't lost.
     pub fn stop(&self, timeout: Duration) {
+        *self.cancelled.lock().unwrap() = true;
         self.backend.stop(self.id);
         if !self.wait(timeout) {
             tracing::warn!("player: native session {} did not confirm stop", self.id);
@@ -451,6 +457,13 @@ impl NativeSession {
             next.osd = Some(format!("Next: {}", logic::short_episode_name(&next.item)));
         }
         let native = to_native(&next, self.id, &self.audio_languages);
+        // Held until the session points at the next item, so a concurrent stop() either
+        // comes first (no autoplay) or stops the new item.
+        let cancelled = self.cancelled.lock().unwrap();
+        if *cancelled {
+            tracing::info!("player: stopped during the next-episode lookup; no autoplay");
+            return false;
+        }
         if let Err(e) = self.backend.play(&native) {
             self.rep.notice("error", format!("Autoplay failed: {e:#}"));
             return false;
@@ -466,6 +479,7 @@ impl NativeSession {
             s.paused = false;
         }
         *self.st.lock().unwrap() = State::new(next);
+        drop(cancelled);
         self.emit();
         true
     }

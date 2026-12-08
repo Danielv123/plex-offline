@@ -42,7 +42,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
@@ -183,7 +183,10 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
-        if (cur != null) endWith("stopped")
+        cur?.let {
+            endWith("stopped")
+            PlayerBridge.sessionClosed(it.sessionId)
+        }
         PlayerBridge.detach(this)
         mediaSession?.release()
         mediaSession = null
@@ -193,6 +196,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun close() {
+        cur?.let { PlayerBridge.sessionClosed(it.sessionId) }
         ui.removeCallbacks(closeLater)
         if (!isFinishing) {
             if (isInPip()) finishAndRemoveTask() else finish()
@@ -293,11 +297,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun mediaSource(req: PlayRequest): MediaSource {
-        val http = DefaultHttpDataSource.Factory()
+        val http = OkHttpDataSource.Factory(PlayerHttp.client)
             .setUserAgent("PlexOffline-Android")
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
             .setDefaultRequestProperties(req.headers)
         val retries = if (req.isStream) STREAM_RETRIES else 3
         val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))

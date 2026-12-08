@@ -76,6 +76,8 @@ struct Recorder {
     states: AtomicU64,
     prefetches: AtomicU64,
     shutdown: AtomicBool,
+    /// How long `next()` takes (a slow network lookup).
+    next_delay_ms: AtomicU64,
 }
 
 impl Recorder {
@@ -106,6 +108,7 @@ impl Reporter for Recorder {
         self.calls.lock().unwrap().push(Call::Notice(msg));
     }
     fn next(&self, _finished: &PlayRequest) -> Option<PlayRequest> {
+        std::thread::sleep(Duration::from_millis(self.next_delay_ms.load(Ordering::SeqCst)));
         self.next.lock().unwrap().pop()
     }
     fn prefetch(&self, _current: &PlayRequest) {
@@ -1070,6 +1073,38 @@ fn native_session_eof_counts_as_watched_and_autoplays() {
     assert!(matches!(&calls[2], Call::Notice(m) if m.contains("ended early")));
     assert_eq!(calls[3], Call::Finished);
     assert_eq!(np.closed.load(Ordering::SeqCst), 1, "session over: player may close");
+}
+
+/// The player sent `ended` (eof) and the core is looking up the next episode when the user
+/// stops (Back on "Up next", or Player::stop giving up after its timeout): no autoplay.
+#[test]
+fn native_session_stop_during_next_lookup_cancels_autoplay() {
+    let (np, rec, s) = native_session(req(item("e1", "/m/e1.mkv", 100_000, 1)));
+    rec.next.lock().unwrap().push(req(item("e2", "/m/e2.mkv", 90_000, 2)));
+    rec.next_delay_ms.store(400, Ordering::SeqCst);
+    s.on_event(Ev::Progress { position_ms: 50_000, duration_ms: 100_000, paused: false });
+    let worker = {
+        let s = s.clone();
+        std::thread::spawn(move || {
+            s.on_event(Ev::Ended {
+                position_ms: 100_000,
+                duration_ms: 100_000,
+                reason: NativeEndReason::Eof,
+                error: None,
+            })
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    // The fake never confirms: stop() times out while the lookup is still running.
+    s.stop(Duration::from_millis(50));
+    worker.join().unwrap();
+    assert_eq!(np.played.lock().unwrap().len(), 1, "the next episode must not start");
+    assert!(s.is_done());
+    assert_eq!(np.closed.load(Ordering::SeqCst), 1, "player told to close");
+    assert_eq!(
+        rec.calls(),
+        vec![Call::Stopped("e1".into(), 100_000, 100_000), Call::Finished]
+    );
 }
 
 #[test]

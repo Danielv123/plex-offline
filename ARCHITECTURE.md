@@ -109,7 +109,10 @@ next episode is looked up), and never synchronously from inside `play`.
 reached the real end (logic::reached_real_end) reports the full duration (= watched) and autoplays
 the next episode (prefetched ~60 s before the end) in the same session; an early `eof`/`error`
 keeps the position and warns. Stream reconnects are the platform player's job (ExoPlayer retries).
-If `stop` gets no `ended` within 5 s, the last known position is reported anyway.
+If `stop` gets no `ended` within 5 s, the last known position is reported anyway. `stop` also
+cancels the session's autoplay: the check sits under a lock right before the next `play`, so a
+stop during the next-episode lookup (the player already sent its `eof`) never opens an item the
+core no longer tracks.
 When the session is over (stopped, error, or an `eof` with nothing to autoplay) `closed` is called
 so the platform can close its player UI; between autoplayed episodes it is not.
 
@@ -122,9 +125,12 @@ PlayerView, `media3Version` in `app/build.gradle.kts`):
   single-thread executor → `NativeBridge.nativeOnPlayerEvent` → the Rust `player-events` worker.
   After `stop`/`close`/`eof` the activity closes ~1 s later unless a new request arrives (so
   "play another item" while open reuses it); after an `eof` it waits up to 30 s for the next one.
-- Local files via `file://`; streams via `DefaultHttpDataSource` with the request headers
+  `PlayerBridge` remembers sessions whose player was closed (Back on "Up next", PiP dismissed):
+  a later autoplay `play` for one is dropped and answered with `ended stopped`.
+- Local files via `file://`; streams via Media3's OkHttp data source with the request headers
   (the token is never logged; `PlayRequest.toString` omits headers), 12 load retries with
-  backoff. Cleartext HTTP is allowed by the network security config because LAN Plex servers are
+  backoff. Redirects are followed, but a hop to another host or from https to http goes without
+  `X-Plex-Token` (`PlayerHttp`, a network interceptor). Cleartext HTTP is allowed by the network security config because LAN Plex servers are
   often plain http (the WebView can still only navigate to the local UI).
 - Tracks: preferred audio/subtitle languages from the request; the core's `selected` sidecar is
   forced with a track-selection override once tracks are known; otherwise ExoPlayer's rules
