@@ -20,6 +20,7 @@ import app.tauri.plugin.Plugin
 @TauriPlugin
 class PlexOfflinePlugin(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
+        WebShell.attach(webView)
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {

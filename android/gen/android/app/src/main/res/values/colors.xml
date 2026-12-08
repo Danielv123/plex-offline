@@ -7,4 +7,6 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <!-- Matches the bg colour of the web UI (assets/ui/app.css): no white flash at start. -->
+    <color name="app_background">#FF0E1014</color>
 </resources>
