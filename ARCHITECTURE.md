@@ -251,6 +251,44 @@ PlayerView, `media3Version` in `app/build.gradle.kts`):
   run in background" prompt (or the app's settings page when restricted/exempt).
 - Back button: the webview history (hash routes) via Wry's back handler.
 
+## Play while downloading (`download/live.rs`, `download/segmented.rs`, `web/media.rs`)
+The player reads a file that is still downloading through a local range server; the download
+itself stays the only fetch from Plex (every byte once).
+- **`LiveFile`** (one per item, `DownloadManager::live_file`): total size, the `.part` path (then
+  the final path once renamed), the written ranges (`Ranges`; includes written-but-not-yet-fsynced
+  bytes, reported by the transfer's flush via `wrote`), the open readers and their positions, the
+  play focus and a seek counter. Built from durable state after a restart (`bytes_done` prefix +
+  `download.ranges.*`), or from the completed file. Readers block on holes (never serve zeros from
+  a sparse file), re-check after reading (version/epoch, so a restart or a changed server file ends
+  them with an error), and follow the rename on completion.
+- **Range server**: `GET/HEAD /media/{token}/{name}` with full `Range` support and the full
+  `Content-Length`. Headers go out at once; the body waits for missing bytes (no timeout while the
+  download moves). The token (128 bits, constant-time compare, `MediaTokens`) is issued per player
+  session for one item and revoked when the session ends; the route skips the session cookie
+  (players can't send it) but keeps the Host/Origin checks, GET/HEAD only, and rejects cross-site
+  `Sec-Fetch-Site`. Bound to 127.0.0.1 like the rest.
+- **Engine order** (`segmented.rs`, used for a watched file or a sparse partial): just ahead of the
+  newest reader (playback-sized segments) → head (4 MiB) and tail (1% of the file, 1–16 MiB: MKV
+  Cues / MP4 moov) → onward from the reader → the first remaining gap. A new seek preempts
+  in-flight segments far from the target (what they already received is kept). Writing beyond
+  the contiguous prefix first records `download.sparse.*` durably, so a restart never trusts a
+  hole as data.
+- **Scheduler**: a watched item (`watch(app, r, session, on)`, by the player while it plays)
+  runs first and alone: other transfers are preempted, the same-show and concurrency limits and
+  the yield-to-browsing pause don't apply, and a user-paused/failed/backed-off download is resumed.
+  Wi-Fi-only still holds unless the user said yes to "download the rest over mobile data"
+  (remembered per item for the run). Watched-file cleanup and `remove_unfinished` skip an item in use.
+- **Readiness** (`live::estimate`): average bitrate (size / duration) vs. measured speed (×0.85):
+  the wait before starting so no byte is needed before it arrives (the tail and, when resuming,
+  the head count as start-up); "ready" when that is at most a few seconds.
+- **Player**: `Source::Partial` (mpv: `network-timeout=0`, cache on, reconnect); `paused-for-cache`
+  sets `PlayerStatus.buffering`; `osd-msg1` shows the download line (buffering, paused, little
+  buffered, or why the download is stuck). `PlaybackInfo` feeds that line, `/api/player`
+  (`download`) and the Android buffer bar; "ready ahead" counts from where the player reads, not
+  only from the playhead's bitrate estimate. Android plays the same URL through Media3 with an
+  OkHttp source without a read timeout. A changed server file stops playback with a message
+  (`Player::source_changed`) and the download restarts.
+
 ## Contracts
 - Services are fields of `App`; each has `start(app: Arc<App>)` spawning its loops; public methods
   take `&Arc<App>` when they need other services.

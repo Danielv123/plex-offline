@@ -23,6 +23,11 @@ It's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothin
   - Changes made on other Plex apps are pulled in.
   - Conflicts are settled by whichever change is newer.
 - **Built-in player (mpv).** Hardware decoding, all subtitle formats, your preferred audio and subtitle languages, resume where you left off, and auto-play of the next episode. It can also stream anything that isn't downloaded.
+- **Play while downloading.** Queued and downloading items have a Play button. Each byte is still fetched only once, and the file is saved for offline use as usual.
+  - The button says how soon it plays smoothly ("Ready to play smoothly in ~3 min"), from the measured speed and the file's bitrate. You can start right away; if playback catches up with the download, the player waits for data and never fails.
+  - While you watch, that download goes first: it fetches just ahead of where you are, then onward from there, then the rest. Seeking moves it to the new position. Pausing builds up buffer, because the download keeps going at full speed.
+  - The player and the now-playing bar show how much is buffered ahead, and why the download is stuck (low disk space, waiting for Wi-Fi). On mobile data with "Wi-Fi only" on, the app asks once whether to download the rest over mobile data while you watch (default no).
+  - It works the same after a restart, on Windows and on Android. Watched-file cleanup waits until you stop playing. If the file changes on the server, playback stops with a message and the download starts over.
 - **Safe with your files and your server.** The app never overwrites a file it didn't create. It never deletes another item's file. It never attaches a wrong subtitle to your Plex server. It tracks any change it makes on the server and undoes it, retrying until the undo is confirmed.
 - **Works offline and on flaky links.** If the media drive (a NAS or USB disk) isn't connected yet at startup, the app waits for it instead of treating your files as deleted. Temporary server errors are retried with backoff. While you browse the UI, downloads briefly give it some bandwidth.
 - **Tray app with a web UI.** You can:
