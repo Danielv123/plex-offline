@@ -9,21 +9,35 @@
 //! its durable byte. On a graceful stop (pause, preempt, shutdown) workers write out what they
 //! hold and a final fsync + checkpoint records it, so nothing received is thrown away.
 //!
-//! Out-of-order writes never go further than `connections * segment_size` past the
+//! Normally out-of-order writes never go further than `connections * segment_size` past the
 //! contiguous written prefix, so `.part length - TransferConfig::resume_window()` stays a
 //! valid resume offset (what the single stream and the no-ranges fallback rely on).
 //!
-//! Segment size adapts to the measured per-connection speed (~`SEGMENT_TARGET` per segment),
-//! validators are checked on every response, and a 200 answer to a Range request makes the
-//! transfer fall back to the single stream.
+//! **Playback order** (the item is being played, see `live`): segments are picked where the
+//! player needs them: next to the player's read position (the newest reader waiting for
+//! bytes, else the newest reader), then the file's head and tail (container indexes), then
+//! sequentially from the playhead, then the remaining gaps. A jump of the player to a missing
+//! region moves the connections there at once (in-flight segments elsewhere are cut short;
+//! what they received is kept). Such writes go anywhere in the file, so before the first one
+//! the job is marked sparse (`Observer::mark_sparse`, durable): from then on a resume trusts
+//! only the recorded durable ranges, never the `.part` length.
+//!
+//! Every write is published to the live file (`LiveFile::wrote`) for the range server.
+//!
+//! Segment size adapts to the measured per-connection speed (~`SEGMENT_TARGET` per segment;
+//! ~`PLAY_SEGMENT_TARGET` in playback order so bytes reach the playhead early), validators are
+//! checked on every response, and a 200 answer to a Range request makes the transfer fall
+//! back to the single stream.
 use super::limiter::RateLimiter;
+use super::live::{self, Engine, LiveFile};
+use super::ranges::Ranges;
 use super::transfer::*;
 use bytes::BytesMut;
 use futures::StreamExt;
 use reqwest::header::{CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -33,86 +47,12 @@ use tokio_util::sync::CancellationToken;
 pub(super) const WRITE_CHUNK: usize = 256 * 1024;
 /// Segment size is adapted so one segment takes about this long per connection.
 const SEGMENT_TARGET: Duration = Duration::from_secs(10);
+/// In playback order: short segments, so the bytes right at the playhead arrive early.
+const PLAY_SEGMENT_TARGET: Duration = Duration::from_secs(3);
+const PLAY_MAX_SEGMENT: u64 = 2 << 20;
 const MIN_SEGMENT: u64 = 256 * 1024;
 
 type Validators = (Option<String>, Option<String>);
-
-/// Disjoint, non-adjacent byte ranges `[a, b)`.
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(super) struct Ranges(BTreeMap<u64, u64>);
-
-impl Ranges {
-    pub(super) fn insert(&mut self, a: u64, b: u64) {
-        if a >= b {
-            return;
-        }
-        let (mut a, mut b) = (a, b);
-        let touching: Vec<(u64, u64)> = self
-            .0
-            .range(..=b)
-            .rev()
-            .take_while(|(_, e)| **e >= a)
-            .map(|(s, e)| (*s, *e))
-            .collect();
-        for (s, e) in touching {
-            self.0.remove(&s);
-            a = a.min(s);
-            b = b.max(e);
-        }
-        self.0.insert(a, b);
-    }
-
-    pub(super) fn remove(&mut self, a: u64, b: u64) {
-        if a >= b {
-            return;
-        }
-        let overlapping: Vec<(u64, u64)> = self
-            .0
-            .range(..b)
-            .rev()
-            .take_while(|(_, e)| **e > a)
-            .map(|(s, e)| (*s, *e))
-            .collect();
-        for (s, e) in overlapping {
-            self.0.remove(&s);
-            if s < a {
-                self.0.insert(s, a);
-            }
-            if e > b {
-                self.0.insert(b, e);
-            }
-        }
-    }
-
-    /// End of the range containing `from` (or ending exactly there), else `from`.
-    pub(super) fn contiguous_end(&self, from: u64) -> u64 {
-        match self.0.range(..=from).next_back() {
-            Some((_, e)) if *e >= from => *e,
-            _ => from,
-        }
-    }
-
-    pub(super) fn total(&self) -> u64 {
-        self.0.iter().map(|(a, b)| b - a).sum()
-    }
-
-    fn first(&self) -> Option<(u64, u64)> {
-        self.0.iter().next().map(|(a, b)| (*a, *b))
-    }
-
-    fn last_end(&self) -> u64 {
-        self.0.values().next_back().copied().unwrap_or(0)
-    }
-
-    /// The ranges ending above `from`, clipped to start at `from` or later.
-    pub(super) fn above(&self, from: u64) -> Vec<(u64, u64)> {
-        self.0
-            .iter()
-            .filter(|(_, b)| **b > from)
-            .map(|(a, b)| ((*a).max(from), *b))
-            .collect()
-    }
-}
 
 enum Fatal {
     Err(TransferError),
@@ -122,6 +62,15 @@ enum Fatal {
     Fallback(String),
 }
 
+/// A segment being fetched.
+struct InFlight {
+    end: u64,
+    /// Cut the fetch short (keeps what was received) to move the connection elsewhere.
+    preempt: CancellationToken,
+    /// Head/tail segments are never cut short.
+    pinned: bool,
+}
+
 struct State {
     /// Bytes not yet assigned to a worker.
     todo: Ranges,
@@ -129,6 +78,12 @@ struct State {
     written: Ranges,
     /// Current segment size (adapted to the speed).
     seg: u64,
+    /// Segment size in playback order.
+    play_seg: u64,
+    /// Segments being fetched, by start offset.
+    inflight: BTreeMap<u64, InFlight>,
+    /// Last `live::Plan::seek_seq` acted on.
+    seen_seek: u64,
     /// `written.total()` at the last checkpoint snapshot.
     synced_total: u64,
     fatal: Option<Fatal>,
@@ -160,6 +115,9 @@ struct Shared<'a> {
     synced: Notify,
     received: AtomicU64,
     stop: CancellationToken,
+    live: Option<Arc<LiveFile>>,
+    /// The job may hold writes far beyond the prefix (see `Observer::mark_sparse`).
+    sparse: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -279,6 +237,9 @@ pub(super) async fn run_segmented(
     let mut hint = job.durable_hint;
     let mut recorded = job.durable_ranges.clone();
     let mut restarts = 0u32;
+    let live = obs.live();
+    let _session = LiveSession(live.clone());
+    let mut sparse = job.sparse;
     loop {
         if cancel.is_cancelled() {
             return Err(TransferError::Cancelled);
@@ -287,9 +248,17 @@ pub(super) async fn run_segmented(
             return Err(TransferError::Retry("remote file keeps changing".into()));
         }
         let part_len = file_len(&job.part_path).await?;
-        let mut offset = resume_offset(part_len, hint.take(), cfg.resume_window());
+        let mut offset = if sparse {
+            // Writes may be anywhere: only the fsync'ed, recorded state is trusted.
+            hint.take().unwrap_or(0).min(part_len)
+        } else {
+            resume_offset(part_len, hint.take(), cfg.resume_window())
+        };
         if offset > total {
             obs.restarted("partial file larger than remote file");
+            if let Some(l) = &live {
+                l.restarted();
+            }
             offset = 0;
             recorded.clear();
         }
@@ -306,9 +275,14 @@ pub(super) async fn run_segmented(
                 truncate(&job.part_path, total).await?;
             }
             obs.checkpoint(total, total);
-            return finalize(job, total).await;
+            return finalize(job, total, obs).await;
         }
         check_space(&dir, cfg.min_free(), total - written.total().min(total)).await?;
+
+        if let Some(l) = &live {
+            // Before the file is cut to what is trusted.
+            l.begin(Engine::Segmented, total, &job.part_path, &written);
+        }
 
         // Anything past what we know is good (e.g. an unsynced tail) is cut off.
         let file = Arc::new(open_part(&job.part_path, written.last_end()).await?);
@@ -324,8 +298,8 @@ pub(super) async fn run_segmented(
         }
         let mut todo = Ranges::default();
         todo.insert(0, total);
-        for (a, b) in written.0.iter() {
-            todo.remove(*a, *b);
+        for (a, b) in written.iter() {
+            todo.remove(a, b);
         }
 
         let n = cfg.connections.clamp(1, MAX_CONNECTIONS);
@@ -348,6 +322,9 @@ pub(super) async fn run_segmented(
                 todo,
                 written,
                 seg: max_seg.min(1 << 20),
+                play_seg: MIN_SEGMENT * 2,
+                inflight: BTreeMap::new(),
+                seen_seek: live.as_ref().map(|l| l.plan().seek_seq).unwrap_or(0),
                 synced_total: have,
                 fatal: None,
                 validators: stored.clone(),
@@ -359,6 +336,8 @@ pub(super) async fn run_segmented(
             synced: Notify::new(),
             received: AtomicU64::new(0),
             stop: cancel.child_token(),
+            live: live.clone(),
+            sparse: AtomicBool::new(sparse),
         };
         let workers = futures::future::join_all((0..n).map(|_| worker(&shared)));
         let syncer = async {
@@ -367,17 +346,22 @@ pub(super) async fn run_segmented(
             r
         };
         // Workers write out what they hold before returning, even when stopped.
-        let (res, _) = tokio::join!(syncer, workers);
+        let (res, _, _) = tokio::join!(syncer, workers, planner(&shared));
         stored = lock(&shared.st).validators.clone();
+        sparse |= shared.sparse.load(Ordering::SeqCst);
         match res {
             Ok(()) => {
                 shared.checkpoint().await?;
                 drop(shared);
-                return finalize(job, total).await;
+                return finalize(job, total, obs).await;
             }
             Err(Fatal::Changed(v)) => {
                 drop(shared);
                 obs.restarted("remote file changed");
+                if let Some(l) = &live {
+                    // Readers fail before the file is emptied.
+                    l.restarted();
+                }
                 obs.validators(v.0.as_deref(), v.1.as_deref());
                 stored = v;
                 truncate(&job.part_path, 0).await?;
@@ -387,6 +371,9 @@ pub(super) async fn run_segmented(
                 tracing::info!("segmented download not possible ({reason}); using a single stream");
                 let prefix = shared.checkpoint().await?;
                 drop(shared);
+                if let Some(l) = &live {
+                    l.shrink_to(&Ranges::from_slice(&[(0, prefix)]));
+                }
                 // The single stream only understands a contiguous file.
                 truncate(&job.part_path, prefix).await?;
                 obs.checkpoint(prefix, total);
@@ -456,7 +443,13 @@ async fn sync_loop(sh: &Shared<'_>, dir: &Path) -> Result<(), Fatal> {
                 // ~SEGMENT_TARGET per segment per connection.
                 let per_conn = speed / sh.workers as f64;
                 let want = (per_conn * SEGMENT_TARGET.as_secs_f64()) as u64 & !0xFFFF;
-                lock(&sh.st).seg = want.clamp(MIN_SEGMENT.min(sh.max_seg), sh.max_seg);
+                let play = (per_conn * PLAY_SEGMENT_TARGET.as_secs_f64()) as u64 & !0xFFFF;
+                let mut st = lock(&sh.st);
+                st.seg = want.clamp(MIN_SEGMENT.min(sh.max_seg), sh.max_seg);
+                st.play_seg = play.clamp(MIN_SEGMENT, PLAY_MAX_SEGMENT);
+            }
+            if let Some(l) = &sh.live {
+                l.set_speed(speed as u64);
             }
             if let Some(m) = guard.check(recv, sh.limiter) {
                 return Err(Fatal::Err(TransferError::Slow(m)));
@@ -472,9 +465,119 @@ async fn sync_loop(sh: &Shared<'_>, dir: &Path) -> Result<(), Fatal> {
 }
 
 enum Pick {
-    Range(u64, u64),
+    Range { a: u64, b: u64, pinned: bool },
     Wait,
     Finished,
+    /// The pick would write far beyond the prefix: mark the job sparse first.
+    NeedSparse,
+}
+
+/// The region right after the playhead that is fetched in short segments.
+fn near_zone(sh: &Shared<'_>, st: &State) -> u64 {
+    st.play_seg * 2 * sh.workers as u64
+}
+
+/// If the player jumped to a missing region, cut short the segments fetched elsewhere so
+/// their connections move there. (Caller holds the state lock.)
+fn preempt_for_seek(sh: &Shared<'_>, st: &mut State, plan: &live::Plan) {
+    if plan.seek_seq == st.seen_seek {
+        return;
+    }
+    st.seen_seek = plan.seek_seq;
+    let Some(target) = plan.waiting.first().copied().or(plan.focus) else {
+        return;
+    };
+    if st.written.contains(target) {
+        return;
+    }
+    let covered = st
+        .inflight
+        .range(..=target)
+        .next_back()
+        .is_some_and(|(a, f)| *a <= target && target < f.end);
+    if covered {
+        return;
+    }
+    let zone = near_zone(sh, st);
+    let mut n = 0;
+    for (a, f) in st.inflight.iter() {
+        let near = *a >= target && *a < target + zone;
+        if !f.pinned && !near && !f.preempt.is_cancelled() {
+            f.preempt.cancel();
+            n += 1;
+        }
+    }
+    if n > 0 {
+        tracing::debug!("playback moved to byte {target}: {n} connection(s) follow");
+    }
+}
+
+/// Choose the next segment. (Caller holds the state lock.)
+fn pick(sh: &Shared<'_>, st: &mut State, plan: Option<&live::Plan>) -> Pick {
+    let Some((first_a, first_e)) = st.todo.first() else {
+        return Pick::Finished;
+    };
+    // Stay within the window past the contiguous prefix (see module docs) unless sparse.
+    let limit = st.written.contiguous_end(0) + sh.window;
+    let sparse = sh.sparse.load(Ordering::SeqCst);
+    let Some(plan) = plan.filter(|p| p.watched) else {
+        if first_a >= limit && !sparse {
+            return Pick::Wait;
+        }
+        let mut b = (first_a + st.seg).min(first_e);
+        if !sparse {
+            b = b.min(limit);
+        }
+        return Pick::Range { a: first_a, b, pinned: false };
+    };
+    preempt_for_seek(sh, st, plan);
+    let total = sh.total;
+    let focus = plan.waiting.first().copied().or(plan.focus).unwrap_or(0).min(total);
+    let zone = near_zone(sh, st);
+    let (play_seg, seg) = (st.play_seg, st.seg.max(st.play_seg));
+    let head = live::HEAD_BYTES.min(total);
+    let tail = total - live::tail_bytes(total);
+    let choice = if let Some((a, e)) = st.todo.first_from(focus).filter(|(a, _)| *a < focus + zone) {
+        // Right at the playhead: short segments, in order.
+        (a, (a + play_seg).min(e), false)
+    } else if let Some((a, e)) = st.todo.first_in(0, head) {
+        (a, (a + play_seg).min(e), true)
+    } else if let Some((a, e)) = st.todo.first_in(tail, total) {
+        (a, (a + play_seg).min(e), true)
+    } else if let Some((a, e)) = st.todo.first_from(focus) {
+        // Sequentially on from the playhead...
+        (a, (a + seg).min(e), false)
+    } else {
+        // ...then the gaps before it.
+        (first_a, (first_a + seg).min(first_e), false)
+    };
+    let (a, b, pinned) = choice;
+    if b > limit && !sparse {
+        return Pick::NeedSparse;
+    }
+    Pick::Range { a, b, pinned }
+}
+
+/// Watches the playback focus during a session: a seek cuts short segments elsewhere even
+/// while every connection is busy.
+async fn planner(sh: &Shared<'_>) {
+    let Some(l) = &sh.live else { return };
+    loop {
+        tokio::select! {
+            _ = sh.stop.cancelled() => return,
+            _ = l.focus_changed(Duration::from_millis(500)) => {}
+        }
+        let plan = l.plan();
+        if plan.watched {
+            let mut st = lock(&sh.st);
+            if st.todo.is_empty() && st.inflight.is_empty() {
+                return;
+            }
+            preempt_for_seek(sh, &mut st, &plan);
+        }
+        // Workers waiting for the window may now pick in playback order.
+        sh.wake_workers.notify_waiters();
+    }
 }
 
 async fn worker(sh: &Shared<'_>) {
@@ -483,43 +586,54 @@ async fn worker(sh: &Shared<'_>) {
         if sh.stop.is_cancelled() {
             return;
         }
+        let plan = sh.live.as_ref().map(|l| l.plan());
         let pick = {
             let mut st = lock(&sh.st);
             if st.fatal.is_some() {
                 return;
             }
-            match st.todo.first() {
-                None => Pick::Finished,
-                Some((a, e)) => {
-                    // Stay within the window past the contiguous prefix (see module docs).
-                    let limit = st.written.contiguous_end(0) + sh.window;
-                    if a >= limit {
-                        Pick::Wait
-                    } else {
-                        let b = (a + st.seg).min(e).min(limit);
-                        st.todo.remove(a, b);
-                        Pick::Range(a, b)
+            match pick(sh, &mut st, plan.as_ref()) {
+                Pick::Range { a, b, pinned } => {
+                    st.todo.remove(a, b);
+                    let preempt = CancellationToken::new();
+                    st.inflight.insert(
+                        a,
+                        InFlight {
+                            end: b,
+                            preempt: preempt.clone(),
+                            pinned,
+                        },
+                    );
+                    Some((a, b, preempt))
+                }
+                Pick::Finished => return,
+                Pick::Wait => None,
+                Pick::NeedSparse => {
+                    drop(st);
+                    if !sh.sparse.swap(true, Ordering::SeqCst) {
+                        tracing::info!("download: switching to playback order (sparse file)");
+                        sh.obs.mark_sparse();
                     }
+                    continue;
                 }
             }
         };
-        let (a, b) = match pick {
-            Pick::Finished => return,
-            Pick::Wait => {
-                tokio::select! {
-                    _ = sh.stop.cancelled() => return,
-                    _ = sh.wake_workers.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(30)) => {}
-                }
-                continue;
+        let Some((a, b, preempt)) = pick else {
+            tokio::select! {
+                _ = sh.stop.cancelled() => return,
+                _ = sh.wake_workers.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
             }
-            Pick::Range(a, b) => (a, b),
+            continue;
         };
-        match fetch(sh, a, b).await {
+        let res = fetch(sh, a, b, &preempt).await;
+        lock(&sh.st).inflight.remove(&a);
+        match res {
             Fetch::Ok => {
                 fails = 0;
                 lock(&sh.st).failures_without_progress = 0;
             }
+            Fetch::Preempted => {}
             Fetch::Stopped => return,
             Fetch::Fatal(f) => {
                 sh.set_fatal(f);
@@ -560,6 +674,8 @@ async fn worker(sh: &Shared<'_>) {
 
 enum Fetch {
     Ok,
+    /// Cut short to move to the playhead; received data was kept, the rest re-queued.
+    Preempted,
     Stopped,
     Fatal(Fatal),
     /// Transient failure; `got` bytes were written and the remainder re-queued.
@@ -596,6 +712,10 @@ async fn flush(sh: &Shared<'_>, pos: &mut u64, buf: &mut BytesMut) -> Result<(),
     let n = data.len() as u64;
     write_at(&sh.file, *pos, data).await.map_err(io_err)?;
     lock(&sh.st).written.insert(*pos, *pos + n);
+    if let Some(l) = &sh.live {
+        // In the file now: the range server may hand it out.
+        l.wrote(*pos, *pos + n);
+    }
     *pos += n;
     sh.wake.notify_one();
     sh.wake_workers.notify_waiters();
@@ -603,7 +723,7 @@ async fn flush(sh: &Shared<'_>, pos: &mut u64, buf: &mut BytesMut) -> Result<(),
 }
 
 /// Fetch `[a, b)`, writing it as it arrives.
-async fn fetch(sh: &Shared<'_>, a: u64, b: u64) -> Fetch {
+async fn fetch(sh: &Shared<'_>, a: u64, b: u64, preempt: &CancellationToken) -> Fetch {
     let mut req = sh.http.get(&sh.job.url);
     for (k, v) in &sh.job.headers {
         req = req.header(k.as_str(), v.as_str());
@@ -622,6 +742,10 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64) -> Fetch {
         _ = sh.stop.cancelled() => {
             sh.requeue(a, b);
             return Fetch::Stopped;
+        }
+        _ = preempt.cancelled() => {
+            sh.requeue(a, b);
+            return Fetch::Preempted;
         }
         r = tokio::time::timeout(sh.cfg.response_timeout, req.send()) => match r {
             Err(_) => return failed("server did not respond in time".into(), false),
@@ -706,6 +830,7 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64) -> Fetch {
     let mut pos = a;
     let mut buf = BytesMut::with_capacity(WRITE_CHUNK);
     let mut stopped = false;
+    let mut preempted = false;
     let mut stream = resp.bytes_stream();
     let err: Option<String> = loop {
         if pos + buf.len() as u64 >= end {
@@ -715,6 +840,10 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64) -> Fetch {
             biased;
             _ = sh.stop.cancelled() => {
                 stopped = true;
+                break None;
+            }
+            _ = preempt.cancelled() => {
+                preempted = true;
                 break None;
             }
             r = tokio::time::timeout(sh.cfg.read_timeout, stream.next()) => r,
@@ -761,6 +890,9 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64) -> Fetch {
     if stopped {
         return Fetch::Stopped;
     }
+    if preempted {
+        return Fetch::Preempted;
+    }
     match err {
         None if pos >= end => Fetch::Ok,
         Some(m) => Fetch::Failed {
@@ -785,32 +917,4 @@ fn unsatisfied_total(v: &str) -> Option<u64> {
         .trim()
         .parse()
         .ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn download_ranges_set_ops() {
-        let mut r = Ranges::default();
-        r.insert(10, 20);
-        r.insert(30, 40);
-        r.insert(20, 25); // adjacent merges
-        assert_eq!(r.above(0), vec![(10, 25), (30, 40)]);
-        r.insert(5, 35);
-        assert_eq!(r.above(0), vec![(5, 40)]);
-        r.remove(10, 15);
-        assert_eq!(r.above(0), vec![(5, 10), (15, 40)]);
-        assert_eq!(r.contiguous_end(5), 10);
-        assert_eq!(r.contiguous_end(10), 10);
-        assert_eq!(r.contiguous_end(12), 12);
-        assert_eq!(r.contiguous_end(0), 0);
-        assert_eq!(r.total(), 30);
-        assert_eq!(r.above(20), vec![(20, 40)]);
-        let mut z = Ranges::default();
-        z.insert(0, 0);
-        assert_eq!(z.total(), 0);
-        assert_eq!(z.contiguous_end(0), 0);
-    }
 }

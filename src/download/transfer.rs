@@ -144,6 +144,11 @@ pub struct TransferJob {
     /// (recorded via `Observer::checkpoint_ranges` for these validators and size). Only
     /// trusted below the `.part` length and at or above the resume offset.
     pub durable_ranges: Vec<(u64, u64)>,
+    /// A previous session wrote far beyond the contiguous prefix (playback-first order, see
+    /// `Observer::mark_sparse`): the `.part` length says nothing about what was written, so
+    /// resume trusts only `durable_hint` + `durable_ranges`. Such jobs always use the
+    /// segmented engine.
+    pub sparse: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +218,26 @@ pub trait Observer: Send + Sync {
     }
     /// The partial file was discarded and the transfer restarts from 0.
     fn restarted(&self, _reason: &str) {}
+    /// Live view of the file (play while downloading): the engine publishes every written
+    /// range there and takes playback hints from it.
+    fn live(&self) -> Option<std::sync::Arc<super::live::LiveFile>> {
+        None
+    }
+    /// The engine is about to write far beyond the contiguous prefix (playback-first order).
+    /// Persist that the `.part` length can't be trusted on resume (see `TransferJob::sparse`)
+    /// before returning: it must be durable before such data reaches the file.
+    fn mark_sparse(&self) {}
+}
+
+/// Marks the live file idle when a transfer session ends, whichever way it ends.
+pub(super) struct LiveSession(pub Option<std::sync::Arc<super::live::LiveFile>>);
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        if let Some(l) = &self.0 {
+            l.ended();
+        }
+    }
 }
 
 pub(super) fn io_err(e: std::io::Error) -> TransferError {
@@ -411,13 +436,19 @@ pub async fn run_transfer(
     cancel: &CancellationToken,
     obs: &dyn Observer,
 ) -> Result<u64, TransferError> {
-    // Recorded ranges (holes to fill) are only understood by the segmented engine.
-    if cfg.connections > 1 || !job.durable_ranges.is_empty() {
+    // Recorded ranges (holes to fill), sparse files and playback (which needs out-of-order
+    // fetching) are only understood by the segmented engine.
+    let playback = obs.live().is_some_and(|l| l.is_watched());
+    if cfg.connections > 1 || !job.durable_ranges.is_empty() || job.sparse || playback {
         if let Some(exp) = job.expected_size {
             let part_len = file_len(&job.part_path).await?;
             let offset = resume_offset(part_len, job.durable_hint, cfg.resume_window());
             let remaining = exp.saturating_sub(offset.min(exp));
-            if remaining >= 2 * cfg.segment_size.max(1) || !job.durable_ranges.is_empty() {
+            if remaining >= 2 * cfg.segment_size.max(1)
+                || !job.durable_ranges.is_empty()
+                || job.sparse
+                || playback
+            {
                 return super::segmented::run_segmented(http, job, cfg, limiter, cancel, obs).await;
             }
         }
@@ -514,6 +545,15 @@ pub(super) async fn run_single(
     let mut stored = (job.etag.clone(), job.last_modified.clone());
     let mut hint = job.durable_hint;
     let mut restarts = 0u32;
+    let live = obs.live();
+    let _session = LiveSession(live.clone());
+    // Whatever happens to the file below is announced to readers first.
+    let restart = |why: &str| {
+        obs.restarted(why);
+        if let Some(l) = &live {
+            l.restarted();
+        }
+    };
 
     loop {
         if cancel.is_cancelled() {
@@ -528,13 +568,13 @@ pub(super) async fn run_single(
         let mut offset = resume_offset(part_len, hint.take(), cfg.resume_window());
         if let Some(exp) = job.expected_size {
             if offset > exp {
-                obs.restarted("partial file larger than remote file");
+                restart("partial file larger than remote file");
                 offset = 0;
             } else if offset == exp && exp > 0 {
                 if part_len != exp {
                     truncate(&job.part_path, exp).await?;
                 }
-                return finalize(job, exp).await;
+                return finalize(job, exp, obs).await;
             }
         }
         check_space(
@@ -572,7 +612,7 @@ pub(super) async fn run_single(
                     }
                     _ => {
                         // Server answered a different range than asked: start over cleanly.
-                        obs.restarted("server returned an unexpected range");
+                        restart("server returned an unexpected range");
                         truncate(&job.part_path, 0).await?;
                         restarts += 1;
                         continue;
@@ -582,7 +622,7 @@ pub(super) async fn run_single(
             200 => {
                 if offset > 0 {
                     // Range ignored: the body is the whole file. Restart from 0 with this body.
-                    obs.restarted("server ignored the range request");
+                    restart("server ignored the range request");
                     offset = 0;
                 }
                 total = header_str(&resp, CONTENT_LENGTH)
@@ -590,7 +630,7 @@ pub(super) async fn run_single(
                     .or(job.expected_size);
             }
             416 => {
-                obs.restarted("server rejected the resume offset");
+                restart("server rejected the resume offset");
                 truncate(&job.part_path, 0).await?;
                 restarts += 1;
                 continue;
@@ -627,7 +667,7 @@ pub(super) async fn run_single(
         let new_validators = (header_str(&resp, ETAG), header_str(&resp, LAST_MODIFIED));
         if offset > 0 && validators_changed(&stored, &new_validators) {
             drop(resp);
-            obs.restarted("remote file changed");
+            restart("remote file changed");
             obs.validators(new_validators.0.as_deref(), new_validators.1.as_deref());
             stored = new_validators;
             truncate(&job.part_path, 0).await?;
@@ -640,7 +680,7 @@ pub(super) async fn run_single(
         if offset >= total {
             // Can only happen with a 200 for an empty file.
             truncate(&job.part_path, 0).await?;
-            return finalize(job, total).await;
+            return finalize(job, total, obs).await;
         }
 
         // ---- stream the body ----
@@ -651,6 +691,15 @@ pub(super) async fn run_single(
             .open(&job.part_path)
             .await
             .map_err(io_err)?;
+        if let Some(l) = &live {
+            // Announced before the file is cut to `offset`.
+            l.begin(
+                super::live::Engine::Single,
+                total,
+                &job.part_path,
+                &super::ranges::Ranges::from_slice(&[(0, offset)]),
+            );
+        }
         file.set_len(offset).await.map_err(io_err)?;
         let mut file = file;
         file.seek(SeekFrom::Start(offset)).await.map_err(io_err)?;
@@ -672,6 +721,9 @@ pub(super) async fn run_single(
                 let err = $err;
                 if sync(&mut w).await.is_ok() {
                     obs.checkpoint(done, total);
+                    if let Some(l) = &live {
+                        l.wrote(offset, done);
+                    }
                 }
                 return Err(err);
             }};
@@ -719,6 +771,10 @@ pub(super) async fn run_single(
                     return Err(e);
                 }
                 obs.checkpoint(done, total);
+                // Flushed: readers may have it (this engine only ever writes in order).
+                if let Some(l) = &live {
+                    l.wrote(offset, done);
+                }
                 since_sync = 0;
                 last_sync = Instant::now();
                 if let Err(e) = check_space(&dir, cfg.min_free(), 0).await {
@@ -737,12 +793,18 @@ pub(super) async fn run_single(
                     speed * 0.6 + inst * 0.4
                 };
                 obs.progress(done, done, total, speed as u64);
+                if let Some(l) = &live {
+                    l.set_speed(speed as u64);
+                }
                 last_progress = Instant::now();
                 last_progress_bytes = done;
             }
         }
         sync(&mut w).await?;
         obs.checkpoint(done, total);
+        if let Some(l) = &live {
+            l.wrote(offset, done);
+        }
         drop(w);
         if done < total {
             return Err(TransferError::Retry(format!(
@@ -750,15 +812,23 @@ pub(super) async fn run_single(
             )));
         }
         obs.progress(done, done, total, speed as u64);
-        return finalize(job, total).await;
+        return finalize(job, total, obs).await;
     }
 }
 
 /// Verify the .part size and atomically rename it to the final path.
-pub(super) async fn finalize(job: &TransferJob, total: u64) -> Result<u64, TransferError> {
+pub(super) async fn finalize(
+    job: &TransferJob,
+    total: u64,
+    obs: &dyn Observer,
+) -> Result<u64, TransferError> {
     let len = file_len(&job.part_path).await?;
     if len != total {
         if len > total {
+            obs.restarted("partial file larger than remote file");
+            if let Some(l) = obs.live() {
+                l.restarted();
+            }
             truncate(&job.part_path, 0).await?;
         }
         return Err(TransferError::Retry(format!(
@@ -774,7 +844,13 @@ pub(super) async fn finalize(job: &TransferJob, total: u64) -> Result<u64, Trans
         }
     }
     match rename_no_replace(&job.part_path, &job.final_path).await {
-        Ok(()) => Ok(total),
+        Ok(()) => {
+            // Open readers keep their handle; new ones open the final file.
+            if let Some(l) = obs.live() {
+                l.finalized(&job.final_path);
+            }
+            Ok(total)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(TransferError::TargetExists(job.final_path.clone()))
         }

@@ -15,6 +15,8 @@ use std::sync::atomic::AtomicUsize;
 const MIB: u64 = 1024 * 1024;
 const TOKEN: &str = "test-token";
 
+mod play;
+
 // ------------------------------------------------------------------ mock PMS
 
 #[derive(Clone, Debug)]
@@ -374,6 +376,7 @@ fn job(mock: &Mock, path: &str, dir: &Path, size: Option<u64>, rec: &Rec) -> Tra
         last_modified: lock(&rec.lm).clone(),
         durable_hint: Some(rec.durable.load(Ordering::Relaxed)),
         durable_ranges: lock(&rec.ranges).clone(),
+        sparse: false,
     }
 }
 
@@ -2530,6 +2533,7 @@ async fn download_live_partial_resume_matches_server() {
         last_modified: lock(&rec.lm).clone(),
         durable_hint: Some(rec.durable.load(Ordering::Relaxed)),
         durable_ranges: lock(&rec.ranges).clone(),
+        sparse: false,
     };
     let cfg = TransferConfig {
         connections: 4,

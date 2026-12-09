@@ -10,8 +10,10 @@
 //! Durability model: the `.part` file on disk is the source of truth for resume. The db holds
 //! state + the last fsync'ed byte count (display, and a power-loss guard, see `TransferJob`).
 pub mod limiter;
+pub mod live;
 pub mod naming;
 pub mod network;
+mod ranges;
 pub mod route;
 mod segmented;
 #[cfg(test)]
@@ -31,6 +33,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use live::LiveFile;
+pub use ranges::Ranges;
 use transfer::{Observer, TransferConfig, TransferError, TransferJob};
 
 /// Error text prefix of downloads paused because of low disk space / disk full (auto-resumed).
@@ -219,6 +223,7 @@ struct Running {
     finished: CancellationToken,
     priority: i64,
     server_id: String,
+    r: ItemRef,
 }
 
 /// The base URL chosen for byte transfers from one server.
@@ -260,6 +265,21 @@ struct Inner {
     network: Mutex<network::NetworkState>,
     /// Platform hold between background windows (see `set_held`).
     held: std::sync::atomic::AtomicBool,
+    /// Live views of files being downloaded / played (see `live`).
+    files: Mutex<HashMap<ItemRef, Arc<LiveFile>>>,
+    /// Items being played (by playback session): their downloads run first and exclusively
+    /// (see `watch`).
+    watched: Mutex<HashMap<ItemRef, HashSet<u64>>>,
+    /// "Download the rest over mobile data while you watch?" answers (this app run).
+    metered: Mutex<HashMap<ItemRef, bool>>,
+    /// Per-session tokens of the playback range server.
+    tokens: live::MediaTokens,
+}
+
+impl Inner {
+    fn any_watched(&self) -> bool {
+        !lock(&self.watched).is_empty()
+    }
 }
 
 /// Damps low-space pause/resume cycles: a download that pauses again soon after an automatic
@@ -341,6 +361,10 @@ impl Default for DownloadManager {
                 low_space: Mutex::new(LowSpaceGate::default()),
                 network: Mutex::new(network::NetworkState::default()),
                 held: std::sync::atomic::AtomicBool::new(false),
+                files: Mutex::new(HashMap::new()),
+                watched: Mutex::new(HashMap::new()),
+                metered: Mutex::new(HashMap::new()),
+                tokens: live::MediaTokens::default(),
             }),
         }
     }
@@ -432,6 +456,12 @@ fn ranges_key(r: &ItemRef) -> String {
     format!("download.ranges.{}.{}", r.server_id, r.rating_key)
 }
 
+/// Set while the `.part` of `r` may hold writes anywhere (playback order): a resume then
+/// trusts only the recorded durable state, never the file length.
+fn sparse_key(r: &ItemRef) -> String {
+    format!("download.sparse.{}.{}", r.server_id, r.rating_key)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RecordedRanges {
     etag: Option<String>,
@@ -480,6 +510,24 @@ pub fn within_group(item: &Item) -> i64 {
         }
         ItemKind::Movie => 0,
     }
+}
+
+/// Download status of a file being played (player buffer display, now-playing bar).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlaybackInfo {
+    pub complete: bool,
+    pub total_bytes: u64,
+    /// Bytes present in the file.
+    pub have_bytes: u64,
+    /// Bytes present right after the player's read position.
+    pub ahead_bytes: u64,
+    pub focus_bytes: u64,
+    pub speed_bps: u64,
+    pub state: Option<DownloadState>,
+    /// Why the download doesn't progress (paused for low space, waiting for Wi-Fi, ...).
+    pub message: Option<String>,
+    /// Present ranges as fractions of the file (at most 64).
+    pub ranges: Vec<(f64, f64)>,
 }
 
 impl DownloadManager {
@@ -743,6 +791,13 @@ impl DownloadManager {
         if let Some(f) = finished {
             let _ = tokio::time::timeout(Duration::from_secs(15), f.cancelled()).await;
         }
+        if let Some(f) = lock(&self.inner.files).remove(&r) {
+            // Readers end (the player stops with this message).
+            f.invalidate("The download was removed");
+        }
+        if self.is_watched(&r) {
+            app.player.source_changed(app, &r, "The download was removed.");
+        }
         if delete_files {
             let item = app.db.item(&r)?;
             // Only paths recorded for THIS item: never a recomputed name, which may belong to
@@ -801,6 +856,7 @@ impl DownloadManager {
         }
         app.db.kv_delete(&path_key(&r))?;
         app.db.kv_delete(&ranges_key(&r))?;
+        app.db.kv_delete(&sparse_key(&r))?;
         lock(&self.inner.item_backoff).remove(&id);
         app.emit(AppEvent::DownloadStateChanged {
             id,
@@ -926,9 +982,374 @@ impl DownloadManager {
     /// the throughput they recently achieved, so interactive requests stay fast
     /// (Settings::yield_to_browsing). Cheap; call on every API request.
     pub fn ui_activity(&self) {
-        if self.inner.yield_enabled.load(Ordering::Relaxed) {
+        // Never while a file is being played: its download must not slow down.
+        if self.inner.yield_enabled.load(Ordering::Relaxed) && !self.inner.any_watched() {
             self.inner.limiter.yield_for(Duration::from_secs(5), 0.75);
         }
+    }
+
+    // ------------------------------------------------------------ play while downloading
+
+    /// Tokens of the playback range server (`web::media`).
+    pub fn tokens(&self) -> &live::MediaTokens {
+        &self.inner.tokens
+    }
+
+    /// The live view of `r`'s file: the running transfer's, else one built from the durable
+    /// state (recorded prefix + ranges of a `.part`, or the finished file). None when there is
+    /// neither a download nor a local file.
+    pub fn live_file(&self, app: &App, r: &ItemRef) -> Result<Option<Arc<LiveFile>>> {
+        if let Some(f) = lock(&self.inner.files).get(r) {
+            return Ok(Some(f.clone()));
+        }
+        let Some(item) = app.db.item(r)? else {
+            return Ok(None);
+        };
+        let d = app.db.download_for(r)?;
+        let finished = item
+            .local_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+            .filter(|_| d.as_ref().is_none_or(|d| d.state == DownloadState::Completed));
+        let f = if let Some(p) = finished {
+            let len = std::fs::metadata(p)?.len();
+            LiveFile::new(
+                r.clone(),
+                Some(len),
+                Some(PathBuf::from(p)),
+                Ranges::from_slice(&[(0, len)]),
+                true,
+            )
+        } else {
+            let Some(d) = d else { return Ok(None) };
+            let total = item
+                .part_size
+                .filter(|s| *s > 0)
+                .or(d.bytes_total.filter(|s| *s > 0))
+                .map(|s| s as u64);
+            let part = app
+                .db
+                .kv_get(&path_key(r))?
+                .map(|p| naming::part_path(Path::new(&p)));
+            let mut written = Ranges::new();
+            if let Some(len) = part
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+            {
+                // Only what was fsync'ed and recorded (sparse files hold holes).
+                written.insert(0, (d.bytes_done.max(0) as u64).min(len));
+                for (a, b) in load_ranges(app, r, &d.etag, &d.last_modified, total) {
+                    written.insert(a, b.min(len));
+                }
+            }
+            LiveFile::new(r.clone(), total, part, written, false)
+        };
+        Ok(Some(
+            lock(&self.inner.files)
+                .entry(r.clone())
+                .or_insert(f)
+                .clone(),
+        ))
+    }
+
+    /// The live file a running transfer of `r` publishes to (created if needed).
+    pub(crate) fn live_for_transfer(&self, r: &ItemRef) -> Arc<LiveFile> {
+        lock(&self.inner.files)
+            .entry(r.clone())
+            .or_insert_with(|| LiveFile::new(r.clone(), None, None, Ranges::new(), false))
+            .clone()
+    }
+
+    /// Reserve (or look up) the final path of `r`'s download, e.g. to store sidecar subtitles
+    /// next to it before the file exists.
+    pub fn reserve_path(&self, app: &App, r: &ItemRef) -> Result<PathBuf> {
+        let item = app.db.item(r)?.context("unknown item")?;
+        target_path(app, &item)
+    }
+
+    /// Playback session `session` starts/stops playing `r`, which may still be downloading:
+    /// while any session plays it, its download runs before (and instead of) every other one,
+    /// in playback order, at full speed (no yield to browsing, whatever the player does;
+    /// paused playback builds buffer).
+    pub fn watch(&self, app: &App, r: &ItemRef, session: u64, on: bool) {
+        if on {
+            lock(&self.inner.watched)
+                .entry(r.clone())
+                .or_default()
+                .insert(session);
+            if let Ok(Some(f)) = self.live_file(app, r) {
+                f.set_watched(true);
+                if f.engine() == live::Engine::Single {
+                    // A single stream can't follow the player: restart it segmented.
+                    self.restart_transfer(app, r, "switching to playback order");
+                }
+            }
+            if let Ok(Some(d)) = app.db.download_for(r) {
+                // Playing it means the bytes are wanted now: no waiting for a retry backoff, and
+                // a download the user paused continues (a low-space pause stays).
+                lock(&self.inner.item_backoff).remove(&d.id);
+                lock(&self.inner.server_backoff).remove(&d.server_id);
+                let low_space = d
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(LOW_SPACE_PREFIX));
+                if (d.state == DownloadState::Paused && !low_space)
+                    || d.state == DownloadState::Failed
+                {
+                    let _ = self.resume_id(app, d.id);
+                }
+            }
+        } else {
+            let still = {
+                let mut w = lock(&self.inner.watched);
+                match w.get_mut(r) {
+                    Some(set) => {
+                        set.remove(&session);
+                        if set.is_empty() {
+                            w.remove(r);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    None => return,
+                }
+            };
+            if !still {
+                if let Some(f) = lock(&self.inner.files).get(r) {
+                    f.set_watched(false);
+                }
+            }
+        }
+        self.kick();
+    }
+
+    /// A playback session ended: none of its items is played any more.
+    pub fn unwatch_session(&self, app: &App, session: u64) {
+        let items: Vec<ItemRef> = lock(&self.inner.watched)
+            .iter()
+            .filter(|(_, s)| s.contains(&session))
+            .map(|(r, _)| r.clone())
+            .collect();
+        for r in items {
+            self.watch(app, &r, session, false);
+        }
+    }
+
+    fn resume_id(&self, app: &App, id: i64) -> Result<()> {
+        if set_state_if(
+            app,
+            id,
+            &[DownloadState::Paused, DownloadState::Failed],
+            DownloadState::Queued,
+            None,
+        ) {
+            app.db.reset_download_attempts(id)?;
+            emit_state_id(app, id);
+        }
+        Ok(())
+    }
+
+    /// Stop `r`'s running transfer and queue it again (it restarts at once).
+    fn restart_transfer(&self, app: &App, r: &ItemRef, why: &str) {
+        let hit = lock(&self.inner.running)
+            .iter()
+            .find(|(_, x)| x.r == *r)
+            .map(|(id, x)| (*id, x.cancel.clone()));
+        if let Some((id, cancel)) = hit {
+            if set_state_if(
+                app,
+                id,
+                &[DownloadState::Downloading],
+                DownloadState::Queued,
+                None,
+            ) {
+                tracing::info!("download {id}: restarting ({why})");
+                cancel.cancel();
+                emit_state_id(app, id);
+            }
+        }
+    }
+
+    pub fn is_watched(&self, r: &ItemRef) -> bool {
+        lock(&self.inner.watched).contains_key(r)
+    }
+
+    /// Items being played.
+    pub fn watched(&self) -> Vec<ItemRef> {
+        lock(&self.inner.watched).keys().cloned().collect()
+    }
+
+    /// The user's answer to "download the rest over mobile data while you watch?" for `r`.
+    pub fn metered_answer(&self, r: &ItemRef) -> Option<bool> {
+        lock(&self.inner.metered).get(r).copied()
+    }
+
+    pub fn set_metered_answer(&self, r: &ItemRef, yes: bool) {
+        lock(&self.inner.metered).insert(r.clone(), yes);
+        self.kick();
+    }
+
+    /// Playing `r` now would need the "download over mobile data?" question: Wi-Fi only is on,
+    /// the network is metered, the file isn't complete and the user hasn't answered yet.
+    pub fn needs_metered_question(&self, app: &App, r: &ItemRef) -> bool {
+        let blocked = network::block_reason(app.settings().wifi_only, self.network())
+            == Some(network::WAITING_FOR_WIFI);
+        blocked
+            && self.metered_answer(r).is_none()
+            && !self
+                .live_file(app, r)
+                .ok()
+                .flatten()
+                .is_some_and(|f| f.is_complete())
+    }
+
+    /// Download speed to expect for `r` (bytes/s): the running transfer's, else the route's
+    /// benchmark, else what the limiter recently measured.
+    fn expected_speed(&self, r: &ItemRef) -> u64 {
+        let id = lock(&self.inner.running)
+            .iter()
+            .find(|(_, x)| x.r == *r)
+            .map(|(id, _)| *id);
+        let live = id
+            .and_then(|id| self.live_progress(id))
+            .map(|x| x.1)
+            .unwrap_or(0);
+        if live > 0 {
+            return live;
+        }
+        let route = lock(&self.inner.routes)
+            .get(&r.server_id)
+            .map(|e| e.bps)
+            .unwrap_or(0);
+        let mut v = if route > 0 {
+            route
+        } else {
+            self.inner.limiter.measured_bps()
+        };
+        let cap = self.inner.limiter.rate();
+        if cap > 0 {
+            v = v.min(cap);
+        }
+        v
+    }
+
+    /// Can `r` be played smoothly from `start_ms` now (see `live::estimate`)?
+    pub fn readiness(&self, app: &App, r: &ItemRef, start_ms: i64) -> Option<live::Readiness> {
+        let item = app.db.item(r).ok().flatten()?;
+        let f = self.live_file(app, r).ok().flatten()?;
+        let total = f.total()?;
+        live::estimate(
+            total,
+            item.duration_ms.unwrap_or(0),
+            start_ms,
+            &f.written(),
+            self.expected_speed(r),
+        )
+    }
+
+    /// Download status of a file being played, for the player's buffer display. `at` =
+    /// (playback position, duration) in ms: "ahead" is counted from the playhead, else from
+    /// where the player reads.
+    pub fn playback_info(
+        &self,
+        app: &App,
+        r: &ItemRef,
+        at: Option<(i64, i64)>,
+    ) -> Option<PlaybackInfo> {
+        let f = lock(&self.inner.files).get(r).cloned()?;
+        let total = f.total().unwrap_or(0);
+        let written = f.written();
+        let focus = match at {
+            Some((pos, dur)) if dur > 0 && total > 0 => {
+                ((pos.max(0) as f64 / dur as f64).min(1.0) * total as f64) as u64
+            }
+            _ => f.focus().unwrap_or(0),
+        };
+        let complete = f.is_complete();
+        let d = app.db.download_for(r).ok().flatten();
+        let message = if complete {
+            None
+        } else {
+            self.stall_reason(app, r, d.as_ref())
+        };
+        let ranges = if total > 0 {
+            written
+                .iter()
+                .take(64)
+                .map(|(a, b)| (a as f64 / total as f64, b as f64 / total as f64))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(PlaybackInfo {
+            complete,
+            total_bytes: total,
+            have_bytes: written.total_in(0, total.max(1)),
+            ahead_bytes: written.contiguous_end(focus).saturating_sub(focus),
+            focus_bytes: focus,
+            speed_bps: if complete { 0 } else { f.speed() },
+            state: d.map(|d| d.state),
+            message,
+            ranges,
+        })
+    }
+
+    /// Why the download of a played file isn't progressing, if it isn't.
+    fn stall_reason(&self, app: &App, r: &ItemRef, d: Option<&Download>) -> Option<String> {
+        let Some(d) = d else {
+            return Some("Not downloading".into());
+        };
+        match d.state {
+            DownloadState::Paused => {
+                return Some(match d.error.as_deref() {
+                    Some(e) if e.starts_with(LOW_SPACE_PREFIX) => {
+                        format!("Download paused: {}", &e[LOW_SPACE_PREFIX.len()..])
+                    }
+                    _ => "Download paused".into(),
+                })
+            }
+            DownloadState::Failed => {
+                return Some(format!(
+                    "Download failed: {}",
+                    d.error.as_deref().unwrap_or("unknown error")
+                ))
+            }
+            _ => {}
+        }
+        if let Some(why) = self.blocked_reason(app) {
+            let exempt = why == network::WAITING_FOR_WIFI && self.metered_answer(r) == Some(true);
+            if !exempt {
+                return Some(why.to_string());
+            }
+        }
+        if d.state == DownloadState::Queued {
+            if let Some(w) = self.backoff_remaining(d) {
+                return Some(format!(
+                    "{} (retrying in {})",
+                    d.error.as_deref().unwrap_or("Connection problem"),
+                    fmt_delay(w)
+                ));
+            }
+        }
+        None
+    }
+
+    /// Drop live views nobody uses (no transfer, no reader, not played).
+    fn prune_live(&self) {
+        let watched: HashSet<ItemRef> = lock(&self.inner.watched).keys().cloned().collect();
+        let running: HashSet<ItemRef> = lock(&self.inner.running)
+            .values()
+            .map(|x| x.r.clone())
+            .collect();
+        lock(&self.inner.files).retain(|r, f| {
+            watched.contains(r)
+                || running.contains(r)
+                || f.readers() > 0
+                || f.engine() != live::Engine::Idle
+                || Arc::strong_count(f) > 1
+        });
     }
 
     /// Ids of downloads with a transfer in flight.
@@ -1234,6 +1655,7 @@ async fn scheduler(app: Arc<App>, inner: Arc<Inner>, mut reconciled: bool) {
             retry_pending_deletes(&app).await;
             retry_failed(&app);
         }
+        app.downloads.prune_live();
         let next_wake = match schedule(&app, &inner, &s) {
             Ok(w) => w,
             Err(e) => {
@@ -1345,10 +1767,26 @@ async fn resume_low_space(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) {
 /// backoff expires (so the loop wakes in time).
 fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration> {
     let held = inner.held.load(Ordering::SeqCst);
-    if let Some(why) = network::gate(s.wifi_only, *lock(&inner.network), held) {
+    let watched: HashSet<ItemRef> = lock(&inner.watched).keys().cloned().collect();
+    let gate = network::gate(s.wifi_only, *lock(&inner.network), held);
+    // Only the played file may run on a metered network, and only if the user said so.
+    let only: Option<HashSet<ItemRef>> = gate.map(|why| {
+        if why == network::WAITING_FOR_WIFI {
+            let m = lock(&inner.metered);
+            watched
+                .iter()
+                .filter(|r| m.get(*r) == Some(&true))
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        }
+    });
+    if let (Some(why), Some(only)) = (gate, &only) {
         // Stop running transfers (they keep their .part and resume later) and start nothing.
         let running: Vec<(i64, CancellationToken)> = lock(&inner.running)
             .iter()
+            .filter(|(_, r)| !only.contains(&r.r))
             .map(|(id, r)| (*id, r.cancel.clone()))
             .collect();
         for (id, cancel) in running {
@@ -1364,16 +1802,81 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
                 emit_state_id(app, id);
             }
         }
-        return Ok(Duration::from_secs(5));
+        if only.is_empty() {
+            return Ok(Duration::from_secs(5));
+        }
     }
     let max = s.max_concurrent_downloads.max(1) as usize;
     let now = Instant::now();
     let mut next_wake = Duration::from_secs(5);
-    let candidates = app.db.next_queued(500)?;
+    let mut candidates = app.db.next_queued(500)?;
+    let blocked_until = |d: &Download| {
+        [
+            lock(&inner.server_backoff)
+                .get(&d.server_id)
+                .map(|b| b.until),
+            lock(&inner.item_backoff).get(&d.id).map(|b| b.until),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|u| *u > now)
+        .max()
+    };
+    // Played files first, and while one of them downloads (or can start), nothing else.
+    let is_watched = |d: &Download| {
+        watched.contains(&ItemRef {
+            server_id: d.server_id.clone(),
+            rating_key: d.rating_key.clone(),
+        })
+    };
+    if !watched.is_empty() {
+        for r in &watched {
+            if let Some(d) = app.db.download_for(r)? {
+                if d.state == DownloadState::Queued && !candidates.iter().any(|c| c.id == d.id) {
+                    candidates.push(d);
+                }
+            }
+        }
+        candidates.sort_by_key(|d| !is_watched(d));
+        let playing_running = lock(&inner.running).values().any(|x| watched.contains(&x.r));
+        let playing_startable = candidates
+            .iter()
+            .any(|d| is_watched(d) && blocked_until(d).is_none());
+        if playing_running || playing_startable {
+            candidates.retain(|d| is_watched(d));
+            let others: Vec<(i64, CancellationToken)> = lock(&inner.running)
+                .iter()
+                .filter(|(_, x)| !watched.contains(&x.r))
+                .map(|(id, x)| (*id, x.cancel.clone()))
+                .collect();
+            for (id, cancel) in others {
+                if set_state_if(
+                    app,
+                    id,
+                    &[DownloadState::Downloading],
+                    DownloadState::Queued,
+                    None,
+                ) {
+                    tracing::info!("download {id}: waiting while a downloading file is played");
+                    cancel.cancel();
+                    emit_state_id(app, id);
+                }
+            }
+        }
+    }
+    if let Some(only) = &only {
+        candidates.retain(|d| {
+            only.contains(&ItemRef {
+                server_id: d.server_id.clone(),
+                rating_key: d.rating_key.clone(),
+            })
+        });
+    }
     for d in candidates {
         if lock(&inner.running).contains_key(&d.id) {
             continue;
         }
+        let playing = is_watched(&d);
         let blocked_until = [
             lock(&inner.server_backoff)
                 .get(&d.server_id)
@@ -1395,6 +1898,7 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
             let running = lock(&inner.running);
             running
                 .iter()
+                .filter(|_| !playing)
                 .filter(|(_, r)| group_of(r.priority) == group)
                 .map(|(id, r)| (*id, r.priority, r.cancel.clone()))
                 .max_by_key(|x| x.1)
@@ -1421,7 +1925,7 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
             continue;
         }
         let active = lock(&inner.running).len();
-        if active >= max {
+        if active >= max && !playing {
             // Preempt a lower-priority transfer so the queue runs in order (its .part is kept).
             // Only for candidates without recent failures, so a flaky/dead server can't thrash
             // healthy transfers.
@@ -1467,6 +1971,10 @@ fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration
                 finished: finished.clone(),
                 priority: d.priority,
                 server_id: d.server_id.clone(),
+                r: ItemRef {
+                    server_id: d.server_id.clone(),
+                    rating_key: d.rating_key.clone(),
+                },
             },
         );
         if !set_state_if(
@@ -1696,6 +2204,7 @@ struct DbObserver {
     progressed: std::sync::atomic::AtomicBool,
     /// Validators of the data being written (stored with recorded ranges).
     vals: Mutex<(Option<String>, Option<String>)>,
+    live: Arc<LiveFile>,
 }
 
 impl DbObserver {
@@ -1774,7 +2283,24 @@ impl Observer for DbObserver {
     fn restarted(&self, reason: &str) {
         tracing::warn!("download {}: restarting from 0: {reason}", self.id);
         let _ = self.app.db.kv_delete(&ranges_key(&self.r));
+        let _ = self.app.db.kv_delete(&sparse_key(&self.r));
         let _ = self.app.db.set_download_progress(self.id, 0, None);
+        if self.app.downloads.is_watched(&self.r) {
+            self.app.player.source_changed(
+                &self.app,
+                &self.r,
+                "The file changed on the server; it is downloaded again from the start.",
+            );
+        }
+    }
+    fn live(&self) -> Option<Arc<LiveFile>> {
+        Some(self.live.clone())
+    }
+    fn mark_sparse(&self) {
+        // Must be durable before the first out-of-order write (WAL + synchronous=FULL).
+        if let Err(e) = self.app.db.kv_set(&sparse_key(&self.r), "1") {
+            tracing::warn!("download {}: record sparse state: {e:#}", self.id);
+        }
     }
 }
 
@@ -2189,6 +2715,7 @@ async fn process(
             last_modified: cur.last_modified.clone(),
             durable_hint: Some(cur.bytes_done.max(0) as u64),
             durable_ranges: load_ranges(app, &r, &cur.etag, &cur.last_modified, expected),
+            sparse: app.db.kv_get(&sparse_key(&r)).ok().flatten().is_some(),
         };
         let mut cfg = lock(&inner.cfg).clone();
         cfg.min_free_bytes = inner.min_free.load(Ordering::Relaxed);
@@ -2223,6 +2750,7 @@ async fn process(
             start_done: AtomicU64::new(0),
             progressed: Default::default(),
             vals: Mutex::new((job.etag.clone(), job.last_modified.clone())),
+            live: app.downloads.live_for_transfer(&r),
         };
         let res =
             transfer::run_transfer(&inner.http, &job, &cfg, &inner.limiter, cancel, &obs).await;
@@ -2391,6 +2919,18 @@ async fn process(
                 }
                 if size_changed {
                     tracing::warn!("download {}: remote file changed, restarting", d.id);
+                    if let Some(f) = lock(&inner.files).get(&r) {
+                        f.restarted();
+                    }
+                    if app.downloads.is_watched(&r) {
+                        app.player.source_changed(
+                            app,
+                            &r,
+                            "The file changed on the server; it is downloaded again from the start.",
+                        );
+                    }
+                    let _ = app.db.kv_delete(&sparse_key(&r));
+                    let _ = app.db.kv_delete(&ranges_key(&r));
                     let _ = tokio::fs::remove_file(&part).await;
                     let _ = app.db.set_download_validators(d.id, None, None);
                     let _ = app.db.set_download_progress(d.id, 0, fresh.part_size);
@@ -2447,6 +2987,10 @@ async fn finish(
     );
     let _ = app.db.kv_delete(&path_key(&r));
     let _ = app.db.kv_delete(&ranges_key(&r));
+    let _ = app.db.kv_delete(&sparse_key(&r));
+    if let Some(f) = lock(&inner.files).get(&r) {
+        f.finalized(fin);
+    }
     tracing::info!("download {} completed: {path}", d.id);
     emit_state_id(app, d.id);
     app.subs.on_downloaded(app, &r);
