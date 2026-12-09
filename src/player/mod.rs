@@ -1,7 +1,9 @@
 //! Built-in player: libmpv loaded at runtime (`libmpv-2.dll` / `mpv-2.dll`), one playback at a
-//! time on a dedicated thread, progress reported to `app.sync`. Plays downloaded files, or streams
-//! the original file from the Plex server when the item isn't downloaded. Without libmpv, local
-//! files open in the system default player (no progress tracking).
+//! time on a dedicated thread, progress reported to `app.sync`. Plays downloaded files, files
+//! that are still downloading (through the app's range server, `web::media`: the download then
+//! follows the player), or streams the original file from the Plex server when the item isn't
+//! downloaded at all. Without libmpv, local files open in the system default player (no
+//! progress tracking).
 pub mod install;
 mod logic;
 pub mod mpv;
@@ -35,6 +37,8 @@ const NEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 const PREFETCH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long `next` waits for a prefetch still in flight before giving up on it.
 const PREFETCH_WAIT: Duration = Duration::from_secs(5);
+/// Max time to fetch the sidecar subtitles of a file played while downloading.
+const SUBS_PREFETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Current playback state, for the UI.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -43,13 +47,17 @@ pub struct PlayerStatus {
     pub active: bool,
     /// "mpv" (built-in) or "external" (system default player, not tracked); None when idle.
     pub backend: Option<String>,
-    /// "local" (downloaded file) or "stream" (from the Plex server); None when idle.
+    /// "local" (downloaded file), "partial" (still downloading, read through the range
+    /// server) or "stream" (from the Plex server); None when idle.
     pub source: Option<String>,
     pub playing: Option<ItemRef>,
     pub title: Option<String>,
     pub position_ms: i64,
     pub duration_ms: i64,
     pub paused: bool,
+    /// Waiting for data (the download hasn't reached the playhead yet).
+    #[serde(default)]
+    pub buffering: bool,
 }
 
 /// libmpv availability, for the UI (settings / "install player" button).
@@ -264,6 +272,48 @@ impl Player {
         s.backend().set_paused(s.id, paused)
     }
 
+    /// The file being played changed on the server or its download was removed: stop playback
+    /// with a clear message (the download itself restarts as usual).
+    pub fn source_changed(&self, app: &Arc<App>, r: &ItemRef, msg: &str) {
+        if self.status().playing.as_ref() != Some(r) {
+            return;
+        }
+        tracing::warn!("player: stopping {}/{}: {msg}", r.server_id, r.rating_key);
+        if let Ok(a) = self.active() {
+            let _ = a.mpv.command(&["show-text", msg, "5000"]);
+        }
+        app.notice("warning", format!("Playback stopped: {msg}"));
+        let (app, r) = (app.clone(), r.clone());
+        // Stopping waits for the session; callers may be on the download engine's tasks.
+        let _ = std::thread::Builder::new()
+            .name("player-source-changed".into())
+            .spawn(move || {
+                if app.player.status().playing.as_ref() == Some(&r) {
+                    app.player.stop();
+                }
+            });
+    }
+
+    /// Download state of what is playing, if it is a file that is still downloading.
+    pub fn download_info(&self, app: &App) -> Option<crate::download::PlaybackInfo> {
+        let st = self.status();
+        if st.source.as_deref() != Some("partial") {
+            return None;
+        }
+        let r = st.playing?;
+        app.downloads
+            .playback_info(app, &r, Some((st.position_ms, st.duration_ms)))
+    }
+
+    /// Same, by native session id (the platform player polls it for its buffer display).
+    pub fn native_download_info(&self, app: &App, session_id: u64) -> Option<crate::download::PlaybackInfo> {
+        let s = self.native.lock().unwrap().clone()?;
+        if s.id != session_id {
+            return None;
+        }
+        self.download_info(app)
+    }
+
     /// Play on the platform player: same request building and watch logic as mpv.
     fn play_native(
         &self,
@@ -275,14 +325,14 @@ impl Player {
     ) -> Result<()> {
         np.available()?;
         let settings = app.settings();
-        let local = match mode {
-            Mode::Auto => app.db.item(r)?.filter(has_local_file),
-            Mode::Stream => None,
-        };
         let rt = self.runtime();
-        let req = match local {
-            Some(item) => local_request(app, &settings, item, from_start)?,
-            None => {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let req = match choose_source(app, r, mode)? {
+            Choice::Local(item) => local_request(app, &settings, item, from_start)?,
+            Choice::Partial(item) => {
+                partial_request(app, &settings, rt.as_ref(), item, from_start, id)?
+            }
+            Choice::Stream => {
                 let rt = rt
                     .clone()
                     .ok_or_else(|| anyhow!("no async runtime available for streaming"))?;
@@ -290,12 +340,8 @@ impl Player {
             }
         };
         self.stop();
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let reporter = Arc::new(AppReporter {
-            app: app.clone(),
-            rt,
-            prefetch: Mutex::new(None),
-        });
+        let reporter = Arc::new(AppReporter::new(app, rt, id));
+        reporter.playing(&req);
         tracing::info!(
             "player: playing {} ({}) on {} from {} ms",
             req.item.display_name(),
@@ -307,12 +353,21 @@ impl Player {
         let s = native::NativeSession::start(
             id,
             np,
-            reporter,
+            reporter.clone(),
             req,
             settings.audio_languages.clone(),
-        )?;
-        *slot = Some(s);
-        Ok(())
+        );
+        match s {
+            Ok(s) => {
+                *slot = Some(s);
+                Ok(())
+            }
+            Err(e) => {
+                drop(slot);
+                reporter.finished(id);
+                Err(e)
+            }
+        }
     }
 
     fn lib(&self, paths: &Paths) -> Result<Arc<MpvLib>> {
@@ -364,15 +419,12 @@ impl Player {
             return self.play_native(app, np, r, from_start, mode);
         }
         let settings = app.settings();
-        let local = match mode {
-            Mode::Auto => app.db.item(r)?.filter(has_local_file),
-            Mode::Stream => None,
-        };
         let lib = self.lib(&app.paths);
         let rt = self.runtime();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
 
-        let req = match local {
-            Some(item) => {
+        let req = match choose_source(app, r, mode)? {
+            Choice::Local(item) => {
                 let req = local_request(app, &settings, item, from_start)?;
                 if let Err(e) = &lib {
                     self.stop();
@@ -380,7 +432,16 @@ impl Player {
                 }
                 req
             }
-            None => {
+            Choice::Partial(item) => {
+                if let Err(e) = &lib {
+                    bail!(
+                        "playing a file that is still downloading needs the built-in player \
+                         (libmpv): install it in Settings ({e:#})"
+                    );
+                }
+                partial_request(app, &settings, rt.as_ref(), item, from_start, id)?
+            }
+            Choice::Stream => {
                 if let Err(e) = &lib {
                     bail!("streaming needs the built-in player (libmpv): install it in Settings ({e:#})");
                 }
@@ -395,12 +456,8 @@ impl Player {
 
         let mut opts = base_options(&app.paths, &settings);
         opts.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let reporter = Arc::new(AppReporter {
-            app: app.clone(),
-            rt: rt.clone(),
-            prefetch: Mutex::new(None),
-        });
+        let reporter = Arc::new(AppReporter::new(app, rt.clone(), id));
+        reporter.playing(&req);
         tracing::info!(
             "player: playing {} ({}) from {} ms",
             req.item.display_name(),
@@ -410,10 +467,124 @@ impl Player {
         // Hold the slot while starting so a session that ends instantly can't clear it before
         // it is stored.
         let mut cur = self.current.lock().unwrap();
-        let active = session::start(&lib, &opts, req, reporter, id, rt)?;
-        *cur = Some(Arc::new(active));
-        Ok(())
+        match session::start(&lib, &opts, req, reporter.clone(), id, rt) {
+            Ok(active) => {
+                *cur = Some(Arc::new(active));
+                Ok(())
+            }
+            Err(e) => {
+                drop(cur);
+                reporter.finished(id);
+                Err(e)
+            }
+        }
     }
+}
+
+/// What `Mode::Auto` plays.
+enum Choice {
+    Local(Item),
+    /// Still downloading (or queued): played through the range server.
+    Partial(Item),
+    Stream,
+}
+
+fn choose_source(app: &Arc<App>, r: &ItemRef, mode: Mode) -> Result<Choice> {
+    if mode == Mode::Stream {
+        return Ok(Choice::Stream);
+    }
+    let Some(item) = app.db.item(r)? else {
+        return Ok(Choice::Stream);
+    };
+    if has_local_file(&item) {
+        return Ok(Choice::Local(item));
+    }
+    if has_partial(app, &item) {
+        return Ok(Choice::Partial(item));
+    }
+    Ok(Choice::Stream)
+}
+
+/// The item has a download that isn't finished (queued, running, paused) with a known size,
+/// and the range server is up: it can be played while it downloads.
+pub fn has_partial(app: &Arc<App>, item: &Item) -> bool {
+    item.part_size.is_some_and(|s| s > 0)
+        && crate::web::server_port(app).is_some()
+        && app
+            .db
+            .download_for(&item.item_ref())
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.state != crate::model::DownloadState::Completed)
+}
+
+/// File extension for the media URL (players may use it as a format hint).
+fn media_ext(item: &Item) -> String {
+    let from_key = item
+        .part_key
+        .as_deref()
+        .and_then(|k| k.rsplit('/').next())
+        .and_then(|f| f.rsplit_once('.').map(|(_, e)| e.to_string()));
+    from_key
+        .or_else(|| item.container.clone())
+        .filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "mkv".into())
+        .to_ascii_lowercase()
+}
+
+/// Build what to play for an item that is still downloading: its file through the range
+/// server (a token valid for this session only), resume point, sidecar subtitles (fetched now,
+/// before playback, when the server is reachable).
+fn partial_request(
+    app: &Arc<App>,
+    settings: &Settings,
+    rt: Option<&tokio::runtime::Handle>,
+    item: Item,
+    from_start: bool,
+    session_id: u64,
+) -> Result<PlayRequest> {
+    let r = item.item_ref();
+    if let Some(rt) = rt {
+        if app.sync.server_online(&r.server_id) != Some(false) {
+            match app.downloads.reserve_path(app, &r) {
+                Ok(video) => {
+                    let (a, r2) = (app.clone(), r.clone());
+                    let res = run_async(
+                        rt,
+                        async move { a.subs.prefetch_for_play(&a, &r2, video).await },
+                        SUBS_PREFETCH_TIMEOUT,
+                    );
+                    if let Err(e) = res {
+                        tracing::info!("player: sidecar subtitles not fetched: {e:#}");
+                    }
+                }
+                Err(e) => tracing::info!("player: no download path yet: {e:#}"),
+            }
+        }
+    }
+    let name = format!("video.{}", media_ext(&item));
+    let path = crate::web::media::media_url(app, &r, session_id, &name)
+        .ok_or_else(|| anyhow!("the app's local server is not running"))?;
+    let ws = app.db.watch_state(&r)?;
+    let start_ms = logic::resume_offset_ms(ws.as_ref(), item.duration_ms, from_start);
+    let subs = app
+        .db
+        .subtitles(&r)
+        .unwrap_or_default()
+        .iter()
+        .map(SubSpec::from_local)
+        .collect();
+    Ok(PlayRequest {
+        item,
+        path,
+        source: Source::Partial,
+        headers: None,
+        start_ms,
+        subs,
+        sub_prefs: settings.subtitle_languages.clone(),
+        osd: None,
+        watched_threshold: settings.watched_threshold,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -672,12 +843,25 @@ fn base_options(paths: &Paths, settings: &Settings) -> Vec<(String, String)> {
     o
 }
 
-/// Connects a session to the app: sync service, events, autoplay.
+/// Connects a session to the app: sync service, events, autoplay, download priority.
 struct AppReporter {
     app: Arc<App>,
     rt: Option<tokio::runtime::Handle>,
     /// Next-episode decision computed in the background: (finished rating key, result).
     prefetch: Mutex<Option<(String, std::sync::mpsc::Receiver<Option<PlayRequest>>)>>,
+    /// Playback session id (media tokens and download priority are tied to it).
+    session: u64,
+}
+
+impl AppReporter {
+    fn new(app: &Arc<App>, rt: Option<tokio::runtime::Handle>, session: u64) -> Self {
+        AppReporter {
+            app: app.clone(),
+            rt,
+            prefetch: Mutex::new(None),
+            session,
+        }
+    }
 }
 
 /// Decide what plays after `finished` (an episode): the next episode in server order (local file
@@ -688,6 +872,7 @@ fn compute_next(
     rt: Option<&tokio::runtime::Handle>,
     finished: &Item,
     timeout: Duration,
+    session: u64,
 ) -> Option<PlayRequest> {
     let settings = app.settings();
     if finished.kind != ItemKind::Episode {
@@ -719,6 +904,9 @@ fn compute_next(
                     if has_local_file(&item) {
                         return local_request(app, &settings, item, false).ok();
                     }
+                    if has_partial(app, &item) {
+                        return partial_request(app, &settings, Some(rt), item, false, session).ok();
+                    }
                 }
                 let (c2, rk) = (conn.clone(), r.rating_key.clone());
                 match run_async(rt, async move { c2.details(&rk).await }, timeout)
@@ -735,9 +923,17 @@ fn compute_next(
             }
         }
     }
-    // Offline: next downloaded episode, telling the user about skipped ones.
-    let items = app.db.show_items(&finished.server_id, &show).ok()?;
-    let (next, skipped) = logic::offline_next(&items, finished, |p| Path::new(p).is_file())?;
+    // Offline: next downloaded (or downloading) episode, telling the user about skipped ones.
+    let mut items = app.db.show_items(&finished.server_id, &show).ok()?;
+    const PARTIAL: &str = "partial:";
+    for i in items.iter_mut() {
+        if !has_local_file(i) && has_partial(app, i) {
+            i.local_path = Some(PARTIAL.into());
+        }
+    }
+    let (next, skipped) = logic::offline_next(&items, finished, |p| {
+        p == PARTIAL || Path::new(p).is_file()
+    })?;
     let osd = skipped.map(|sk| {
         format!(
             "{} not downloaded \u{2014} playing {}",
@@ -745,7 +941,14 @@ fn compute_next(
             logic::short_episode_name(next)
         )
     });
-    match local_request(app, &settings, next.clone(), false) {
+    let req = if next.local_path.as_deref() == Some(PARTIAL) {
+        let mut item = next.clone();
+        item.local_path = None;
+        partial_request(app, &settings, None, item, false, session)
+    } else {
+        local_request(app, &settings, next.clone(), false)
+    };
+    match req {
         Ok(mut r) => {
             r.osd = osd;
             Some(r)
@@ -776,6 +979,36 @@ impl Reporter for AppReporter {
         if let Err(e) = self.app.sync.record_stop(&self.app, r, pos_ms, dur_ms) {
             tracing::warn!("player: record_stop failed: {e:#}");
         }
+        // Its download no longer comes first (it continues in queue order).
+        self.app.downloads.watch(&self.app, r, self.session, false);
+    }
+    fn playing(&self, req: &PlayRequest) {
+        if req.source != Source::Partial {
+            return;
+        }
+        let r = req.item.item_ref();
+        self.app.downloads.watch(&self.app, &r, self.session, true);
+        // Start downloading at the resume point (the player's first read follows shortly).
+        if req.start_ms > 0 {
+            if let Ok(Some(f)) = self.app.downloads.live_file(&self.app, &r) {
+                if let (Some(total), Some(dur)) =
+                    (f.total(), req.item.duration_ms.filter(|d| *d > 0))
+                {
+                    let frac = (req.start_ms as f64 / dur as f64).clamp(0.0, 1.0);
+                    f.set_focus((frac * total as f64) as u64);
+                }
+            }
+        }
+    }
+    fn download_info(
+        &self,
+        r: &ItemRef,
+        pos_ms: i64,
+        dur_ms: i64,
+    ) -> Option<crate::download::PlaybackInfo> {
+        self.app
+            .downloads
+            .playback_info(&self.app, r, Some((pos_ms, dur_ms)))
     }
     fn state(&self, st: &PlayerStatus) {
         self.app.emit(AppEvent::PlayerStateChanged {
@@ -794,8 +1027,9 @@ impl Reporter for AppReporter {
         let (tx, rx) = std::sync::mpsc::channel();
         *self.prefetch.lock().unwrap() = Some((current.item.rating_key.clone(), rx));
         let (app, rt, item) = (self.app.clone(), self.rt.clone(), current.item.clone());
+        let session = self.session;
         let job = move || {
-            let next = compute_next(&app, rt.as_ref(), &item, PREFETCH_LOOKUP_TIMEOUT);
+            let next = compute_next(&app, rt.as_ref(), &item, PREFETCH_LOOKUP_TIMEOUT, session);
             tracing::debug!(
                 "player: prefetched next: {:?}",
                 next.as_ref().map(|n| n.item.display_name())
@@ -834,12 +1068,15 @@ impl Reporter for AppReporter {
             self.rt.as_ref(),
             &finished.item,
             NEXT_LOOKUP_TIMEOUT,
+            self.session,
         )
     }
     fn shutting_down(&self) -> bool {
         self.app.shutdown.is_cancelled()
     }
     fn finished(&self, session_id: u64) {
+        self.app.downloads.tokens().revoke_session(session_id);
+        self.app.downloads.unwatch_session(&self.app, session_id);
         self.app.player.clear_session(session_id);
     }
 }

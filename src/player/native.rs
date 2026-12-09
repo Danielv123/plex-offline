@@ -52,9 +52,11 @@ pub struct NativePlayRequest {
     pub server_id: String,
     pub rating_key: String,
     pub title: String,
-    /// "local" (downloaded file) or "stream" (original file from the Plex server).
+    /// "local" (downloaded file), "partial" (still downloading: read through the app's local
+    /// range server, which holds requests for missing bytes until they arrive, so never time
+    /// out reading it) or "stream" (original file from the Plex server).
     pub source: String,
-    /// Absolute file path for "local", http(s) URL for "stream".
+    /// Absolute file path for "local", http(s) URL for "stream" and "partial".
     pub uri: String,
     /// HTTP headers for the stream and remote subtitles (carry the server token; never put
     /// them in URLs or logs).
@@ -263,6 +265,7 @@ impl NativeSession {
             position_ms: req.start_ms,
             duration_ms: req.item.duration_ms.unwrap_or(0),
             paused: false,
+            buffering: false,
         };
         let s = Arc::new(NativeSession {
             id,
@@ -427,7 +430,7 @@ impl NativeSession {
             }
             NativeEndReason::Eof | NativeEndReason::Error => {
                 self.rep.stopped(&r, pos, dur);
-                let msg = if req.source == Source::Stream {
+                let msg = if req.source != Source::Local {
                     format!(
                         "Connection lost at {} while streaming {name}. Your position was saved.",
                         logic::clock(pos)
@@ -457,6 +460,7 @@ impl NativeSession {
             next.osd = Some(format!("Next: {}", logic::short_episode_name(&next.item)));
         }
         let native = to_native(&next, self.id, &self.audio_languages);
+        self.rep.playing(&next);
         // Held until the session points at the next item, so a concurrent stop() either
         // comes first (no autoplay) or stops the new item.
         let cancelled = self.cancelled.lock().unwrap();

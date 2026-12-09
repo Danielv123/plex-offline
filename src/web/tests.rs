@@ -1330,3 +1330,107 @@ async fn web_pending_pin_survives_reload_and_expires() {
     let (_, v) = send(&ctx, get()).await;
     assert!(v["pending"].is_null());
 }
+
+#[tokio::test]
+async fn web_media_serves_present_bytes_and_waits_for_missing_ones() {
+    use crate::download::live::Engine;
+    use crate::download::Ranges;
+    use futures::StreamExt;
+    use std::time::Duration;
+    let (c, d) = ctx();
+    let r = ItemRef {
+        server_id: "s".into(),
+        rating_key: "77".into(),
+    };
+    let total: u64 = 1 << 20;
+    let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8 + 1).collect();
+    // On disk: the first and last quarter; the middle is a hole (zeros).
+    let part = d.path().join("video.mkv.part");
+    let mut disk = data.clone();
+    disk[(total / 4) as usize..(3 * total / 4) as usize].fill(0);
+    std::fs::write(&part, &disk).unwrap();
+    let f = c.app.downloads.live_for_transfer(&r);
+    f.begin(
+        Engine::Segmented,
+        total,
+        &part,
+        &Ranges::from_slice(&[(0, total / 4), (3 * total / 4, total)]),
+    );
+    let tok = c.app.downloads.tokens().issue(&r, 7);
+    let url = format!("/media/{tok}/video.mkv");
+    let get = |range: Option<&str>| {
+        let mut b = anon("GET", &url);
+        if let Some(r) = range {
+            b = b.header("range", r);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    let body_of = |resp: Response| async move {
+        axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap()
+    };
+    // Present bytes: no session cookie needed, the token is the credential.
+    let resp = router(c.clone()).oneshot(get(Some("bytes=0-99"))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers()[header::CONTENT_RANGE], format!("bytes 0-99/{total}"));
+    assert_eq!(resp.headers()[header::CONTENT_LENGTH], "100");
+    assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(&body_of(resp).await[..], &data[..100]);
+    let resp = router(c.clone()).oneshot(get(Some("bytes=-50"))).await.unwrap();
+    assert_eq!(&body_of(resp).await[..], &data[(total - 50) as usize..]);
+    // HEAD reports the full size.
+    let resp = router(c.clone())
+        .oneshot(anon("HEAD", &url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_LENGTH], total.to_string());
+    // Out of range, wrong token, writes, cross-site reads.
+    let resp = router(c.clone()).oneshot(get(Some(&format!("bytes={total}-")))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let bad = anon("GET", &format!("/media/{}/video.mkv", "0".repeat(32)))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(router(c.clone()).oneshot(bad).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let post = anon("POST", &url).header(CSRF_HEADER, CSRF_VALUE).body(Body::empty()).unwrap();
+    assert_eq!(router(c.clone()).oneshot(post).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let xs = anon("GET", &url).header("sec-fetch-site", "cross-site").body(Body::empty()).unwrap();
+    assert_eq!(router(c.clone()).oneshot(xs).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let foreign = HttpRequest::builder()
+        .uri(&url)
+        .header("host", format!("evil.example:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(router(c.clone()).oneshot(foreign).await.unwrap().status(), StatusCode::FORBIDDEN);
+    // Missing bytes: the headers come at once, the body waits (never the zeros on disk).
+    let a = total / 2;
+    let resp = router(c.clone())
+        .oneshot(get(Some(&format!("bytes={a}-{}", a + 999))))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers()[header::CONTENT_LENGTH], "1000");
+    let mut body = resp.into_body().into_data_stream();
+    let pending = tokio::time::timeout(Duration::from_millis(300), body.next()).await;
+    assert!(pending.is_err(), "must wait for the download");
+    // The engine asks for that region first.
+    assert_eq!(f.plan().waiting, vec![a]);
+    // The download writes it: the waiting response continues with the right bytes.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut fh = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+        fh.seek(SeekFrom::Start(total / 4)).unwrap();
+        fh.write_all(&data[(total / 4) as usize..(3 * total / 4) as usize]).unwrap();
+    }
+    f.wrote(total / 4, 3 * total / 4);
+    let mut got = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), body.next()).await.unwrap() {
+        got.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(&got[..], &data[a as usize..a as usize + 1000]);
+    // The session ends: its token stops working.
+    c.app.downloads.tokens().revoke_session(7);
+    assert_eq!(
+        router(c.clone()).oneshot(get(None)).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}

@@ -14,6 +14,7 @@
 pub mod adapters;
 mod api;
 pub mod auth;
+pub mod media;
 #[cfg(test)]
 mod tests;
 
@@ -136,6 +137,17 @@ pub fn bootstrap_url(app: &Arc<App>) -> Option<String> {
         .rev()
         .find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(app)))
         .map(|(_, a)| a.bootstrap_url())
+}
+
+/// Port of the web server running for `app` (None if [`serve`] has not been called for it).
+pub fn server_port(app: &Arc<App>) -> Option<u16> {
+    let mut servers = SERVERS.lock().unwrap();
+    servers.retain(|(w, _)| w.strong_count() > 0);
+    servers
+        .iter()
+        .rev()
+        .find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(app)))
+        .map(|(_, a)| a.port())
 }
 
 /// Live status of the running web server (for the tray tooltip).
@@ -375,6 +387,15 @@ async fn guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
         }
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD);
+    // Media for the player: the per-session token in the path is the credential (players
+    // can't send the session cookie); read-only.
+    if req.uri().path().starts_with("/media/") {
+        let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+        if !safe || site.is_some_and(|s| !matches!(s, "same-origin" | "none")) {
+            return forbidden("media request rejected");
+        }
+        return with_security_headers(next.run(req).await);
+    }
     // Browsers label every request with Sec-Fetch-Site. API reads (some of which fetch and
     // cache upstream data, e.g. images) must come from our own page or be typed by the user.
     if req.uri().path().starts_with("/api/") {
@@ -476,6 +497,7 @@ pub fn router(ctx: Ctx) -> Router {
             get(|| async { static_file("icon.svg", ICON_SVG, "image/svg+xml") }),
         )
         .route(INSTANCE_SHOW_PATH, axum::routing::post(instance_show))
+        .route("/media/{token}/{name}", get(media::media))
         .merge(api::routes())
         .fallback(|| async { ApiError::not_found("no such endpoint") })
         .layer(axum::middleware::from_fn_with_state(ctx.clone(), guard))

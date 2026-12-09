@@ -229,6 +229,9 @@ pub fn pick_subtitle(subs: &[SubSpec], prefs: &[String]) -> Option<usize> {
 pub enum Source {
     Local,
     Stream,
+    /// A file that may still be downloading, read through the app's range server
+    /// (`web::media`): requests for missing bytes wait while the download fetches them.
+    Partial,
 }
 
 impl Source {
@@ -236,8 +239,68 @@ impl Source {
         match self {
             Source::Local => "local",
             Source::Stream => "stream",
+            Source::Partial => "partial",
         }
     }
+}
+
+/// "1.5 MB/s" / "820 KB/s".
+pub fn speed_text(bps: u64) -> String {
+    if bps >= 1 << 20 {
+        format!("{:.1} MB/s", bps as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB/s", bps.div_ceil(1024))
+    }
+}
+
+/// Seconds of playback the download has ready after the playhead (average bitrate).
+pub fn ahead_secs(info: &crate::download::PlaybackInfo, dur_ms: i64) -> Option<f64> {
+    if dur_ms <= 0 || info.total_bytes == 0 {
+        return None;
+    }
+    let bitrate = info.total_bytes as f64 / (dur_ms as f64 / 1000.0);
+    Some(info.ahead_bytes as f64 / bitrate)
+}
+
+/// The player's download line for a file played while downloading ("" = show nothing):
+/// shown while buffering or paused, when less than two minutes are ready, or when the download
+/// is stuck (low disk space, waiting for Wi-Fi, ...).
+pub fn download_osd(
+    info: &crate::download::PlaybackInfo,
+    dur_ms: i64,
+    paused: bool,
+    buffering: bool,
+) -> String {
+    if info.complete {
+        return String::new();
+    }
+    let pct = if info.total_bytes > 0 {
+        (info.have_bytes as f64 * 100.0 / info.total_bytes as f64).floor() as u64
+    } else {
+        0
+    };
+    let ahead = ahead_secs(info, dur_ms);
+    let ahead_txt = ahead
+        .map(|s| format!("{} ready", clock((s * 1000.0) as i64)))
+        .unwrap_or_default();
+    let speed = if info.speed_bps > 0 {
+        format!(" \u{b7} {}", speed_text(info.speed_bps))
+    } else {
+        String::new()
+    };
+    if let Some(m) = &info.message {
+        return format!("{m} \u{b7} downloaded {pct}% \u{b7} {ahead_txt}");
+    }
+    if buffering {
+        return format!("Buffering\u{2026} downloading {pct}%{speed}");
+    }
+    if paused {
+        return format!("Downloading {pct}% \u{b7} {ahead_txt}{speed}");
+    }
+    if ahead.is_some_and(|s| s < 120.0) {
+        return format!("Downloading \u{b7} {ahead_txt}{speed}");
+    }
+    String::new()
 }
 
 /// An external subtitle to add with `sub-add`: a local file or a URL on the Plex server.
@@ -347,6 +410,16 @@ pub fn load_props(source: Source, headers: Option<&str>) -> Vec<(String, String)
                 "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_delay_max=10",
             ),
+        ],
+        Source::Partial => vec![
+            kv("http-header-fields", ""),
+            kv("cache", "yes"),
+            kv("demuxer-max-bytes", "512MiB"),
+            kv("demuxer-readahead-secs", "60"),
+            // The range server holds a request until the download has the bytes: never give
+            // up while waiting (0 = no timeout). mpv shows "Buffering" meanwhile.
+            kv("network-timeout", "0"),
+            kv("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2"),
         ],
         Source::Local => vec![
             kv("http-header-fields", ""),
@@ -525,6 +598,10 @@ mod tests {
         let keys = |v: &[(String, String)]| v.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
         assert_eq!(keys(&s), keys(&l));
         assert_eq!(get(&l, "http-header-fields"), "");
+        let p = load_props(Source::Partial, None);
+        assert_eq!(keys(&p), keys(&l));
+        assert_eq!(get(&p, "http-header-fields"), "");
+        assert_eq!(get(&p, "network-timeout"), "0");
     }
 
     #[test]
@@ -553,6 +630,40 @@ mod tests {
         assert!(subs[0].is_remote());
         assert_eq!(subs[0].language.as_deref(), Some("eng"));
         assert_eq!(subs[0].display_title(), "English (SRT External) (SDH)");
+    }
+
+    #[test]
+    fn download_osd_lines() {
+        let mb = 1u64 << 20;
+        let info = |have: u64, ahead: u64, msg: Option<&str>| crate::download::PlaybackInfo {
+            complete: false,
+            total_bytes: 600 * mb,
+            have_bytes: have * mb,
+            ahead_bytes: ahead * mb,
+            focus_bytes: 0,
+            speed_bps: 2 * mb,
+            state: None,
+            message: msg.map(String::from),
+            ranges: vec![],
+        };
+        // 600 MB over 600 s: 1 MB per second.
+        let d = 600_000;
+        assert_eq!(download_osd(&info(300, 200, None), d, false, false), "");
+        assert_eq!(
+            download_osd(&info(300, 60, None), d, false, false),
+            "Downloading \u{b7} 1:00 ready \u{b7} 2.0 MB/s"
+        );
+        assert_eq!(
+            download_osd(&info(300, 200, None), d, true, false),
+            "Downloading 50% \u{b7} 3:20 ready \u{b7} 2.0 MB/s"
+        );
+        assert!(download_osd(&info(300, 0, None), d, false, true).starts_with("Buffering"));
+        assert!(download_osd(&info(300, 200, Some("Waiting for Wi-Fi")), d, false, false)
+            .starts_with("Waiting for Wi-Fi"));
+        let mut done = info(600, 600, None);
+        done.complete = true;
+        assert_eq!(download_osd(&done, d, true, true), "");
+        assert_eq!(speed_text(500 * 1024), "500 KB/s");
     }
 
     #[test]

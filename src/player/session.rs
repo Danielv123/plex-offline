@@ -18,6 +18,10 @@ const WAIT_TIMEOUT_S: f64 = 0.25;
 const PREFETCH_BEFORE_END_S: f64 = 60.0;
 /// Reconnect attempts after a stream ends early (connection lost).
 const MAX_STREAM_RETRIES: u32 = 2;
+/// Same for a file read through the app's own range server (only local hiccups end it).
+const MAX_PARTIAL_RETRIES: u32 = 5;
+/// Refresh the download info on the OSD this often (files still downloading).
+const DOWNLOAD_OSD_EVERY: Duration = Duration::from_secs(1);
 /// Pause before each reconnect attempt.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Playing this far past the reconnect point counts as recovered (retry budget resets).
@@ -56,6 +60,17 @@ pub trait Reporter: Send + Sync + 'static {
     fn shutting_down(&self) -> bool;
     /// Called once when the session thread exits (after the last `stopped`).
     fn finished(&self, session_id: u64);
+    /// `req` starts loading (first item, autoplayed next item).
+    fn playing(&self, _req: &PlayRequest) {}
+    /// Download state of a file played while downloading (`Source::Partial`).
+    fn download_info(
+        &self,
+        _r: &ItemRef,
+        _pos_ms: i64,
+        _dur_ms: i64,
+    ) -> Option<crate::download::PlaybackInfo> {
+        None
+    }
 }
 
 /// Handle to a running session.
@@ -100,6 +115,7 @@ pub fn start(
     mpv.observe(1, "time-pos", Format::Double)?;
     mpv.observe(2, "duration", Format::Double)?;
     mpv.observe(3, "pause", Format::Flag)?;
+    mpv.observe(4, "paused-for-cache", Format::Flag)?;
     load(&mpv, &req)?;
     let mpv = Arc::new(mpv);
     let status = Arc::new(Mutex::new(PlayerStatus {
@@ -111,6 +127,7 @@ pub fn start(
         position_ms: req.start_ms,
         duration_ms: req.item.duration_ms.unwrap_or(0),
         paused: false,
+        buffering: false,
     }));
     let (tx, done) = mpsc::channel::<()>();
     let mut sess = Session {
@@ -121,6 +138,9 @@ pub fn start(
         quitting: false,
         last_report: Instant::now(),
         last_emit: Instant::now(),
+        buffering: false,
+        last_osd: Instant::now() - DOWNLOAD_OSD_EVERY,
+        osd_text: String::new(),
     };
     let run = move || {
         sess.run();
@@ -160,6 +180,8 @@ fn load(mpv: &Mpv, req: &PlayRequest) -> Result<()> {
     }
     mpv.set_property("start", &start)?;
     let title = req.item.display_name();
+    // The download line of a previous (partial) item must not stay on screen.
+    let _ = mpv.set_property("osd-msg1", "");
     let _ = mpv.set_property("force-media-title", &title);
     let _ = mpv.set_property("title", &format!("{title} - Plex Offline"));
     mpv.command(&["loadfile", &req.path])
@@ -176,6 +198,8 @@ struct Current {
     /// Reconnect attempts so far for this item, and the position the last one resumed from.
     retries: u32,
     retry_from_s: f64,
+    /// The file (played while downloading) is complete: no more download info.
+    download_done: bool,
 }
 
 impl Current {
@@ -192,6 +216,7 @@ impl Current {
             prefetched: false,
             retries: 0,
             retry_from_s: 0.0,
+            download_done: false,
         }
     }
     fn pos_ms(&self) -> i64 {
@@ -213,6 +238,11 @@ struct Session {
     quitting: bool,
     last_report: Instant,
     last_emit: Instant,
+    /// mpv waits for data (`paused-for-cache`).
+    buffering: bool,
+    last_osd: Instant,
+    /// Current `osd-msg1` (download line).
+    osd_text: String,
 }
 
 impl Session {
@@ -268,6 +298,7 @@ impl Session {
     }
 
     fn tick(&mut self) {
+        self.download_osd();
         let Some(c) = &mut self.cur else { return };
         if !c.loaded {
             return;
@@ -296,6 +327,17 @@ impl Session {
                 self.tick();
             }
             ("duration", PropValue::Double(v)) if v > 0.0 => c.dur_s = v,
+            ("paused-for-cache", PropValue::Flag(b)) => {
+                if b != self.buffering {
+                    self.buffering = b;
+                    if b {
+                        tracing::info!("player: buffering at {}", logic::clock(c.pos_ms()));
+                    }
+                    self.last_osd = Instant::now() - DOWNLOAD_OSD_EVERY;
+                    self.download_osd();
+                    self.emit();
+                }
+            }
             ("pause", PropValue::Flag(p)) => {
                 if p != c.paused {
                     c.paused = p;
@@ -308,6 +350,33 @@ impl Session {
             }
             // Unavailable values (e.g. while unloading) keep the last known value.
             _ => {}
+        }
+    }
+
+    /// Show the download state of a file played while downloading (`osd-msg1`, top left):
+    /// while buffering or paused, when little is buffered, or when the download is stuck.
+    fn download_osd(&mut self) {
+        let Some(c) = &mut self.cur else { return };
+        if c.req.source != Source::Partial || c.download_done {
+            return;
+        }
+        if self.last_osd.elapsed() < DOWNLOAD_OSD_EVERY {
+            return;
+        }
+        self.last_osd = Instant::now();
+        let info = self
+            .rep
+            .download_info(&c.req.item.item_ref(), c.pos_ms(), c.dur_ms());
+        let text = match &info {
+            Some(i) => logic::download_osd(i, c.dur_ms(), c.paused, self.buffering),
+            None => String::new(),
+        };
+        if info.as_ref().is_some_and(|i| i.complete) {
+            c.download_done = true;
+        }
+        if text != self.osd_text {
+            let _ = self.mpv.set_property("osd-msg1", &text);
+            self.osd_text = text;
         }
     }
 
@@ -396,7 +465,12 @@ impl Session {
         };
         let r = c.req.item.item_ref();
         let name = c.req.item.display_name();
-        let is_stream = c.req.source == Source::Stream;
+        let is_stream = c.req.source != Source::Local;
+        let max_retries = if c.req.source == Source::Partial {
+            MAX_PARTIAL_RETRIES
+        } else {
+            MAX_STREAM_RETRIES
+        };
         // Recovered since the last reconnect? Then a new drop gets a fresh retry budget.
         let retries = if c.pos_s - c.retry_from_s > RETRY_RESET_S {
             0
@@ -408,7 +482,7 @@ impl Session {
             // Nothing played (load failed). A failed reconnect retries; otherwise report.
             if retries > 0 && !self.quitting {
                 let pos_ms = c.req.start_ms;
-                if retries < MAX_STREAM_RETRIES && self.retry_stream(&c, retries, pos_ms) {
+                if retries < max_retries && self.retry_stream(&c, retries, pos_ms) {
                     return;
                 }
                 self.rep.stopped(&r, pos_ms, c.dur_ms());
@@ -447,7 +521,7 @@ impl Session {
                 logic::clock(pos),
                 logic::clock(expected)
             );
-            if retries < MAX_STREAM_RETRIES {
+            if retries < max_retries {
                 // Keep the resume point current while reconnecting (not a stop).
                 self.rep.progress(&r, pos, c.dur_ms(), false);
                 if self.retry_stream(&c, retries, pos) {
@@ -482,10 +556,14 @@ impl Session {
         std::thread::sleep(RETRY_DELAY);
         let mut req = c.req.clone();
         req.start_ms = pos_ms;
-        req.osd = Some(format!(
-            "Connection lost at {} \u{2014} reconnecting\u{2026}",
-            logic::clock(pos_ms)
-        ));
+        req.osd = Some(if req.source == Source::Partial {
+            format!("Resuming at {}\u{2026}", logic::clock(pos_ms))
+        } else {
+            format!(
+                "Connection lost at {} \u{2014} reconnecting\u{2026}",
+                logic::clock(pos_ms)
+            )
+        });
         tracing::info!(
             "player: reconnecting {} at {} (attempt {})",
             req.item.display_name(),
@@ -528,6 +606,7 @@ impl Session {
         if next.osd.is_none() {
             next.osd = Some(format!("Next: {}", logic::short_episode_name(&next.item)));
         }
+        self.rep.playing(&next);
         match load(&self.mpv, &next) {
             Ok(()) => {
                 tracing::info!("player: autoplay {}", next.item.display_name());
@@ -539,7 +618,9 @@ impl Session {
                     st.position_ms = next.start_ms;
                     st.duration_ms = next.item.duration_ms.unwrap_or(0);
                     st.paused = false;
+                    st.buffering = false;
                 }
+                self.osd_text.clear();
                 self.cur = Some(Current::new(next));
                 self.last_report = Instant::now();
                 self.emit();
@@ -570,6 +651,7 @@ impl Session {
                 st.position_ms = c.pos_ms();
                 st.duration_ms = c.dur_ms();
                 st.paused = c.paused;
+                st.buffering = self.buffering;
             }
             st.clone()
         };

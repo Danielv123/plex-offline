@@ -383,6 +383,25 @@ impl SubtitleService {
         });
     }
 
+    /// Fetch the sidecar subtitles of an item that is about to be played while it downloads,
+    /// so the player has them from the start. They are stored next to `video`, the file's
+    /// final path (reserved, not written yet).
+    pub async fn prefetch_for_play(&self, app: &Arc<App>, r: &ItemRef, video: PathBuf) -> Result<()> {
+        if let Some(dir) = video.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        PLANNED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(r.clone(), video);
+        let res = self.scan_item(app, r, None).await;
+        PLANNED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(r);
+        res
+    }
+
     /// Wake the worker.
     pub fn kick(&self) {
         self.notify.notify_one();
@@ -1690,9 +1709,23 @@ async fn connect(app: &App, server_id: &str) -> Result<ServerConn> {
 }
 
 fn video_path(item: &Item) -> Option<PathBuf> {
-    let p = PathBuf::from(item.local_path.as_deref()?);
-    p.is_file().then_some(p)
+    if let Some(p) = item.local_path.as_deref().map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Played while downloading: the file's future path (see `prefetch_for_play`).
+    PLANNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&item.item_ref())
+        .cloned()
 }
+
+/// Future file paths of items whose sidecar subtitles are being fetched before the file exists
+/// (played while downloading).
+static PLANNED: std::sync::LazyLock<std::sync::Mutex<HashMap<ItemRef, PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
 
 fn os_creds(s: &Settings) -> Option<opensubtitles::Creds> {
     let key = s.opensubtitles_api_key.as_deref()?.trim();
