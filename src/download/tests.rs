@@ -2376,7 +2376,9 @@ async fn download_manager_reports_live_received_bytes() {
         assert!(received as i64 >= durable);
     }
     env.wait_for("done", 20, |a| all_completed(a, &[id])).await;
-    assert!(env.app.downloads.live_progress(id).is_none());
+    // The row is marked completed just before the transfer task drops its live counter.
+    env.wait_for("live progress cleared", 5, |a| a.downloads.live_progress(id).is_none())
+        .await;
     let mut n = 0;
     while let Ok(ev) = events.try_recv() {
         if let AppEvent::DownloadProgress {
