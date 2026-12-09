@@ -253,6 +253,8 @@ impl Session {
                 tracing::info!("player: app shutting down, stopping playback");
                 self.quit();
             }
+            // Also while paused or flooded with other events (throttled inside).
+            self.download_osd();
             match self.mpv.wait_event(WAIT_TIMEOUT_S) {
                 Event::Shutdown => break,
                 Event::None => self.tick(),

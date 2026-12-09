@@ -299,6 +299,12 @@ impl LiveFile {
         lock(&self.st).focus
     }
 
+    /// Where the player reads now (its newest connection), else the last focus.
+    pub fn read_pos(&self) -> Option<u64> {
+        let st = lock(&self.st);
+        st.readers.values().next_back().map(|r| r.pos).or(st.focus)
+    }
+
     fn seek_to(st: &mut State, pos: u64) -> bool {
         st.focus = Some(pos);
         if st.written.contains(pos) || st.seek_target == Some(pos) {
@@ -639,16 +645,19 @@ pub fn estimate(
         return Some(r);
     }
     let v = speed_bps as f64 * SPEED_MARGIN;
-    // Head and tail come first.
+    // Before playback can run from s0, the player needs the tail (MKV Cues / MP4 moov) and, when
+    // resuming, the head (the header); the engine fetches those first.
     let tail = tail_bytes(total);
-    let mut missing = (HEAD_BYTES.min(total) - have.total_in(0, HEAD_BYTES.min(total)))
-        + (tail - have.total_in(total - tail, total));
-    // The player opens the file only once those are there: playback time starts then.
-    let t0 = missing as f64 / v;
+    let head = HEAD_BYTES.min(total).min(s0);
+    let mut missing =
+        (head - have.total_in(0, head)) + (tail - have.total_in(total - tail, total));
+    let in_tail = |a: u64, b: u64| b.max(total - tail).saturating_sub(a.max(total - tail));
+    // Playback starts `wait` seconds from now and byte x (>= s0) plays at wait + (x - s0) /
+    // bitrate; it is downloaded (in order from s0) at missing-before-x / v. The worst lag over
+    // every missing run (checked at both ends; it is linear in between) is the wait.
     let mut worst: f64 = 0.0;
     let mut pos = s0;
     while pos < total {
-        // Next missing run from pos.
         let run_start = have.contiguous_end(pos).max(pos);
         if run_start >= total {
             break;
@@ -658,20 +667,15 @@ pub fn estimate(
             .map(|(a, _)| a)
             .unwrap_or(total)
             .min(total);
-        let in_head_tail = |a: u64, b: u64| {
-            let h = HEAD_BYTES.min(total);
-            let t0 = total - tail;
-            (b.min(h).saturating_sub(a.min(h))) + (b.max(t0).saturating_sub(a.max(t0)))
-        };
-        missing += (run_end - run_start) - in_head_tail(run_start, run_end).min(run_end - run_start);
-        let t_dl = missing as f64 / v;
-        let t_play = (run_end - s0) as f64 / bitrate;
-        worst = worst.max(t_dl - t0 - t_play);
+        let lag = |missing: u64, x: u64| missing as f64 / v - (x - s0) as f64 / bitrate;
+        worst = worst.max(lag(missing, run_start));
+        missing += (run_end - run_start) - in_tail(run_start, run_end).min(run_end - run_start);
+        worst = worst.max(lag(missing, run_end));
         pos = run_end;
     }
-    let wait = if worst <= 0.0 { 0.0 } else { worst + STARTUP_SECS };
-    r.ready = worst <= 0.0;
-    r.wait_secs = Some(wait.ceil() as u64);
+    // A few seconds of start-up are normal for any stream.
+    r.ready = worst <= STARTUP_SECS;
+    r.wait_secs = Some(if r.ready { 0 } else { worst.ceil() as u64 });
     Some(r)
 }
 
@@ -713,6 +717,14 @@ mod tests {
         let e = estimate(total, 600_000, 0, &none, 0).unwrap();
         assert!(!e.ready && e.wait_secs.is_none());
         assert!(estimate(total, 0, 0, &none, mb).is_none());
+        // A short file slower than its bitrate is not ready, even though the head and tail are
+        // a large share of it (12 MB, 75 s: 160 KB/s; downloading at 120 KB/s).
+        let small = 12_000_000;
+        let e = estimate(small, 75_000, 0, &none, 120_000).unwrap();
+        assert!(!e.ready, "{e:?}");
+        assert!((30..60).contains(&e.wait_secs.unwrap()), "{e:?}");
+        let e = estimate(small, 75_000, 0, &none, 400_000).unwrap();
+        assert!(e.ready, "{e:?}");
     }
 
     #[test]

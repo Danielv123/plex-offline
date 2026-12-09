@@ -51,6 +51,9 @@ const SEGMENT_TARGET: Duration = Duration::from_secs(10);
 const PLAY_SEGMENT_TARGET: Duration = Duration::from_secs(3);
 const PLAY_MAX_SEGMENT: u64 = 2 << 20;
 const MIN_SEGMENT: u64 = 256 * 1024;
+/// While the file is being played, hand received bytes to the file (and the player) at least
+/// this often, not only per WRITE_CHUNK: on a slow link a chunk can take many seconds.
+const LIVE_FLUSH_EVERY: Duration = Duration::from_millis(250);
 
 type Validators = (Option<String>, Option<String>);
 
@@ -831,6 +834,7 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64, preempt: &CancellationToken) -> 
     let mut buf = BytesMut::with_capacity(WRITE_CHUNK);
     let mut stopped = false;
     let mut preempted = false;
+    let mut last_flush = Instant::now();
     let mut stream = resp.bytes_stream();
     let err: Option<String> = loop {
         if pos + buf.len() as u64 >= end {
@@ -873,7 +877,17 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64, preempt: &CancellationToken) -> 
                         if let Err(e) = flush(sh, &mut pos, &mut buf).await {
                             return Fetch::Fatal(Fatal::Err(e));
                         }
+                        last_flush = Instant::now();
                     }
+                }
+                if !buf.is_empty()
+                    && last_flush.elapsed() >= LIVE_FLUSH_EVERY
+                    && sh.live.as_ref().is_some_and(|l| l.plan().watched)
+                {
+                    if let Err(e) = flush(sh, &mut pos, &mut buf).await {
+                        return Fetch::Fatal(Fatal::Err(e));
+                    }
+                    last_flush = Instant::now();
                 }
                 if !go_on {
                     stopped = true;

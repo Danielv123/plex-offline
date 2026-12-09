@@ -443,3 +443,19 @@ async fn download_play_live_file_from_durable_state_after_restart() {
     assert_eq!(read_live(&f, 4 * MIB - 5, 5).await.unwrap()[..], da[4 * MIB as usize - 5..]);
     let _ = &env.dir;
 }
+
+#[test]
+fn ahead_counts_what_the_player_already_read() {
+    use crate::download::{ahead_of, Ranges};
+    let w = Ranges::from_slice(&[(0, 100), (200, 300)]);
+    // Playhead estimate at 195 (just inside a hole), the player reads at 250: 195..300 counts.
+    assert_eq!(ahead_of(&w, 195, Some(250)), 105);
+    // Right after a seek: playhead still at 50, reader at the target 250. The bytes between
+    // are mostly missing, so only what follows the playhead counts.
+    assert_eq!(ahead_of(&w, 50, Some(250)), 50);
+    // Without a reader: from the playhead only.
+    assert_eq!(ahead_of(&w, 50, None), 50);
+    assert_eq!(ahead_of(&w, 150, None), 0);
+    // A reader behind the playhead estimate (VBR): what is ahead of the reader.
+    assert_eq!(ahead_of(&w, 260, Some(210)), 90);
+}

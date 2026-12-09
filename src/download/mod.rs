@@ -530,6 +530,23 @@ pub struct PlaybackInfo {
     pub ranges: Vec<(f64, f64)>,
 }
 
+/// Bytes ready ahead of the playhead (`play`, estimated from the average bitrate). The player
+/// reads ahead of the playhead (`read`) and keeps what it read in its cache, so count from
+/// there too: right behind the playhead's estimate there may be a hole the player already read.
+/// Only when what lies between them is (nearly) all present, though: right after a seek the
+/// reader is already at the target while the playhead isn't (or the other way round).
+fn ahead_of(written: &Ranges, play: u64, read: Option<u64>) -> u64 {
+    let from_play = written.contiguous_end(play) - play;
+    let from_read = read
+        .filter(|&r| {
+            let (a, b) = (play.min(r), play.max(r));
+            written.total_in(a, b) * 10 >= (b - a) * 9
+        })
+        .map(|r| written.contiguous_end(r) - play.min(r))
+        .unwrap_or(0);
+    from_play.max(from_read)
+}
+
 impl DownloadManager {
     /// Wait (bounded) until every running transfer has exited. Called at shutdown after the
     /// app's shutdown token is cancelled, so the transfers' graceful path (flush buffered data,
@@ -1287,7 +1304,7 @@ impl DownloadManager {
             complete,
             total_bytes: total,
             have_bytes: written.total_in(0, total.max(1)),
-            ahead_bytes: written.contiguous_end(focus).saturating_sub(focus),
+            ahead_bytes: ahead_of(&written, focus, f.read_pos()),
             focus_bytes: focus,
             speed_bps: if complete { 0 } else { f.speed() },
             state: d.map(|d| d.state),
