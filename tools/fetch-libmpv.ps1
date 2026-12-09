@@ -19,7 +19,7 @@ if ($existing -and -not $Force) {
     $env:PLEX_OFFLINE_LIBMPV_DEST = $dest
     Push-Location $root
     try {
-        cargo test --bin plex-offline player::install::tests::fetch_libmpv_for_dev -- --ignored --nocapture
+        cargo test --lib player::install::tests::fetch_libmpv_for_dev -- --ignored --exact --nocapture
         if ($LASTEXITCODE -ne 0) { throw "libmpv download failed (exit $LASTEXITCODE)" }
     } finally {
         Pop-Location
