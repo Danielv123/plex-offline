@@ -14,7 +14,7 @@ use super::ranges::Ranges;
 use crate::model::ItemRef;
 use bytes::Bytes;
 use rand::RngCore;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -475,13 +475,14 @@ impl LiveReader {
                 },
             };
             let data = read_at(f, pos, n).await.map_err(ReadError::Io)?;
-            // Valid only if nothing was taken back meanwhile (seqlock-style re-check).
+            // Valid only if nothing was taken back meanwhile (seqlock-style re-check). Not
+            // "present again now": the bytes may have been read while they were a hole.
             let ok = {
                 let st = lock(&self.file.st);
                 if st.version != self.version {
                     return Err(ReadError::Changed);
                 }
-                st.epoch == epoch || st.written.covers(pos, pos + data.len() as u64)
+                st.epoch == epoch
             };
             if ok && data.len() == n {
                 return Ok(data);
@@ -550,7 +551,15 @@ fn read_some_at(f: &std::fs::File, buf: &mut [u8], pos: u64) -> std::io::Result<
 /// for one playback session and nothing else.
 #[derive(Default)]
 pub struct MediaTokens {
-    m: Mutex<HashMap<String, (ItemRef, u64)>>,
+    m: Mutex<Tokens>,
+}
+
+#[derive(Default)]
+struct Tokens {
+    live: HashMap<String, (ItemRef, u64)>,
+    /// Sessions whose tokens were revoked: none are issued for them any more (a late
+    /// next-episode lookup of an ended session must not leave a token behind).
+    ended: HashSet<u64>,
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -563,7 +572,10 @@ impl MediaTokens {
         let mut b = [0u8; 16];
         rand::rng().fill_bytes(&mut b);
         let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        lock(&self.m).insert(t.clone(), (r.clone(), session));
+        let mut m = lock(&self.m);
+        if !m.ended.contains(&session) {
+            m.live.insert(t.clone(), (r.clone(), session));
+        }
         t
     }
 
@@ -571,7 +583,7 @@ impl MediaTokens {
     pub fn resolve(&self, token: &str) -> Option<ItemRef> {
         let m = lock(&self.m);
         let mut hit = None;
-        for (k, (r, _)) in m.iter() {
+        for (k, (r, _)) in m.live.iter() {
             if ct_eq(k.as_bytes(), token.as_bytes()) {
                 hit = Some(r.clone());
             }
@@ -581,12 +593,14 @@ impl MediaTokens {
 
     /// Revoke every token of a playback session.
     pub fn revoke_session(&self, session: u64) {
-        lock(&self.m).retain(|_, (_, s)| *s != session);
+        let mut m = lock(&self.m);
+        m.ended.insert(session);
+        m.live.retain(|_, (_, s)| *s != session);
     }
 
     /// Items with a live token (being played).
     pub fn items(&self) -> Vec<ItemRef> {
-        lock(&self.m).values().map(|(r, _)| r.clone()).collect()
+        lock(&self.m).live.values().map(|(r, _)| r.clone()).collect()
     }
 }
 
@@ -740,6 +754,9 @@ mod tests {
         t.revoke_session(1);
         assert_eq!(t.resolve(&a), None);
         assert_eq!(t.resolve(&b), Some(r()));
+        // Nothing is issued for an ended session.
+        let late = t.issue(&r(), 1);
+        assert_eq!(t.resolve(&late), None);
     }
 
     #[test]

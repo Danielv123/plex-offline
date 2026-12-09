@@ -41,6 +41,8 @@ impl Observer for PRec {
         self.rec.checkpoint(d, t)
     }
     fn restarted(&self, r: &str) {
+        // Like DbObserver: the durable sparse flag goes with the old content.
+        self.sparse.store(false, Ordering::SeqCst);
         self.rec.restarted(r)
     }
     fn live(&self) -> Option<Arc<LiveFile>> {
@@ -264,6 +266,9 @@ async fn download_play_changed_file_ends_readers() {
     assert!(pr.live.version() > v0);
     assert_eq!(h.await.unwrap(), Ok(size));
     assert!(pr.rec.restarts.load(Ordering::Relaxed) >= 1);
+    // The new content was again written out of order (head/tail first): that must have been
+    // durably marked after the restart, or a kill would make the next run trust holes.
+    assert!(pr.sparse.load(Ordering::SeqCst), "sparse not re-marked after the restart");
     assert_same_file(&dir.path().join("out").join("Show - S01E01 - Pilot.mkv"), &new);
 }
 

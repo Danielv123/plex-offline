@@ -258,12 +258,15 @@ pub(super) async fn run_segmented(
             resume_offset(part_len, hint.take(), cfg.resume_window())
         };
         if offset > total {
-            obs.restarted("partial file larger than remote file");
             if let Some(l) = &live {
                 l.restarted();
             }
+            // (The file is cut to what is trusted below, before anything is written.)
+            obs.restarted("partial file larger than remote file");
             offset = 0;
             recorded.clear();
+            // Durably marked again before the next write out of order.
+            sparse = false;
         }
         // What we have: the resume prefix plus recorded durable ranges the file still holds.
         let mut written = Ranges::default();
@@ -351,7 +354,6 @@ pub(super) async fn run_segmented(
         // Workers write out what they hold before returning, even when stopped.
         let (res, _, _) = tokio::join!(syncer, workers, planner(&shared));
         stored = lock(&shared.st).validators.clone();
-        sparse |= shared.sparse.load(Ordering::SeqCst);
         match res {
             Ok(()) => {
                 shared.checkpoint().await?;
@@ -360,14 +362,19 @@ pub(super) async fn run_segmented(
             }
             Err(Fatal::Changed(v)) => {
                 drop(shared);
-                obs.restarted("remote file changed");
                 if let Some(l) = &live {
                     // Readers fail before the file is emptied.
                     l.restarted();
                 }
+                // Empty the file before its durable description (sparse flag, ranges,
+                // validators) is reset: a crash in between must not leave old or missing bytes
+                // that the next run would trust.
+                truncate(&job.part_path, 0).await?;
+                obs.restarted("remote file changed");
                 obs.validators(v.0.as_deref(), v.1.as_deref());
                 stored = v;
-                truncate(&job.part_path, 0).await?;
+                // Durably marked again before the next write out of order.
+                sparse = false;
                 restarts += 1;
             }
             Err(Fatal::Fallback(reason)) => {

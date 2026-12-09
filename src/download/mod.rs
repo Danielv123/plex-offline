@@ -2946,9 +2946,16 @@ async fn process(
                             "The file changed on the server; it is downloaded again from the start.",
                         );
                     }
-                    let _ = app.db.kv_delete(&sparse_key(&r));
+                    // The file goes first: while it exists, the sparse flag must stay (a
+                    // sparse file trusts only bytes_done, set to 0 below).
+                    let removed = match tokio::fs::remove_file(&part).await {
+                        Ok(()) => true,
+                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    };
                     let _ = app.db.kv_delete(&ranges_key(&r));
-                    let _ = tokio::fs::remove_file(&part).await;
+                    if removed {
+                        let _ = app.db.kv_delete(&sparse_key(&r));
+                    }
                     let _ = app.db.set_download_validators(d.id, None, None);
                     let _ = app.db.set_download_progress(d.id, 0, fresh.part_size);
                     if let (TransferError::SizeMismatch { remote, .. }, Some(sz)) =

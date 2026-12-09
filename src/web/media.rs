@@ -47,6 +47,7 @@ pub fn parse_range(h: Option<&str>, total: u64) -> RangeReq {
         // bytes=-N: the last N bytes.
         (true, false) => match parse(b) {
             Some(0) | None => RangeReq::Unsatisfiable,
+            _ if total == 0 => RangeReq::Unsatisfiable,
             Some(n) => RangeReq::Part(total.saturating_sub(n), total),
         },
         (false, _) => {
