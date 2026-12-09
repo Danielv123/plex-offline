@@ -8,6 +8,7 @@ usage: python playdl.py [realmedia_dir] [--keep]
   3. seek forward past the downloaded part; record how fast playback recovers;
   4. pause; the download must keep running at full speed (buffer grows ahead of the playhead);
   5. hard-kill the app mid-play, restart, play again (partial file after a restart);
+  5b. low disk space while playing: the player shows why the download paused, then resumes;
   6. drop the rate below the bitrate: the player buffers but must not fail; restore the rate;
   7. the download completes while playing: the stream switches to the final file;
   8. stop; the final file must be byte-exact; the movie was held while E06 played and continues after.
@@ -213,6 +214,25 @@ def main():
     say("playing after restart", **brief(p))
     shot("after_restart")
 
+    # 5b. Low disk space while playing: the download pauses, the player says why and stays up.
+    st = appctl.api("GET", "/api/settings")
+    old_min = st["min_free_space_mb"]
+    st["min_free_space_mb"] = shutil.disk_usage(appctl.MEDIA).free // (1 << 20) + 1_000_000
+    appctl.api("PUT", "/api/settings", st)
+    p, _ = wait(lambda: (q := player()).get("active") and (q.get("download") or {}).get("message")
+                and q, 120, what="low-space message in the player")
+    res["lowspace_message"] = p["download"]["message"]
+    say("low space", **brief(p))
+    time.sleep(3)
+    shot("low_space")
+    st = appctl.api("GET", "/api/settings")
+    st["min_free_space_mb"] = old_min
+    appctl.api("PUT", "/api/settings", st)
+    p, res["lowspace_resume_secs"] = wait(
+        lambda: (q := player()).get("active") and not (q.get("download") or {}).get("message")
+        and (q.get("download") or {}).get("speed_bps", 0) > 0 and q, 120, what="resume after low space")
+    say("space back", **brief(p))
+
     # 6. Slow link: playback catches up; the player buffers and stays alive.
     def buffering():
         q = player()
@@ -269,6 +289,7 @@ def main():
         and res["other_served_while_watched"] < 200_000
         and res["other_served_after"] > 0
         and res.get("alive_while_buffering", True)
+        and "space" in res.get("lowspace_message", "").lower()
         and res["playing_after_completion"])
     res["log"] = LOG
     with open(OUT, "w") as f:
