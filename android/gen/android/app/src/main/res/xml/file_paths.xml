@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- FileProvider roots. Only the camera-capture temp files of Tauri's web chrome client
-     (getExternalFilesDir(Pictures)); never the whole external storage or the cache. -->
+     (getExternalFilesDir(Pictures)) and downloaded app updates (cache/updates, opened by the
+     system installer); never the whole external storage or the rest of the cache. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
   <external-files-path name="captures" path="Pictures/" />
+  <cache-path name="updates" path="updates/" />
 </paths>

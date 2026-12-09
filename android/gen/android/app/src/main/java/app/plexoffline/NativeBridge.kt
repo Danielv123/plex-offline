@@ -168,6 +168,29 @@ object NativeBridge {
         return Background.openBatterySettings(ctx)
     }
 
+    /**
+     * Open the system installer for a downloaded app update (an APK in cache/updates/, shared
+     * through the FileProvider). Android checks the signature and asks the user; if installs
+     * from this app are not allowed yet it offers the setting. null = ok, else an error message.
+     */
+    @JvmStatic
+    fun installApk(path: String): String? {
+        val ctx = appContext ?: return "not initialised"
+        return try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                ctx, "${ctx.packageName}.fileprovider", java.io.File(path))
+            val i = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(i)
+            Log.i(TAG, "opened the installer for an app update")
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot open the installer: $e")
+            "Cannot open the installer: ${e.message}"
+        }
+    }
+
     /** Event notification (download finished/failed, subtitles ready). */
     @JvmStatic
     fun notify(title: String, text: String, warning: Boolean): Boolean {

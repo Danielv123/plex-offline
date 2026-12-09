@@ -55,6 +55,9 @@ mod host {
     pub fn open_battery_settings() -> anyhow::Result<()> {
         anyhow::bail!("not available on this host")
     }
+    pub fn install_apk(_path: &std::path::Path) -> anyhow::Result<()> {
+        anyhow::bail!("not available on this host")
+    }
 }
 #[cfg(not(target_os = "android"))]
 pub use host::*;
@@ -385,6 +388,23 @@ mod android {
         with_bridge(|env, cls| {
             let o = env
                 .call_static_method(cls, "openBatterySettings", "()Ljava/lang/String;", &[])?
+                .l()?;
+            result_of(env, o)
+        })
+    }
+
+    /// Open the system installer for a downloaded app update (`cache/updates/*.apk`).
+    pub fn install_apk(path: &std::path::Path) -> Result<()> {
+        let path = path.to_string_lossy().into_owned();
+        with_bridge(|env, cls| {
+            let p = env.new_string(&path)?;
+            let o = env
+                .call_static_method(
+                    cls,
+                    "installApk",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&p)],
+                )?
                 .l()?;
             result_of(env, o)
         })

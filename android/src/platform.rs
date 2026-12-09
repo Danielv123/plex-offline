@@ -52,6 +52,7 @@ impl Platform for AndroidPlatform {
             open_url_via_api: true,
             background_jobs: true,
             battery_settings: true,
+            self_update: true,
         }
     }
     fn notify(&self, n: &Notification) -> bool {
@@ -84,6 +85,9 @@ impl Platform for AndroidPlatform {
     }
     fn open_battery_settings(&self) -> Result<()> {
         bridge::open_battery_settings()
+    }
+    fn install_package(&self, path: &Path) -> Result<()> {
+        bridge::install_apk(path)
     }
 }
 
