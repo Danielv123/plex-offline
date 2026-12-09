@@ -26,9 +26,13 @@ class PlayRequest(
     val serverId: String,
     val ratingKey: String,
     val title: String,
-    /** "local" | "stream" */
+    /**
+     * "local" (downloaded file), "stream" (from the Plex server) or "partial" (still
+     * downloading: read through the core's range server on 127.0.0.1, which holds requests
+     * for bytes that haven't arrived yet).
+     */
     val source: String,
-    /** Absolute file path (local) or http(s) URL (stream). */
+    /** Absolute file path (local) or http(s) URL (stream, partial). */
     val uri: String,
     val headers: Map<String, String>,
     val startMs: Long,
@@ -39,6 +43,9 @@ class PlayRequest(
     val message: String?,
 ) {
     val isStream: Boolean get() = source == "stream"
+    val isPartial: Boolean get() = source == "partial"
+    /** Read over HTTP (stream or partial) rather than from a local file. */
+    val isHttp: Boolean get() = isStream || isPartial
 
     override fun toString(): String =
         "PlayRequest(session=$sessionId, $serverId/$ratingKey '$title', $source, start=$startMs ms, " +

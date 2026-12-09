@@ -46,6 +46,21 @@ object NativeBridge {
     @JvmStatic external fun nativeOnPlayerEvent(sessionId: Long, json: String)
 
     /**
+     * Download state of the file session [sessionId] plays while it is still downloading
+     * (JSON of `download::PlaybackInfo`: complete, total_bytes, have_bytes, ahead_bytes,
+     * speed_bps, message, ranges, ...); null when the session doesn't play a partial file.
+     * Cheap, but it takes core locks: call it off the main thread.
+     */
+    @JvmStatic external fun nativePlaybackInfo(sessionId: Long): String?
+
+    fun playbackInfo(sessionId: Long): String? = try {
+        nativePlaybackInfo(sessionId)
+    } catch (e: Throwable) {
+        Log.w(TAG, "playbackInfo: $e")
+        null
+    }
+
+    /**
      * Start the core without an activity (Android restarted our download job/service in a
      * fresh process, e.g. after the process was killed or after a reboot). Idempotent.
      */

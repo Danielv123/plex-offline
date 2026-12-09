@@ -40,4 +40,22 @@ object PlayerHttp {
             .addNetworkInterceptor(stripTokenOnForeignRedirect)
             .build()
     }
+
+    /**
+     * The client for files that are still downloading (source "partial"): the core's range
+     * server on 127.0.0.1 answers a request for bytes that haven't arrived yet with its
+     * headers at once and then holds the body, without keep-alive bytes, until the download
+     * fetched that region (it goes there first). So no read or call timeout: a slow download
+     * means buffering, never a failed request. No token, no redirects.
+     */
+    val partialClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 }

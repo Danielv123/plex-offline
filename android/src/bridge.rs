@@ -547,6 +547,27 @@ mod android {
         APP.get().is_some() as jboolean
     }
 
+    /// `NativeBridge.nativePlaybackInfo(sessionId)`: JSON of `download::PlaybackInfo` for the
+    /// file the native session plays while it downloads; null when the session doesn't play
+    /// a partial file (any more). Polled ~1/s by the player, off the main thread.
+    #[no_mangle]
+    pub extern "system" fn Java_app_plexoffline_NativeBridge_nativePlaybackInfo(
+        env: JNIEnv,
+        _class: JClass,
+        session_id: jlong,
+    ) -> jstring {
+        guard("nativePlaybackInfo", std::ptr::null_mut(), || {
+            let Some(app) = APP.get() else { return std::ptr::null_mut() };
+            let Some(info) = app.player.native_download_info(app, session_id as u64) else {
+                return std::ptr::null_mut();
+            };
+            let Ok(json) = serde_json::to_string(&info) else { return std::ptr::null_mut() };
+            env.new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut())
+        })
+    }
+
     /// `NativeBridge.nativeOnPlayerEvent(sessionId, json)`: see `player::native`.
     #[no_mangle]
     pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeOnPlayerEvent(

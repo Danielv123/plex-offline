@@ -53,7 +53,7 @@ object PlayerBridge {
         } catch (e: Exception) {
             return "invalid play request: ${e.message}"
         }
-        if (!req.isStream && !File(req.uri).isFile) return "The downloaded file is missing."
+        if (!req.isHttp && !File(req.uri).isFile) return "The downloaded file is missing."
         Log.i(TAG, "player: play $req")
         val app = ctx.applicationContext
         main.post { deliver(app, req) }
