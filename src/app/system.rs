@@ -173,6 +173,22 @@ pub fn ask_instance_to_show(base_url: &str) -> Result<()> {
 }
 
 /// Try to become the single running instance for `data_dir`.
+/// Wait (bounded) until process `pid` has exited. Returns at once if it is already gone.
+#[cfg(windows)]
+pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    // SAFETY: plain handle calls; the handle is closed below.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return;
+        }
+        WaitForSingleObject(h, timeout.as_millis().min(u32::MAX as u128) as u32);
+        CloseHandle(h);
+    }
+}
+
 /// Returns `Ok(Err(url))` if another instance runs (with its UI URL if known).
 /// `mutex_name` is normally [`SINGLETON_NAME`]; a custom data dir uses a suffixed name so a
 /// test instance can run next to the real one.

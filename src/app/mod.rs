@@ -7,6 +7,7 @@ pub mod platform;
 pub mod system;
 #[cfg(windows)]
 pub mod tray;
+pub mod update;
 
 use crate::db::Db;
 use crate::model::AppEvent;
@@ -28,6 +29,8 @@ pub struct App {
     pub sync: sync::SyncService,
     pub subs: subs::SubtitleService,
     pub player: player::Player,
+    /// App updates from the GitHub releases (Settings → App updates).
+    pub updates: update::Updater,
     /// OS integration (notifications, background work, browser, native player).
     pub platform: Arc<dyn Platform>,
     /// Cancelled when the app is exiting. Every background task must watch it.
@@ -54,6 +57,7 @@ impl App {
             sync: sync::SyncService::new(),
             subs: subs::SubtitleService::new(),
             player: player::Player::new(),
+            updates: update::Updater::new(),
             platform,
             db,
             paths,

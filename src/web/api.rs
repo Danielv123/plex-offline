@@ -99,6 +99,9 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/platform", get(platform_info))
         .route("/api/open-url", post(open_url))
         .route("/api/battery-settings", post(battery_settings))
+        .route("/api/update", get(update_get))
+        .route("/api/update/check", post(update_check))
+        .route("/api/update/install", post(update_install))
         .route("/api/events", get(events))
 }
 
@@ -2310,6 +2313,38 @@ async fn battery_settings(State(ctx): State<Ctx>) -> ApiResult {
     }
     let app = ctx.app.clone();
     blocking(move || app.platform.open_battery_settings()).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ======================= app updates (app/update.rs) =======================
+
+async fn update_get(State(ctx): State<Ctx>) -> ApiResult {
+    Ok(Json(json!(ctx.app.updates.status(&ctx.app))))
+}
+
+/// Ask GitHub for the latest release (waits for the answer).
+async fn update_check(State(ctx): State<Ctx>) -> ApiResult {
+    let s = ctx.app.updates.check(&ctx.app).await?;
+    Ok(Json(json!(s)))
+}
+
+/// Download, verify and install the release found by the last check, in the background; poll
+/// `GET /api/update` for progress. Windows restarts into the new version, Android opens the
+/// system installer.
+async fn update_install(State(ctx): State<Ctx>) -> ApiResult {
+    let app = ctx.app.clone();
+    let st = app.updates.status(&app);
+    if !st.supported {
+        return Err(ApiError::bad("this version of the app cannot update itself"));
+    }
+    if !st.available {
+        return Err(ApiError::bad("no newer version found; check for updates first"));
+    }
+    tokio::spawn(async move {
+        if let Err(e) = app.updates.install(&app).await {
+            app.notice("error", format!("Update failed: {e:#}"));
+        }
+    });
     Ok(Json(json!({ "ok": true })))
 }
 

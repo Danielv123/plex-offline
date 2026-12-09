@@ -35,6 +35,7 @@ rand = "0.9"
 async-stream = "0.3"
 bytes = "1"
 encoding_rs = "0.8"
+sha2 = "0.10"
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]

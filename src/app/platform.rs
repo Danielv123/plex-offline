@@ -48,6 +48,8 @@ pub struct Features {
     /// `POST /api/battery-settings` can open the OS battery-optimization page and
     /// `/api/platform` reports `power`.
     pub battery_settings: bool,
+    /// Settings → App updates can install a newer CI build (`app::update`).
+    pub self_update: bool,
 }
 
 /// Power/background restrictions that affect background downloads (Android).
@@ -144,6 +146,11 @@ pub trait Platform: Send + Sync + 'static {
     fn open_battery_settings(&self) -> Result<()> {
         anyhow::bail!("not supported on this platform")
     }
+    /// Hand a downloaded, checksum-verified app package to the OS installer (Android: the
+    /// system package installer asks the user). Windows updates itself (`app::update`).
+    fn install_package(&self, path: &Path) -> Result<()> {
+        anyhow::bail!("cannot install {}: not supported on this platform", path.display())
+    }
 }
 
 /// The platform for this build when the shell doesn't provide one.
@@ -182,6 +189,7 @@ impl Platform for DesktopPlatform {
             open_url_via_api: false,
             background_jobs: false,
             battery_settings: false,
+            self_update: true,
         }
     }
     fn notify(&self, n: &Notification) -> bool {
@@ -223,6 +231,7 @@ impl Platform for HeadlessPlatform {
             open_url_via_api: false,
             background_jobs: false,
             battery_settings: false,
+            self_update: false,
         }
     }
     fn notify(&self, n: &Notification) -> bool {

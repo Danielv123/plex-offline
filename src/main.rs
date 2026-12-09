@@ -5,6 +5,8 @@
 //!   --headless          no tray icon; run until Ctrl+C (testing / servers)
 //!   --data-dir <path>   use this data directory (db, logs, cache)
 //!   --autostart         started by Windows at logon: don't open the browser
+//!   --wait-pid <pid>    wait for that process to exit first (restart after an app update)
+//!   --updated           just updated: open the UI and say so
 #[cfg(windows)]
 use plex_offline_core::{app, db, web};
 
@@ -22,6 +24,8 @@ fn main() -> anyhow::Result<()> {
 struct Args {
     headless: bool,
     autostart: bool,
+    updated: bool,
+    wait_pid: Option<u32>,
     data_dir: Option<PathBuf>,
 }
 
@@ -33,6 +37,10 @@ fn parse_args() -> anyhow::Result<Args> {
         match arg.as_str() {
             "--headless" => a.headless = true,
             "--autostart" => a.autostart = true,
+            "--updated" => a.updated = true,
+            "--wait-pid" => {
+                a.wait_pid = it.next().and_then(|p| p.parse().ok());
+            }
             "--data-dir" => {
                 a.data_dir = Some(PathBuf::from(
                     it.next()
@@ -51,6 +59,10 @@ fn parse_args() -> anyhow::Result<Args> {
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
+    if let Some(pid) = args.wait_pid {
+        // The previous version is still shutting down after installing this one.
+        app::system::wait_for_exit(pid, std::time::Duration::from_secs(60));
+    }
     let mut paths = app::Paths::detect();
     let mut mutex_name = app::system::SINGLETON_NAME.to_string();
     if let Some(d) = &args.data_dir {
@@ -69,6 +81,9 @@ fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         paths.data_dir.display()
     );
+    if args.updated {
+        app::update::cleanup_old_exe();
+    }
 
     let instance = match app::system::single_instance(&mutex_name, &paths.data_dir)? {
         Ok(g) => g,
@@ -122,7 +137,15 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    if settings.open_ui_on_start && !args.autostart && !args.headless {
+    if args.updated {
+        tracing::info!("updated to {}", env!("CARGO_PKG_VERSION"));
+        app.notice(
+            "info",
+            format!("Updated to Plex Offline {}", env!("CARGO_PKG_VERSION")),
+        );
+    }
+    // After an update the old browser tab lost its session (new per-launch secret): open a new one.
+    if (settings.open_ui_on_start || args.updated) && !args.autostart && !args.headless {
         let _ = open::that_detached(web::bootstrap_url(&app).unwrap_or_else(|| url.clone()));
     }
 
