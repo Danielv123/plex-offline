@@ -104,10 +104,12 @@ def kill():
     time.sleep(0.5)
 
 
-def pms_start():
+def pms_start(real=None):
+    """Start the fake PMS; `real` = a mkrealmedia.py output dir to serve playable videos."""
     os.makedirs(SRV, exist_ok=True)
     out = open(os.path.join(SRV, "stdout.txt"), "ab")
-    p = subprocess.Popen([sys.executable, os.path.join(C, "fakepms.py"), str(PMS_PORT), SRV],
+    extra = ["--real", real] if real else []
+    p = subprocess.Popen([sys.executable, os.path.join(C, "fakepms.py"), str(PMS_PORT), SRV] + extra,
                          cwd=C, stdout=out, stderr=subprocess.STDOUT,
                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     with open(PMS_PIDFILE, "w") as f:
@@ -186,7 +188,7 @@ if __name__ == "__main__":
     elif cmd == "pid":
         print(open(PIDFILE).read().strip() if os.path.exists(PIDFILE) else "")
     elif cmd == "pms-start":
-        print(pms_start())
+        print(pms_start(sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == "--real" else None))
     elif cmd == "pms-kill":
         pms_kill()
     elif cmd == "pms":
