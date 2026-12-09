@@ -42,12 +42,19 @@ It's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothin
 
 ## Getting started
 
-1. Unzip `PlexOffline.zip` anywhere and run `plex-offline.exe`. A tray icon appears and the UI opens in your browser.
+1. Download `plex-offline-windows-x64.zip` from the [latest release](https://github.com/Danielv123/plex-offline/releases/latest), unzip it anywhere and run `plex-offline.exe`. A tray icon appears and the UI opens in your browser.
 2. Sign in, either with a PIN at plex.tv or with your username and password.
 3. In **Library**, click *Keep my Continue Watching downloaded*, or go to **Browse**, open a show and pick *Keep next N downloaded*.
 4. Play from **Library**. Progress syncs to Plex automatically.
 
 Open the UI again by clicking the tray icon. Right-click the tray icon for pause/resume all, sync now, open the media folder, and quit.
+
+### Updates
+
+Every push to `master` is built by GitHub Actions and published as a [release](https://github.com/Danielv123/plex-offline/releases) (version `0.1.<build number>`). **Settings → App updates** shows whether a newer build exists and installs it with *Update now*:
+
+- **Windows:** downloads the new `plex-offline.exe`, checks its SHA-256 against the release's `SHA256SUMS`, swaps it in next to the old one and restarts. The UI opens in a new browser tab. The folder must be writable; otherwise download the zip by hand. `libmpv-2.dll` is kept.
+- **Android:** downloads the APK for the phone's CPU, checks it the same way and opens the Android installer. The first time, Android asks you to allow installs from Plex Offline. Downloads and settings are kept.
 
 ### Security
 
@@ -64,6 +71,7 @@ If a folder named `data` (or a file named `portable.txt`) sits next to the exe, 
 | `--headless` | No tray icon; runs until Ctrl+C. |
 | `--data-dir <path>` | Use a specific data folder. |
 | `--autostart` | Used by the "Start with Windows" entry. Starts without opening the browser. |
+| `--wait-pid <pid>`, `--updated` | Used by the updater to restart into the new version. |
 
 ## Settings worth knowing
 
@@ -93,6 +101,16 @@ Live tests against a real Plex account are marked `#[ignore]`. They read credent
 `tools\chaos\` holds an end-to-end reliability harness: a fake Plex server that injects faults, plus repeated hard kills of the real exe. See its README.
 
 See `ARCHITECTURE.md` for the design.
+
+### CI
+
+`.github/workflows/build.yml` runs on every push to `master` (and by hand from the Actions tab):
+
+1. **Windows:** `cargo test`, then `tools\package.ps1`.
+2. **Android:** signed release APKs for arm64 and x86_64.
+3. **Release:** publishes everything as release `v0.1.<run number>`, with `SHA256SUMS` and the commit messages since the previous release.
+
+`tools/ci-version.py` stamps the version (the patch number must stay below 1000 because Android's versionCode is derived from it; bump the minor version in `Cargo.toml`, `android/Cargo.toml` and `android/tauri.conf.json` before that). Android signing uses the repository secrets `ANDROID_KEYSTORE_B64` (base64 of `android\keystore\plex-offline-release.jks`), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. They hold the same key as local release builds, so CI builds install as updates over them.
 
 ## Android
 

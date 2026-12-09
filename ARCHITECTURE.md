@@ -289,6 +289,32 @@ itself stays the only fetch from Plex (every byte once).
   OkHttp source without a read timeout. A changed server file stops playback with a message
   (`Player::source_changed`) and the download restarts.
 
+## App updates (`app/update.rs`, `.github/workflows/build.yml`)
+- CI builds every push to master and publishes release `v<major>.<minor>.<run number>` (version
+  stamped by `tools/ci-version.py` into both Cargo.toml files and `tauri.conf.json`; the Android
+  versionCode follows from it). Assets are a contract with the updater: `plex-offline.exe`,
+  `plex-offline-windows-x64.zip`, `plex-offline-arm64-v8a.apk`, `plex-offline-x86_64.apk`,
+  `SHA256SUMS`. APKs are signed with the same key as local release builds (repo secrets).
+- `Updater` (`App.updates`): `check` reads `releases/latest` (unauthenticated GitHub API; debug
+  builds may override the URL with `PLEX_OFFLINE_UPDATE_URL`), compares versions numerically
+  with `CARGO_PKG_VERSION` and picks the asset by `cfg` (Windows exe, Android APK by
+  `target_arch`). `install` downloads it to `cache/updates/` (only the newest kept), hashing while
+  it streams, and accepts it only if it matches `SHA256SUMS`. Check/install claim the state
+  under one lock, so double taps don't run twice. `Features.self_update` gates it per platform.
+- Windows: the running exe can be renamed but not overwritten: `exe → exe.old`, staged
+  `exe.new → exe` (rolled back if that fails), then the new exe is started with the original
+  arguments minus `--autostart` plus `--wait-pid <old pid> --updated`, and the old process shuts
+  down gracefully (downloads checkpoint as on Quit). The new one waits for the old pid (≤60 s)
+  before the single-instance check, deletes `exe.old`, and opens a fresh bootstrap link (the old
+  tab's cookie died with the old process's secret).
+- Android: `Platform::install_package` → JNI `NativeBridge.installApk` → `ACTION_VIEW` on a
+  FileProvider URI (`<cache-path path="updates/">` only) with `REQUEST_INSTALL_PACKAGES`. The
+  system installer verifies the signature and asks the user (first time: allow installs from
+  this app). `BootReceiver` re-plans background jobs on `MY_PACKAGE_REPLACED`.
+- API: `GET /api/update` (status, progress), `POST /api/update/check`,
+  `POST /api/update/install` (background; poll the status). UI: Settings → App updates (checks
+  by itself when the last check is over an hour old).
+
 ## Contracts
 - Services are fields of `App`; each has `start(app: Arc<App>)` spawning its loops; public methods
   take `&Arc<App>` when they need other services.
