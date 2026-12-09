@@ -1296,3 +1296,37 @@ fn walkdir(p: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+/// A plex.tv sign-in started before a page reload (or an app restart) is still offered, so the UI
+/// can keep waiting for it; expired requests are dropped, and nothing is pending once signed in.
+#[tokio::test]
+async fn web_pending_pin_survives_reload_and_expires() {
+    let (ctx, _dir) = ctx();
+    let get = || req("GET", "/api/auth/pin/pending").body(Body::empty()).unwrap();
+
+    let (st, v) = send(&ctx, get()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(v["pending"].is_null());
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let pin = serde_json::json!({ "id": 42, "code": "ABCD", "url": "https://app.plex.tv/auth#?code=ABCD", "created_ms": now - 60_000 });
+    ctx.app.db.kv_set("auth.pending_pin", &pin.to_string()).unwrap();
+    let (_, v) = send(&ctx, get()).await;
+    assert_eq!(v["pending"]["id"], 42);
+    assert_eq!(v["pending"]["code"], "ABCD");
+    let left = v["pending"]["expires_in_secs"].as_i64().unwrap();
+    assert!((800..=840).contains(&left), "expires_in_secs = {left}");
+
+    // Older than plex.tv's 15-minute PIN lifetime: dropped.
+    let old = serde_json::json!({ "id": 43, "code": "EFGH", "url": "u", "created_ms": now - 16 * 60_000 });
+    ctx.app.db.kv_set("auth.pending_pin", &old.to_string()).unwrap();
+    let (_, v) = send(&ctx, get()).await;
+    assert!(v["pending"].is_null());
+    assert!(ctx.app.db.kv_get("auth.pending_pin").unwrap().is_none());
+
+    // Signed in (e.g. the background check finished it): nothing to resume.
+    ctx.app.db.kv_set("auth.pending_pin", &pin.to_string()).unwrap();
+    ctx.app.db.set_account_token(Some("tok")).unwrap();
+    let (_, v) = send(&ctx, get()).await;
+    assert!(v["pending"].is_null());
+}

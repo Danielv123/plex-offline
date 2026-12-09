@@ -25,6 +25,7 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/auth/signin", post(auth_signin))
         .route("/api/auth/pin", post(auth_pin_start))
         .route("/api/auth/pin/{id}", get(auth_pin_check))
+        .route("/api/auth/pin/pending", get(auth_pin_pending))
         .route("/api/auth/signout", post(auth_signout))
         // servers + browse
         .route("/api/servers", get(servers_list))
@@ -173,6 +174,88 @@ async fn auth_signin(State(ctx): State<Ctx>, Json(b): Json<SignIn>) -> ApiResult
     Ok(Json(json!({ "signed_in": true, "account": acc })))
 }
 
+/// kv key of the plex.tv PIN sign-in that is waiting for approval. Kept in the database so the
+/// sign-in completes even if the page reloads or the process restarts (Android may kill the app
+/// while the user approves in the browser).
+const PENDING_PIN_KEY: &str = "auth.pending_pin";
+/// plex.tv PINs expire after 15 minutes; stop checking then.
+const PIN_LIFETIME_MS: i64 = 15 * 60 * 1000;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct PendingPin {
+    id: i64,
+    code: String,
+    url: String,
+    created_ms: i64,
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn pending_pin(app: &std::sync::Arc<crate::app::App>) -> Option<PendingPin> {
+    let raw = app.db.kv_get(PENDING_PIN_KEY).ok().flatten()?;
+    let p: PendingPin = serde_json::from_str(&raw).ok()?;
+    if now_ms() - p.created_ms > PIN_LIFETIME_MS {
+        let _ = app.db.kv_delete(PENDING_PIN_KEY);
+        return None;
+    }
+    Some(p)
+}
+
+fn clear_pending_pin(app: &std::sync::Arc<crate::app::App>, id: i64) {
+    if pending_pin(app).map(|p| p.id) == Some(id) {
+        let _ = app.db.kv_delete(PENDING_PIN_KEY);
+    }
+}
+
+/// Id of the PIN the background checker is polling (0 = none).
+static PIN_POLLER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Check the pending PIN in the background until it is approved, replaced or expired, so the
+/// sign-in finishes without the sign-in page staying open.
+fn ensure_pin_poller(app: &std::sync::Arc<crate::app::App>) {
+    use std::sync::atomic::Ordering;
+    let Some(p) = pending_pin(app) else { return };
+    if PIN_POLLER.swap(p.id, Ordering::SeqCst) == p.id {
+        return; // already polling this PIN
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if app.shutdown.is_cancelled() || PIN_POLLER.load(Ordering::SeqCst) != p.id {
+                return;
+            }
+            if pending_pin(&app).map(|q| q.id) != Some(p.id) {
+                break; // finished, replaced or expired
+            }
+            if app.db.account_token().ok().flatten().is_some() {
+                clear_pending_pin(&app, p.id);
+                break;
+            }
+            match app.plex.pin_check(p.id).await {
+                Ok(Some(acc)) => {
+                    clear_pending_pin(&app, p.id);
+                    tracing::info!("signed in as {} via plex.tv", acc.username);
+                    adapters::after_sign_in(&app);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // Expired or unknown PINs end the attempt; network errors are retried.
+                    if format!("{e:#}").contains("PIN expired") {
+                        clear_pending_pin(&app, p.id);
+                        break;
+                    }
+                    tracing::debug!("PIN check: {e:#}");
+                }
+            }
+        }
+        let _ = PIN_POLLER.compare_exchange(p.id, 0, Ordering::SeqCst, Ordering::SeqCst);
+    });
+}
+
 async fn auth_pin_start(State(ctx): State<Ctx>) -> ApiResult {
     let pin = ctx
         .app
@@ -181,12 +264,34 @@ async fn auth_pin_start(State(ctx): State<Ctx>) -> ApiResult {
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     let url = ctx.app.plex.pin_auth_url(&pin);
+    let pending = PendingPin { id: pin.id, code: pin.code.clone(), url: url.clone(), created_ms: now_ms() };
+    if let Ok(raw) = serde_json::to_string(&pending) {
+        let _ = ctx.app.db.kv_set(PENDING_PIN_KEY, &raw);
+    }
+    ensure_pin_poller(&ctx.app);
     Ok(Json(json!({ "id": pin.id, "code": pin.code, "url": url })))
 }
 
+/// The plex.tv sign-in waiting for approval, if any, so a reloaded page can show it again.
+async fn auth_pin_pending(State(ctx): State<Ctx>) -> ApiResult {
+    if ctx.app.db.account_token().ok().flatten().is_some() {
+        return Ok(Json(json!({ "pending": null })));
+    }
+    ensure_pin_poller(&ctx.app);
+    Ok(Json(json!({ "pending": pending_pin(&ctx.app).map(|p| json!({
+        "id": p.id, "code": p.code, "url": p.url,
+        "expires_in_secs": (PIN_LIFETIME_MS - (now_ms() - p.created_ms)).max(0) / 1000,
+    })) })))
+}
+
 async fn auth_pin_check(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult {
+    if ctx.app.db.account_token().ok().flatten().is_some() && pending_pin(&ctx.app).is_none() {
+        // The background checker already finished this sign-in.
+        return Ok(Json(json!({ "done": true, "account": null })));
+    }
     match ctx.app.plex.pin_check(id).await {
         Ok(Some(acc)) => {
+            clear_pending_pin(&ctx.app, id);
             adapters::after_sign_in(&ctx.app);
             Ok(Json(json!({ "done": true, "account": acc })))
         }

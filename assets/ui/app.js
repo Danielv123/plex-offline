@@ -343,6 +343,12 @@ const narrowMq = window.matchMedia('(max-width: 760px)');
 
 // ---------------- sign in ----------------
 let pinTimer = null;
+/** Checks the pending plex.tv request right away (set while the sign-in page shows one). */
+let pinPollNow = null;
+// Returning from the browser: check at once instead of waiting for the next poll.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && pinPollNow) pinPollNow();
+});
 /** In the Android app the UI runs in a webview: hand external links to the system browser. */
 function openExternal(e) {
   const p = S.status && S.status.platform;
@@ -360,9 +366,10 @@ async function viewSignin(root, isCurrent) {
   }
   const pinBox = h('div', { class: 'stack' },
     h('p', { class: 'muted' }, 'Approve Plex Offline on plex.tv in your browser. Your password never passes through this app.'));
-  const startPin = act(async () => {
+  // Show a plex.tv request (new, or one still pending from before a reload) and poll it.
+  // The core also checks it in the background, so sign-in completes even if this page is gone.
+  const showPin = (pin) => {
     clearTimeout(pinTimer);
-    const pin = await post('/api/auth/pin');
     clear(pinBox).append(
       h('p', null, 'Approve the request on plex.tv (log in there if asked), then come back here.'),
       h('div', { class: 'row' },
@@ -370,19 +377,24 @@ async function viewSignin(root, isCurrent) {
         h('button', { class: 'btn', onclick: startPin }, 'Start over')),
       h('p', { class: 'muted small' }, 'Request code: ', h('b', null, pin.code)),
       h('p', { class: 'muted small', id: 'pin-status', role: 'status' }, 'Waiting for approval…'));
-    const started = Date.now();
+    const expiresAt = Date.now() + (pin.expires_in_secs != null ? pin.expires_in_secs * 1000 : 15 * 60 * 1000);
     const poll = async () => {
+      clearTimeout(pinTimer);
       if (!document.body.contains(pinBox)) return;
-      if (Date.now() - started > 15 * 60 * 1000) { const s = $('#pin-status'); if (s) s.textContent = 'This code expired. Start over to get a new one.'; return; }
+      if (Date.now() > expiresAt) { const s = $('#pin-status'); if (s) s.textContent = 'This code expired. Start over to get a new one.'; return; }
       try {
         const r = await api('/api/auth/pin/' + pin.id);
         if (r.done) { toast('Signed in as ' + (r.account ? r.account.username : 'Plex user'), 'ok'); await afterSignIn(); return; }
       } catch (e) { const s = $('#pin-status'); if (s) s.textContent = 'Problem checking: ' + e.message + ' (retrying)'; }
       pinTimer = setTimeout(poll, 2000);
     };
+    pinPollNow = poll;
     pinTimer = setTimeout(poll, 2000);
-  });
+  };
+  const startPin = act(async () => { showPin(await post('/api/auth/pin')); });
   pinBox.appendChild(h('button', { class: 'btn primary', onclick: startPin }, 'Sign in with plex.tv'));
+  // Coming back from the browser can reload this page: pick up the request that is still pending.
+  api('/api/auth/pin/pending').then((r) => { if (r && r.pending && isCurrent()) showPin(r.pending); }).catch(() => {});
 
   const login = h('input', { type: 'text', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', required: true });
   const pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
@@ -404,7 +416,7 @@ async function viewSignin(root, isCurrent) {
   field('Email or username', login), field('Password', pass), field('Two-factor code (only if enabled)', otp),
   err, h('button', { class: 'btn primary', type: 'submit' }, 'Sign in with password'));
 
-  root.append(h('h1', null, 'Sign in to Plex'),
+  root.append(h('h1', { id: 'signin-title' }, 'Sign in to Plex'),
     h('p', { class: 'muted' }, 'Plex Offline uses your Plex account to find your servers.'),
     h('div', { class: 'cards2', style: { marginTop: '18px' } },
       h('div', { class: 'card' }, h('h2', { style: { marginTop: 0 } }, 'Recommended: approve on plex.tv'), pinBox),
@@ -415,6 +427,7 @@ async function viewSignin(root, isCurrent) {
 
 async function afterSignIn() {
   clearTimeout(pinTimer);
+  pinPollNow = null;
   await loadAuth();
   try { await post('/api/servers/refresh'); } catch (e) { /* shown in status */ }
   await loadStatus();
@@ -1459,7 +1472,10 @@ function connectEvents() {
         else if (!S.status || !S.status.player || !S.status.player.title) statusSoon(300);
         break;
       case 'notice': toast(ev.message, ev.level === 'error' || ev.level === 'warn' ? 'error' : 'info'); break;
-      case 'auth_changed': loadAuth(); statusSoon(300); break;
+      case 'auth_changed':
+        // A plex.tv sign-in finished in the background: leave the sign-in page.
+        loadAuth().then(() => { if (S.auth && S.auth.signed_in && $('#signin-title')) afterSignIn(); });
+        statusSoon(300); break;
       case 'resync': statusSoon(); softRefresh(); break;
     }
   };
