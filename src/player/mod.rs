@@ -265,6 +265,23 @@ impl Player {
         }
     }
 
+    /// Pause/resume whatever plays (mpv or the platform player).
+    pub fn pause_any(&self, paused: bool) -> Result<()> {
+        if self.native.lock().unwrap().is_some() {
+            return self.native_set_paused(paused);
+        }
+        self.set_paused(paused)
+    }
+
+    /// Seek whatever plays to an absolute position.
+    pub fn seek_any(&self, position_ms: i64) -> Result<()> {
+        let n = self.native.lock().unwrap().clone();
+        if let Some(n) = n {
+            return n.backend().seek(n.id, position_ms.max(0));
+        }
+        self.seek_to(position_ms)
+    }
+
     /// Pause/resume the platform player (no-op error when nothing plays there).
     pub fn native_set_paused(&self, paused: bool) -> Result<()> {
         let s = self.native.lock().unwrap().clone();
@@ -516,6 +533,11 @@ pub fn has_partial(app: &Arc<App>, item: &Item) -> bool {
             .ok()
             .flatten()
             .is_some_and(|d| d.state != crate::model::DownloadState::Completed)
+}
+
+/// `play` would play `r` while it downloads (no local file yet, unfinished download).
+pub fn plays_partial(app: &Arc<App>, r: &ItemRef) -> bool {
+    matches!(choose_source(app, r, Mode::Auto), Ok(Choice::Partial(_)))
 }
 
 /// File extension for the media URL (players may use it as a format hint).

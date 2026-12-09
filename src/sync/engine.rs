@@ -1036,6 +1036,14 @@ fn orphan_candidates(downloads: &[Download], enabled_rules: &HashSet<i64>) -> Ve
         .collect()
 }
 
+/// The item is being played (recent progress reports, the player's current item, or a played
+/// file that is still downloading): its files must not be deleted now.
+fn in_use(app: &App, r: &ItemRef) -> bool {
+    app.sync.is_playing(r)
+        || app.downloads.is_watched(r)
+        || app.player.status().playing.as_ref() == Some(r)
+}
+
 /// Remove an unfinished download (and its .part). Never touches completed downloads or the
 /// item being played.
 async fn remove_unfinished(app: &Arc<App>, d: &Download, why: &str) -> bool {
@@ -1047,7 +1055,7 @@ async fn remove_unfinished(app: &Arc<App>, d: &Download, why: &str) -> bool {
         server_id: cur.server_id.clone(),
         rating_key: cur.rating_key.clone(),
     };
-    if cur.state == DownloadState::Completed || app.sync.is_playing(&r) {
+    if cur.state == DownloadState::Completed || in_use(app, &r) {
         return false;
     }
     match app.downloads.remove(app, cur.id, true).await {
@@ -1143,7 +1151,8 @@ async fn cleanup(app: &Arc<App>) -> Result<()> {
         let Some(ws) = app.db.watch_state(&r)? else {
             continue;
         };
-        if !ws.watched || ws.view_offset_ms > 0 || app.sync.is_playing(&r) {
+        // Never while it plays (also while it is still downloading): deferred to a later pass.
+        if !ws.watched || ws.view_offset_ms > 0 || in_use(app, &r) {
             continue;
         }
         let since = ws.last_viewed_at.unwrap_or(ws.local_updated_at);
@@ -1199,6 +1208,22 @@ mod tests {
             server_id: "srv".into(),
             rating_key: k.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_defers_while_a_downloading_file_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            crate::db::Db::open_in_memory().unwrap(),
+            crate::app::Paths::for_dir(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        assert!(!in_use(&app, &r("9")));
+        // Played while it downloads (no progress reported yet): never deleted meanwhile.
+        app.downloads.watch(&app, &r("9"), 1, true);
+        assert!(in_use(&app, &r("9")));
+        app.downloads.unwatch_session(&app, 1);
+        assert!(!in_use(&app, &r("9")));
     }
 
     #[test]

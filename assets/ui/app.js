@@ -96,6 +96,50 @@ function act(fn, okMsg) {
   };
 }
 
+/**
+ * Start playback. A file that is still downloading plays while it downloads; on mobile data with
+ * "Wi-Fi only" on, the server asks once whether the rest may come over mobile data (default: no).
+ */
+async function playItem(sid, rk, fromStart) {
+  const body = { server_id: sid, rating_key: rk, from_start: !!fromStart };
+  let r = await post('/api/play', body);
+  if (r && r.needs_confirm === 'metered') {
+    const yes = await askMeteredData(r.message);
+    r = await post('/api/play', { ...body, allow_metered: yes });
+  }
+  return r;
+}
+
+/** "Download the rest over mobile data while you watch?" No is the default (focused) answer. */
+function askMeteredData(text) {
+  return new Promise((resolve) => {
+    let m = null;
+    const no = h('button', { class: 'btn', onclick: () => m.close(false) }, 'No, wait for Wi-Fi');
+    m = openModal('Mobile data', h('div', null,
+      h('div', { class: 'confirm-text' }, text || 'This file is still downloading. Download the rest over mobile data while you watch?'),
+      h('p', { class: 'muted small' }, 'Without mobile data, playback stops where the download ends and continues on Wi-Fi.'),
+      h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '14px' } },
+        no, h('button', { class: 'btn primary', onclick: () => m.close(true) }, 'Use mobile data'))),
+    { width: '480px', onClose: (v) => resolve(v === true), initialFocus: no, noClose: true });
+  });
+}
+
+/** Readiness of a file that is still downloading (`download::live::Readiness`), as a hint. */
+function readyText(rd) {
+  if (!rd) return 'Play now (may pause to buffer)';
+  if (rd.ready) return 'Ready to play';
+  if (rd.wait_secs !== null && rd.wait_secs !== undefined) return 'Ready to play smoothly in ~' + fmtEta(rd.wait_secs) + ' · Play now may pause to buffer';
+  return 'Play now (may pause to buffer)';
+}
+
+/** Short form for buttons/tiles. */
+function readyShort(rd) {
+  if (!rd) return '';
+  if (rd.ready) return 'ready';
+  if (rd.wait_secs !== null && rd.wait_secs !== undefined) return 'smooth in ~' + fmtEta(rd.wait_secs);
+  return '';
+}
+
 /** Poster for shows/seasons: server-side fallbacks (art, first episode) when there is no thumb. */
 function posterUrl(sid, e, w, hgt) {
   if (e.thumb || !(e.kind === 'show' || e.kind === 'season')) return imgUrl(sid, e.thumb, w, hgt);
@@ -316,9 +360,24 @@ function renderStatus() {
     bar.appendChild(h('span', { class: 'item playing nowplaying' },
       h('span', { class: 'np-title', title: p.title || '' }, (p.paused ? '⏸ ' : '▶ ') + (p.title || 'Playing')),
       h('span', { class: 'np-time' }, fmtClock(p.position_ms) + (p.duration_ms ? ' / ' + fmtClock(p.duration_ms) : '')),
+      npDownload(p),
       h('button', { class: 'btn small', 'aria-label': 'Stop playback', onclick: act(() => post('/api/player/stop')) }, 'Stop')));
   }
   bar.appendChild(h('span', { class: 'item muted hide-sm' }, 'v' + st.version));
+}
+
+/** Now-playing bar: buffer state of a file that is played while it downloads. */
+function npDownload(p) {
+  const d = p.download;
+  if (!d || d.complete) return null;
+  const pct = d.total_bytes ? Math.floor(100 * d.have_bytes / d.total_bytes) : 0;
+  const rate = d.total_bytes && p.duration_ms ? d.total_bytes / (p.duration_ms / 1000) : 0;
+  const ahead = rate ? d.ahead_bytes / rate : null;
+  let txt = p.buffering ? 'Buffering… ' : '';
+  txt += '↓ ' + pct + '%';
+  if (ahead !== null) txt += ' · ' + fmtClock(ahead * 1000) + ' ready';
+  if (d.speed_bps) txt += ' · ' + fmtBytes(d.speed_bps) + '/s';
+  return h('span', { class: 'np-dl' + (d.message ? ' warn-text' : ''), title: d.message || 'Downloading while you watch' }, d.message ? d.message + ' · ' + txt : txt);
 }
 
 // ---------------- platform ----------------
@@ -446,11 +505,13 @@ function playTile(i, label) {
   const sub = i.kind === 'episode' ? epCode(i) + ' · ' + i.title : [i.year, fmtDur(i.duration_ms)].filter(Boolean).join(' · ');
   const pst = poster(localThumb(i.server_id, i.rating_key), title, { wide: true, progress: progressOf(i) });
   pst.appendChild(h('span', { class: 'badge grey left', 'aria-hidden': 'true' }, '▶ ' + label));
-  const play = act(() => post('/api/play', { server_id: i.server_id, rating_key: i.rating_key, from_start: false }));
+  if (i.partial) pst.appendChild(h('span', { class: 'badge', title: readyText(i.readiness) }, '↓ ' + Math.floor((i.progress || 0) * 100) + '%'));
+  const play = act(() => playItem(i.server_id, i.rating_key, false));
   const btn = h('button', { class: 'poster-btn', type: 'button', 'aria-label': label + ': ' + title + (i.kind === 'episode' ? ' ' + epCode(i) : ''), onclick: play }, pst);
   return h('div', { class: 'tile' }, btn,
     h('a', { class: 't', href, title }, title),
-    h('div', { class: 's' }, sub));
+    h('div', { class: 's' }, sub),
+    i.partial ? h('div', { class: 's muted' }, 'Downloading · ' + readyText(i.readiness)) : null);
 }
 
 /** First-run card: shown while signed in without any rules (dismissable). */
@@ -476,12 +537,12 @@ function localActions(i, refresh) {
   const resumable = i.view_offset_ms > 10000 && !i.watched;
   const btns = [];
   if (!i.file_exists) btns.push(h('span', { class: 'tag err' }, 'File missing'));
-  btns.push(h('button', { class: 'btn small primary', disabled: !i.file_exists, onclick: act(() => post('/api/play', { ...ref, from_start: false })) },
+  btns.push(h('button', { class: 'btn small primary', disabled: !i.file_exists, onclick: act(() => playItem(ref.server_id, ref.rating_key, false)) },
     resumable ? '▶ Resume ' + fmtClock(i.view_offset_ms) : '▶ Play'));
-  if (resumable) btns.push(h('button', { class: 'btn small wide-only', onclick: act(() => post('/api/play', { ...ref, from_start: true })) }, 'From start'));
+  if (resumable) btns.push(h('button', { class: 'btn small wide-only', onclick: act(() => playItem(ref.server_id, ref.rating_key, true)) }, 'From start'));
   btns.push(h('button', { class: 'btn small', onclick: () => openSubtitles(i.server_id, i.rating_key, i.display_name) }, 'Subtitles'));
   btns.push(moreMenu([
-    resumable ? { label: 'Play from the start', cls: 'narrow-only', fn: act(() => post('/api/play', { ...ref, from_start: true })) } : null,
+    resumable ? { label: 'Play from the start', cls: 'narrow-only', fn: act(() => playItem(ref.server_id, ref.rating_key, true)) } : null,
     { label: i.watched ? 'Mark unwatched' : 'Mark watched', fn: act(() => setWatched(i.server_id, i.rating_key, !i.watched, i.display_name)) },
     i.show_rating_key ? { label: 'Show on Plex', fn: () => { location.hash = '#/browse/' + enc(i.server_id) + '/item/' + enc(i.rating_key); } } : null,
     i.download_id ? { label: 'Delete from ' + here(), danger: true, fn: act(async () => {
@@ -508,9 +569,10 @@ function libraryShow(root, lib, sid, showRk) {
       rule ? h('p', { class: 'muted' }, (rule.enabled ? 'Keeping the next ' + plural(rule.keep_unwatched, 'unwatched episode') + ' downloaded' : 'Rule paused') +
         (rule.delete_watched ? '; watched episodes are deleted after ' + rule.delete_after_hours + ' h' : '') + '.') : null,
       h('div', { class: 'row actionbar dock' },
-        next ? h('button', { class: 'btn primary', onclick: act(() => post('/api/play', { server_id: sid, rating_key: next.rating_key, from_start: false })) },
-          '▶ Play next: ' + epCode(next)) : null,
+        next ? h('button', { class: 'btn primary', title: next.partial ? readyText(next.readiness) : '', onclick: act(() => playItem(sid, next.rating_key, false)) },
+          '▶ Play next: ' + epCode(next) + (next.partial ? ' (downloading ' + Math.floor((next.progress || 0) * 100) + '%)' : '')) : null,
         h('a', { class: 'btn', href: '#/browse/' + enc(sid) + '/show/' + enc(showRk) }, 'More episodes on Plex')))));
+  if (next && next.partial) root.appendChild(h('p', { class: 'muted small' }, epCode(next) + ' is still downloading: ' + readyText(next.readiness) + '.'));
   for (const season of show.seasons) {
     root.appendChild(h('h2', null, season.index === 0 ? 'Specials' : 'Season ' + season.index));
     root.appendChild(h('div', { class: 'eplist' }, season.episodes.map((e) => episodeRow(e, {
@@ -521,9 +583,13 @@ function libraryShow(root, lib, sid, showRk) {
   }
 }
 
+/** Next unwatched episode in order: downloaded, or still downloading (plays while it downloads). */
 function nextUp(show) {
-  for (const s of show.seasons) for (const e of s.episodes) if (!e.watched && e.file_exists) return e;
-  return null;
+  const key = (e) => (e.season_index || 0) * 100000 + (e.episode_index || 0);
+  let best = null;
+  for (const s of show.seasons) for (const e of s.episodes) if (!e.watched && e.file_exists) { best = e; break; }
+  for (const e of show.partial || []) if (!e.watched && (!best || key(e) < key(best))) best = e;
+  return best;
 }
 
 function episodeRow(e, o) {
@@ -857,9 +923,11 @@ function onlineItemActions(sid, e, opts = {}) {
   const name = e.kind === 'episode' ? epCode(e) + ' ' + e.title : e.title;
   const watchedNow = (e.view_count || 0) > 0;
   const resumable = (e.view_offset_ms || 0) > 10000;
-  const playIt = (fromStart) => act(() => post('/api/play', { server_id: sid, rating_key: e.rating_key, from_start: fromStart }));
-  out.push(h('button', { class: 'btn small primary', title: e.downloaded ? 'Play the downloaded file' : 'Stream from the server', onclick: playIt(false) },
+  const playIt = (fromStart) => act(() => playItem(sid, e.rating_key, fromStart));
+  const downloading = !e.downloaded && e.download && e.download.state !== 'completed' && e.download.state !== 'failed';
+  out.push(h('button', { class: 'btn small primary', title: e.downloaded ? 'Play the downloaded file' : downloading ? 'Play while it downloads: ' + readyText(e.download.readiness) : 'Stream from the server', onclick: playIt(false) },
     resumable ? '▶ Resume ' + fmtClock(e.view_offset_ms) : '▶ Play'));
+  if (downloading && readyShort(e.download.readiness)) out.push(h('span', { class: 'small muted ready-hint' }, readyShort(e.download.readiness)));
   if (resumable) out.push(h('button', { class: 'btn small wide-only', onclick: playIt(true) }, 'From start'));
   if (e.download && e.download.state === 'failed') {
     out.push(h('button', { class: 'btn small', title: e.download.error || '', onclick: act(async () => { await post('/api/downloads/' + e.download.id + '/retry'); softRefresh(200); }, 'Retrying') }, 'Retry download'));
@@ -979,7 +1047,11 @@ function downloadRow(d) {
     const mv = (action, title, glyph) => icon(title, glyph, () => move(action), 'wide-only');
     actions.push(mv('top', 'Move to top (whole show)', '⤒'), mv('up', 'Move up', '↑'), mv('down', 'Move down', '↓'), mv('bottom', 'Move to bottom', '⤓'));
   }
-  if (d.state === 'completed') actions.push(h('button', { class: 'btn small', onclick: act(() => post('/api/play', { server_id: d.server_id, rating_key: d.rating_key, from_start: false })) }, '▶ Play'));
+  if (d.state === 'completed') actions.push(h('button', { class: 'btn small', onclick: act(() => playItem(d.server_id, d.rating_key, false)) }, '▶ Play'));
+  else if (d.state !== 'failed' && d.bytes_total) {
+    // Play while it downloads: the download follows the player.
+    actions.unshift(h('button', { class: 'btn small primary', title: readyText(d.readiness), 'aria-label': 'Play while downloading: ' + d.name, onclick: act(() => playItem(d.server_id, d.rating_key, false)) }, d.playing ? '▶ Playing' : '▶ Play'));
+  }
   const remove = async () => {
     const cb = h('input', { type: 'checkbox', checked: true });
     const ok = await confirmDialog('Remove download', 'Remove “' + d.name + '” from the list?', 'Remove', h('label', { class: 'check' }, cb, 'Also delete downloaded files'));
@@ -1004,6 +1076,7 @@ function downloadRow(d) {
     h('div', { class: 'progress' },
       h('div', { class: 'bar', role: 'progressbar', 'aria-label': 'Progress', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(pct)) }, h('i', { style: { width: pct.toFixed(1) + '%' } })),
       h('div', { class: 'sub' }, h('span', { class: 'state ' + d.state }, d.state), ' ', h('span', { class: 'dl-text' }, dlSubText(d)),
+        d.state !== 'completed' && d.state !== 'failed' && d.bytes_total ? h('div', { class: 'small muted ready-hint' }, d.playing ? 'Playing while it downloads' : readyText(d.readiness)) : null,
         d.state === 'queued' && blockedReason() ? h('div', { class: 'warn-text' }, blockedReason()) : null,
         d.error && d.state !== 'completed' ? h('div', { class: (d.state === 'failed' ? 'err-text' : 'muted') + ' wrap' }, d.state === 'failed' ? d.error : 'Waiting: ' + d.error) : null)));
 }

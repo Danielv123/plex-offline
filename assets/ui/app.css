@@ -78,6 +78,9 @@ h3 { font-size: 15px; margin: 16px 0 8px; color: var(--muted); font-weight: 600;
 .dot.on { background: var(--ok); } .dot.off { background: var(--err); }
 .statusbar .playing { color: var(--text); min-width: 0; }
 .statusbar .np-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.statusbar .np-dl { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.statusbar .np-dl.warn-text { color: var(--warn); }
+.ready-hint { align-self: center; }
 .statusbar .srv-sum { display: none; }
 
 /* buttons + inputs */
@@ -359,6 +362,7 @@ img { -webkit-user-drag: none; }
   .statusbar .nowplaying { order: -1; flex: 1 0 100%; display: flex; align-items: center; gap: 10px; padding: 4px 0 6px; border-bottom: 1px solid var(--line); font-size: 14px; }
   .statusbar .nowplaying .np-title { flex: 1; font-weight: 600; }
   .statusbar .nowplaying .np-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .statusbar .nowplaying .np-dl { font-size: 12px; }
 
   .main { padding: 10px 12px calc(var(--bottom-ui) + 24px); }
   .main:has(.actionbar.dock) { padding-bottom: calc(var(--bottom-ui) + 96px); }

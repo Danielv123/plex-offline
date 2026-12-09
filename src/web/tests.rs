@@ -1434,3 +1434,65 @@ async fn web_media_serves_present_bytes_and_waits_for_missing_ones() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn web_play_while_downloading_asks_once_about_mobile_data() {
+    let (c, d) = ctx();
+    let db = &c.app.db;
+    // A local episode and the next one still downloading.
+    let f = d.path().join("ep1.mkv");
+    std::fs::write(&f, b"video").unwrap();
+    db.upsert_item(&item("e1", ItemKind::Episode, Some(("show1", 1, 1)), Some(f.to_str().unwrap())))
+        .unwrap();
+    db.upsert_item(&item("e2", ItemKind::Episode, Some(("show1", 1, 2)), None))
+        .unwrap();
+    let r2 = ItemRef {
+        server_id: "srv".into(),
+        rating_key: "e2".into(),
+    };
+    let id = db.enqueue_download(&r2, 10_000_000 + 10_002, None).unwrap();
+    db.set_download_progress(id, 617, Some(1234)).unwrap();
+    // The range server runs for this app (registered like `serve` does).
+    SERVERS
+        .lock()
+        .unwrap()
+        .push((Arc::downgrade(&c.app), c.auth.clone()));
+    assert!(crate::player::plays_partial(&c.app, &r2));
+    // The downloads list and the library offer it, with a readiness estimate.
+    let (_, v) = send(&c, req("GET", "/api/downloads").body(Body::empty()).unwrap()).await;
+    assert!(v[0].get("readiness").is_some(), "{v}");
+    assert_eq!(v[0]["playing"], false);
+    let (_, lib) = send(&c, req("GET", "/api/library").body(Body::empty()).unwrap()).await;
+    let partial = &lib["shows"][0]["partial"];
+    assert_eq!(partial[0]["rating_key"], "e2", "{lib}");
+    assert_eq!(partial[0]["partial"], true);
+    assert!(partial[0].get("readiness").is_some());
+    // Wi-Fi only on mobile data: the first play asks.
+    let mut s = db.settings().unwrap();
+    s.wifi_only = true;
+    db.save_settings(&s).unwrap();
+    c.app.downloads.set_network(
+        &c.app,
+        crate::download::network::NetworkState {
+            known: true,
+            connected: true,
+            metered: true,
+        },
+    );
+    let body = serde_json::json!({ "server_id": "srv", "rating_key": "e2" });
+    let (st, v) = send(&c, json_req("POST", "/api/play", body.clone())).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["needs_confirm"], "metered");
+    assert!(v["message"].as_str().unwrap().contains("mobile data"));
+    // The answer is remembered (here "no"); playback itself needs libmpv in this test.
+    let mut b2 = body.clone();
+    b2["allow_metered"] = serde_json::json!(false);
+    let _ = send(&c, json_req("POST", "/api/play", b2)).await;
+    assert_eq!(c.app.downloads.metered_answer(&r2), Some(false));
+    let (_, v) = send(&c, json_req("POST", "/api/play", body)).await;
+    assert_ne!(v["needs_confirm"], "metered", "asked once");
+    // A downloaded item never asks.
+    let r1 = serde_json::json!({ "server_id": "srv", "rating_key": "e1" });
+    let (_, v) = send(&c, json_req("POST", "/api/play", r1)).await;
+    assert_ne!(v["needs_confirm"], "metered");
+}

@@ -69,6 +69,8 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/play", post(play))
         .route("/api/player", get(player_get))
         .route("/api/player/stop", post(player_stop))
+        .route("/api/player/pause", post(player_pause))
+        .route("/api/player/seek", post(player_seek))
         .route(
             "/api/player/install",
             get(player_install_status).post(player_install),
@@ -417,14 +419,15 @@ fn decorate(ctx: &Ctx, sid: &str, entries: Vec<Entry>) -> Vec<Value> {
             let mut v = serde_json::to_value(&e).unwrap_or(Value::Null);
             if let Some(o) = v.as_object_mut() {
                 if let Some(d) = dls.get(&rk) {
-                    o.insert(
-                        "download".into(),
-                        download_brief(
-                            d,
-                            positions.get(&d.id).copied(),
-                            ctx.app.downloads.live_progress(d.id),
-                        ),
+                    let mut b = download_brief(
+                        d,
+                        positions.get(&d.id).copied(),
+                        ctx.app.downloads.live_progress(d.id),
                     );
+                    if d.state != DownloadState::Completed {
+                        b["readiness"] = readiness_json(&ctx.app, &item_ref(sid.to_string(), rk.clone()));
+                    }
+                    o.insert("download".into(), b);
                 }
                 o.insert("downloaded".into(), json!(local.contains(&rk)));
                 if let Some(r) = rules.get(&rk) {
@@ -434,6 +437,23 @@ fn decorate(ctx: &Ctx, sid: &str, entries: Vec<Entry>) -> Vec<Value> {
             v
         })
         .collect()
+}
+
+/// Can a downloading item be played smoothly now (from its resume point)? `null` if unknown.
+/// See `download::live::estimate`.
+fn readiness_json(app: &std::sync::Arc<crate::app::App>, r: &ItemRef) -> Value {
+    let start = app
+        .db
+        .watch_state(r)
+        .ok()
+        .flatten()
+        .filter(|w| !w.watched)
+        .map(|w| w.view_offset_ms)
+        .unwrap_or(0);
+    match app.downloads.readiness(app, r, start) {
+        Some(x) => json!(x),
+        None => Value::Null,
+    }
 }
 
 /// 1-based position of each queued/downloading download in the queue (priority order).
@@ -1047,6 +1067,8 @@ struct LibShow {
     rule: Option<Rule>,
     last_added: Millis,
     seasons: Vec<LibSeason>,
+    /// Episodes of this show that are still downloading (playable while they download).
+    partial: Vec<Value>,
 }
 
 /// Group all downloaded items: shows -> seasons -> episodes, plus movies.
@@ -1159,6 +1181,7 @@ pub fn build_library(db: &crate::db::Db) -> anyhow::Result<Value> {
                         rule: rules.get(&sk).cloned(),
                         last_added: 0,
                         seasons: vec![],
+                        partial: vec![],
                     });
                     shows.len() - 1
                 });
@@ -1181,6 +1204,52 @@ pub fn build_library(db: &crate::db::Db) -> anyhow::Result<Value> {
             _ => movies.push(li),
         }
     }
+    // Unfinished downloads of shows in the library: "Play next" may offer them.
+    let local_keys: HashSet<(String, String)> = shows
+        .iter()
+        .flat_map(|s| s.seasons.iter().flat_map(|se| se.episodes.iter()))
+        .map(|e| (e.server_id.clone(), e.rating_key.clone()))
+        .collect();
+    for d in db.downloads()? {
+        if d.state == DownloadState::Completed {
+            continue;
+        }
+        let r = ItemRef {
+            server_id: d.server_id.clone(),
+            rating_key: d.rating_key.clone(),
+        };
+        if local_keys.contains(&(r.server_id.clone(), r.rating_key.clone())) {
+            continue;
+        }
+        let Some(it) = db.item(&r)? else { continue };
+        let (ItemKind::Episode, Some(show_rk)) = (it.kind, it.show_rating_key.clone()) else {
+            continue;
+        };
+        let Some(idx) = show_idx.get(&(it.server_id.clone(), show_rk)) else {
+            continue;
+        };
+        let w = watch.get(&(r.server_id.clone(), r.rating_key.clone()));
+        let total = d.bytes_total.or(it.part_size).unwrap_or(0);
+        shows[*idx].partial.push(json!({
+            "server_id": it.server_id,
+            "rating_key": it.rating_key,
+            "kind": it.kind,
+            "title": it.title,
+            "display_name": it.display_name(),
+            "show_title": it.show_title,
+            "show_rating_key": it.show_rating_key,
+            "season_index": it.season_index,
+            "episode_index": it.episode_index,
+            "duration_ms": it.duration_ms,
+            "watched": w.map(|w| w.watched).unwrap_or(false),
+            "view_offset_ms": w.map(|w| w.view_offset_ms).unwrap_or(0),
+            "partial": true,
+            "file_exists": false,
+            "download_id": d.id,
+            "download_state": d.state,
+            "progress": if total > 0 { (d.bytes_done as f64 / total as f64).min(1.0) } else { 0.0 },
+        }));
+    }
     for s in &mut shows {
         s.seasons.sort_by_key(|s| s.index);
         for se in &mut s.seasons {
@@ -1193,8 +1262,28 @@ pub fn build_library(db: &crate::db::Db) -> anyhow::Result<Value> {
 }
 
 async fn library(State(ctx): State<Ctx>) -> ApiResult {
-    let db = ctx.app.db.clone();
-    Ok(Json(blocking(move || build_library(&db)).await?))
+    let app = ctx.app.clone();
+    Ok(Json(
+        blocking(move || {
+            let mut v = build_library(&app.db)?;
+            // Readiness of episodes that are still downloading.
+            if let Some(shows) = v["shows"].as_array_mut() {
+                for s in shows {
+                    if let Some(parts) = s["partial"].as_array_mut() {
+                        for p in parts {
+                            let r = item_ref(
+                                p["server_id"].as_str().unwrap_or("").into(),
+                                p["rating_key"].as_str().unwrap_or("").into(),
+                            );
+                            p["readiness"] = readiness_json(&app, &r);
+                        }
+                    }
+                }
+            }
+            Ok(v)
+        })
+        .await?,
+    ))
 }
 
 // ======================= downloads =======================
@@ -1206,8 +1295,10 @@ async fn downloads_list(State(ctx): State<Ctx>) -> ApiResult {
     let v = blocking(move || {
         let dls = db.downloads()?;
         let mut out = Vec::with_capacity(dls.len());
+        let mut readiness_budget = 100usize;
         for d in dls {
-            let item = db.item(&ItemRef { server_id: d.server_id.clone(), rating_key: d.rating_key.clone() })?;
+            let r = ItemRef { server_id: d.server_id.clone(), rating_key: d.rating_key.clone() };
+            let item = db.item(&r)?;
             let lp = if d.state == DownloadState::Downloading { app.downloads.live_progress(d.id) } else { None };
             let speed = match lp {
                 Some((_, s)) if s > 0 => s,
@@ -1245,7 +1336,15 @@ async fn downloads_list(State(ctx): State<Ctx>) -> ApiResult {
                 "kind": item.as_ref().map(|i| i.kind),
                 "show_title": item.as_ref().and_then(|i| i.show_title.clone()),
                 "show_rating_key": item.as_ref().and_then(|i| i.show_rating_key.clone()),
+                "playing": app.downloads.is_watched(&r),
             }));
+            // Play while downloading: how soon it plays smoothly (first ones in the queue).
+            if d.state != DownloadState::Completed && readiness_budget > 0 {
+                readiness_budget -= 1;
+                if let Some(o) = out.last_mut().and_then(|v| v.as_object_mut()) {
+                    o.insert("readiness".into(), readiness_json(&app, &r));
+                }
+            }
             // Any further model fields (e.g. live `bytes_received`) pass through unchanged.
             if let (Some(o), Value::Object(raw)) = (out.last_mut().and_then(|v| v.as_object_mut()), serde_json::to_value(&d)?) {
                 for (k, v) in raw {
@@ -1616,12 +1715,37 @@ struct PlayBody {
     rating_key: String,
     #[serde(default)]
     from_start: bool,
+    /// Answer to "download the rest over mobile data while you watch?" (asked once per item
+    /// and app run, when Wi-Fi only is on and the network is metered).
+    #[serde(default)]
+    allow_metered: Option<bool>,
 }
 
+/// Text of the mobile-data question (also in the UI).
+const METERED_QUESTION: &str =
+    "This file is still downloading. Download the rest over mobile data while you watch?";
+
 async fn play(State(ctx): State<Ctx>, Json(b): Json<PlayBody>) -> ApiResult {
-    // Downloaded items play from disk; others are streamed by the player (online only).
+    // Downloaded items play from disk, downloading ones through the range server (the
+    // download follows the player), others are streamed by the player (online only).
     let r = item_ref(b.server_id, b.rating_key);
     let app = ctx.app.clone();
+    let (a2, r2) = (app.clone(), r.clone());
+    let ask = blocking(move || {
+        Ok(crate::player::plays_partial(&a2, &r2) && a2.downloads.needs_metered_question(&a2, &r2))
+    })
+    .await?;
+    match b.allow_metered {
+        Some(yes) => app.downloads.set_metered_answer(&r, yes),
+        None if ask => {
+            return Ok(Json(json!({
+                "ok": false,
+                "needs_confirm": "metered",
+                "message": METERED_QUESTION,
+            })))
+        }
+        None => {}
+    }
     tokio::task::spawn_blocking(move || app.player.play(&app, &r, b.from_start))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("task failed: {e}")))?
@@ -1631,6 +1755,8 @@ async fn play(State(ctx): State<Ctx>, Json(b): Json<PlayBody>) -> ApiResult {
 
 fn player_json(ctx: &Ctx, with_lib: bool) -> Value {
     let mut v = json!(ctx.app.player.status());
+    // Playing a file that is still downloading: buffer state for the now-playing bar.
+    v["download"] = json!(ctx.app.player.download_info(&ctx.app));
     if with_lib {
         v["libmpv"] = json!(ctx.app.player.libmpv_status(&ctx.app));
     }
@@ -1646,6 +1772,28 @@ async fn player_stop(State(ctx): State<Ctx>) -> ApiResult {
     let app = ctx.app.clone();
     let stopped = blocking(move || Ok(app.player.stop())).await?;
     Ok(Json(json!({ "ok": true, "stopped": stopped })))
+}
+
+#[derive(Deserialize)]
+struct PauseBody {
+    paused: bool,
+}
+
+async fn player_pause(State(ctx): State<Ctx>, Json(b): Json<PauseBody>) -> ApiResult {
+    let app = ctx.app.clone();
+    blocking(move || app.player.pause_any(b.paused)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SeekBody {
+    position_ms: i64,
+}
+
+async fn player_seek(State(ctx): State<Ctx>, Json(b): Json<SeekBody>) -> ApiResult {
+    let app = ctx.app.clone();
+    blocking(move || app.player.seek_any(b.position_ms)).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Start downloading libmpv in the background; poll `GET /api/player/install` for progress.
