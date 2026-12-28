@@ -89,7 +89,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
         if (!isFinishing) start()
     }
 
-    private fun start() {
+    private fun start(tryDirect: Boolean = true) {
         val ticket = ++generation
         finished = false
         lastPosition = 0
@@ -148,14 +148,16 @@ class VideoPlaybackActivity : AppCompatActivity() {
                             if (ticket == generation && task != null) fail("Stream lookup timed out")
                         }, 120_000)
                         task = VideoAccount.network.submit {
-                            val stream = runCatching { PublicVideo.resolve(ctx, id, quality) }.getOrNull()
+                            val stream = runCatching { PublicVideo.resolve(ctx, id, quality, tryDirect) }.getOrNull()
                             ui.post resolved@{
                                 if (ticket != generation || isFinishing) return@resolved
                                 task = null
                                 if (stream == null) fail("No compatible public MP4 found")
                                 else {
                                     titleText = stream.title
-                                    native { setMediaSource(videoTracks(source(stream.video), stream.audio?.let(::source)), position) }
+                                    native(stream.direct) {
+                                        setMediaSource(videoTracks(source(stream.video), stream.audio?.let(::source)), position)
+                                    }
                                 }
                             }
                         }
@@ -171,7 +173,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
         return ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(track.url))
     }
 
-    private fun native(configure: ExoPlayer.() -> Unit) {
+    private fun native(direct: Boolean = false, configure: ExoPlayer.() -> Unit) {
         root.removeAllViews()
         val controls = PlayerView(this).apply {
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
@@ -186,6 +188,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
         p.setAudioAttributes(AudioAttributes.DEFAULT, true)
         p.setHandleAudioBecomingNoisy(true)
         p.addListener(object : Player.Listener {
+            private var started = false
             override fun onPlaybackStateChanged(state: Int) {
                 if (p !== player) return
                 if (state == Player.STATE_ENDED) {
@@ -196,10 +199,33 @@ class VideoPlaybackActivity : AppCompatActivity() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (p !== player) return
                 controls.keepScreenOn = isPlaying
+                if (isPlaying) {
+                    started = true
+                    beginInterval(p)
+                }
                 if (!isPlaying && p.playbackState == Player.STATE_READY) save(true)
             }
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int
+            ) {
+                if (p === player && (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)) beginInterval(p)
+            }
             override fun onPlayerError(error: PlaybackException) {
-                if (p === player) fail(if (mode == "stream") "Stream interrupted" else "Could not play this file")
+                if (p !== player) return
+                // A returned URL may fail on the first media request. Give
+                // the public resolver one attempt, without restarting a video
+                // that the viewer has already begun watching.
+                if (direct && !started) {
+                    ui.post {
+                        if (p === player && !isFinishing) {
+                            release()
+                            start(tryDirect = false)
+                        }
+                    }
+                } else {
+                    fail(if (mode == "stream") "Stream interrupted" else "Could not play this file")
+                }
             }
         })
         p.configure()
@@ -207,6 +233,19 @@ class VideoPlaybackActivity : AppCompatActivity() {
         p.play()
         ui.postDelayed(checkpoint, 5000)
         controls.requestFocus()
+    }
+
+    private fun beginInterval(p: Player) {
+        val ctx = applicationContext
+        val pos = p.currentPosition
+        val length = p.duration.coerceAtLeast(0)
+        VideoStore.io.execute {
+            runCatching {
+                VideoAccount.call(ctx, "begin_interval") {
+                    put("id", id); put("position", pos); put("duration", length)
+                }
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")

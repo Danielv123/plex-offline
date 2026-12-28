@@ -1,6 +1,6 @@
 [package]
 name = "plex_offline"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Reliable offline downloads and playback for Plex on Windows, Android and Samsung TV"
 

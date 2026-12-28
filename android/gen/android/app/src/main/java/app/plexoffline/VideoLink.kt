@@ -6,7 +6,7 @@ import java.net.URI
  * extractor URLs, playlist parameters or caller-selected paths to yt-dlp. */
 object VideoLink {
     private val idPattern = Regex("[A-Za-z0-9_-]{11}")
-    private val watchHosts = setOf("www.youtube.com", "youtube.com", "m.youtube.com")
+    private val watchHosts = setOf("www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com")
     private val link = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
 
     fun validId(id: String) = idPattern.matches(id)

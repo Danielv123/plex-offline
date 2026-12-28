@@ -1,11 +1,14 @@
 package app.plexoffline
 
 import android.os.Bundle
+import android.content.Intent
+import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,11 +32,44 @@ class VideoHubTest {
         val state = VideoAccount.call(app, "status")
         assertFalse(VideoAccount.enabled(state))
         assertEquals(0, state.getInt("queue"))
+        assertFalse(state.getBoolean("remote_history"))
+        assertFalse(state.getBoolean("reporting"))
+        assertFalse(VideoAccount.hasReports(state))
+        assertEquals(0, state.getJSONObject("progress").getInt("queued"))
+        assertTrue(VideoAccount.enabled(JSONObject().put("reporting", true)))
+        assertTrue(VideoAccount.hasReports(JSONObject().put("reporting", true)
+            .put("progress", JSONObject().put("unconfirmed", 1))))
+        for (shelf in listOf("watch_later", "liked", "history")) {
+            val cached = VideoAccount.call(app, "saved_shelf") { put("shelf", shelf) }
+            assertEquals(0, cached.getJSONArray("videos").length())
+        }
+        for (op in listOf("enable_report", "youtube_history", "sync_youtube")) {
+            val error = runCatching { VideoAccount.call(app, op) { put("force", true); put("on", true) } }.exceptionOrNull()
+            assertTrue(error is VideoAccount.Problem)
+        }
+    }
+
+    @Test fun videoLinksOnlyOfferTheValidatedEntryPoint() {
+        fun targets(path: String) = app.packageManager.queryIntentActivities(
+            Intent(Intent.ACTION_VIEW, Uri.parse(path)).setPackage(app.packageName)
+                .addCategory(Intent.CATEGORY_BROWSABLE), 0
+        ).map { it.activityInfo.name }
+        for (url in listOf(VideoLink.url(id), "https://youtu.be/$id", "https://youtube.com/shorts/$id")) {
+            assertEquals(listOf(VideoEntryActivity::class.java.name), targets(url))
+        }
+        for (url in listOf("https://youtube.com/feed/downloads", "https://youtube.com/playlist?list=$id",
+            "https://example.test/watch?v=$id")) assertTrue(targets(url).isEmpty())
+        val remote = JSONObject().put("remote", true).put("position", 0).put("watched", false)
+        assertEquals(1234L, VideoAccount.resume(remote, 1234L))
+        assertEquals(0L, VideoAccount.resume(remote.put("watched",true), 1234L))
+        assertEquals(9000L, VideoAccount.resume(remote.put("watched",false).put("position",9000), 1234L))
     }
 
     @Test fun progressAcrossNativeAndEmbeddedPlayback() {
         val clip = VideoAccount.clip(id, "Demo · 一")
         assertFalse(VideoAccount.call(app, "state").optBoolean("sync"))
+        VideoAccount.call(app, "begin_interval") { put("id", id); put("position", 0); put("duration", 15000) }
+        assertEquals(0L, VideoAccount.position(app,id))
         VideoAccount.record(app, id, "Demo · 一", 5170, 15000, false, true)
         assertEquals(5170L, VideoAccount.position(app, id))
         val local = OfflineVideo(id,"Demo",VideoQuality.HD,OfflineVideo.State.READY,100,"",0)
@@ -134,6 +170,8 @@ class VideoHubTest {
         val hits = PublicVideo.search(app, "Google for Developers Android")
         assertTrue(hits.length() > 0)
         assertTrue((0 until hits.length()).any { hits.getJSONObject(it).getString("channel").length == 24 })
+        val related = VideoAccount.call(app,"related") { put("id", hits.getJSONObject(0).getString("id")) }
+        assertTrue(related.getJSONArray("videos").length()>0)
         val searchEnd = SystemClock.elapsedRealtime()
         instrumentation.sendStatus(2, Bundle().apply { putLong("searchMs", searchEnd - time) })
         check(NativeBridge.ensureCore(app))

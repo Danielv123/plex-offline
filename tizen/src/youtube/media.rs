@@ -35,6 +35,23 @@ pub struct Resolved {
     pub tracks: Vec<Track>,
 }
 
+impl From<plex_offline_core::youtube::innertube::Stream> for Resolved {
+    fn from(video: plex_offline_core::youtube::innertube::Stream) -> Self {
+        Self {
+            id: video.id,
+            title: video.title,
+            duration: video.duration / 1000,
+            tracks: vec![Track {
+                url: video.url,
+                format: video.format,
+                agent: video.agent.into(),
+                size: video.size,
+                ext: "mp4".into(),
+            }],
+        }
+    }
+}
+
 // Intentionally neither Debug nor Serialize. Never store a resolved URL.
 #[derive(Clone, Deserialize)]
 pub struct Track {

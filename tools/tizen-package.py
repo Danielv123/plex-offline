@@ -121,6 +121,8 @@ def verify(tpk, version=None):
                        b"api.github.com/repos/Danielv123/plex-offline/releases/latest", b"SHA256SUMS"):
             require(marker in lib, f"Missing TV updater: {marker!r}")
         for marker in (b"yt_catalog", b"yt_watch_clock", b"yt_thumbnails",
+                       b"youtubei.googleapis.com/youtubei/v1", b"yt_inner_cards", b"yt_inner_progress",
+                       b"FEwhat_to_watch", b"FEsubscriptions", b"FEhistory", b"videostatsWatchtimeUrl",
                        b"watch-history.json", b"subscriptions.csv",
                        b"www.youtube.com/iframe_api", b"drive.appdata"):
             require(marker in lib, f"Missing YouTube feature in TV library: {marker!r}")

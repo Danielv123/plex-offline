@@ -1,6 +1,6 @@
 # Plex Offline for Samsung TV
 
-This prototype targets the 2023 Samsung S95C. The app runs as a 32-bit ARM Rust library with Slint, TizenForge's loader and the TV's own decoder. It works as a remote-controlled home screen with Home, Browse, Downloads, YouTube and Settings. You can browse new uploads, get local recommendations, play or save authorized public videos and share resume points with Plex Offline on Android. No server at the house is required.
+This prototype targets the 2023 Samsung S95C. The app runs as a 32-bit ARM Rust library with Slint, TizenForge's loader and the TV's own decoder. It works as a remote-controlled home screen with Home, Browse, Downloads, YouTube and Settings. You can browse uploads and recommendations, play or save authorized public videos and share resume points with Plex Offline on Android. Version 0.4 adds experimental InnerTube account feeds and history. No server at the house is required.
 
 **Try a normal install first.** The S95C still needs a hardware check. TizenForge documents its tests on an [S90C with Tizen 7](https://github.com/TizenForge/tizenforge/blob/main/docs/compatibility.md). Firmware, developer certificates, USB access, the remote and supported media formats can differ.
 
@@ -63,8 +63,8 @@ The [TizenForge System installation API](https://github.com/TizenForge/system/bl
 ## First test on the S95C
 
 1. Select **Settings → Test video runtime**. This checks the bundled Python, yt-dlp format selection, JavaScript engine, TLS roots and FFmpeg offline. It needs no Google sign-in or separate TV tools.
-2. Copy the kit's `Plex Videos` folder to the top level of the USB drive. Plug it into the TV and open **YouTube → Saved videos → Refresh USB videos**. Choose **Offline test pattern → Play**. Check motion, pause, stop and resume. The clip is silent and excluded from both kinds of sync.
-3. Try **YouTube → Open video link** with a short public video you control. Choose **Stream with yt-dlp**. Test playback, seeking and Back, then resume from **YouTube → Watch history**. Also try **Play in YouTube** to check the embedded player on this firmware. Use **Search YouTube** to find a channel you like. Open a result with **OK**, choose **Follow on this TV** and check **Subscriptions** after the feed refreshes.
+2. Copy the kit's `Plex Videos` folder to the top level of the USB drive. Plug it into the TV and open **YouTube → Saved videos → Refresh USB videos**. Choose **Offline test pattern → Play**. Check motion, pause, stop and resume. The clip is silent and excluded from sync.
+3. Try **YouTube → Open video link** with a short public video you control. Choose **Stream in player**. Test playback, seeking and Back, then resume from **YouTube → Watch history**. Also try **Play in YouTube** to check the embedded player on this firmware. Use **Search YouTube** to find a channel you like. Open a result with **OK**, choose **Follow on this TV** and check **Subscriptions** after the feed refreshes.
 4. Choose **Settings → USB storage** and select a writable drive. The app creates a new `Plex Offline TV` folder with a small installation marker. Leave both intact. An existing unknown folder will be refused. The app also refuses to move an existing queue to a different drive.
 5. Choose **Save to USB** on the same video. Pause and resume it in **Downloads**. After it finishes, disconnect the network and play it from **YouTube → Saved videos**. Stop partway through, restart the app and verify the resume time.
 6. Choose **YouTube → Open YouTube app** and sign in to Samsung's YouTube app with the account that has Premium. Check your account there. Reopen Plex Offline afterwards. **Settings → Samsung Home** launches Samsung's home screen.
@@ -107,11 +107,11 @@ When Plex reports a file size and a limit is set, **Download** shows the time fo
 
 ## YouTube on the TV
 
-**Subscriptions** shows public uploads from the channels you follow, newest first. Open a public search result and choose **Follow on this TV**, import your channels from Takeout, or connect your YouTube account. **Channels** filters the feed. **Unfollow on this TV** removes a local follow. Google subscriptions are managed in YouTube.
+**Subscriptions** keeps YouTube's order when a signed-in feed is available and adds missing uploads from followed channels. Local follows, Takeout imports and public channel feeds also work without a Google account. Choose a creator on a video's detail page to see their recent uploads. **Follow on this TV** and **Unfollow on this TV** change the local list. Manage Google subscriptions in YouTube.
 
-**Recommended** uses channels and topics from your watch history, recent uploads and public search results. When connected to Google it can also use popular videos. Ranking happens on the TV and skips viewed or unfinished videos. YouTube does not expose its personalized Home feed to this app.
+**YouTube Home** shows signed-in recommendations when YouTube returns them. **Recommended** appears when the app ranks videos locally using watch history, uploads, searches and popular videos. Local ranking skips viewed or unfinished videos. Connecting an account also adds **Watch later** and **Liked videos**. Open either list to refresh it.
 
-Cached feeds open right away. **Refresh videos** checks for new uploads in batches of up to 36 channels, three requests at a time. Large lists may take a while. The TV keeps up to 8 MiB of thumbnails. Cached listings work offline, but playback without a connection needs a saved copy.
+Cached feeds open right away. The TV requests one page per account feed in the background. **Refresh videos** checks up to three pages per feed and refreshes local uploads in batches of up to 36 channels, three requests at a time. Account feeds keep up to 200 videos each for up to 30 days. The TV keeps up to 8 MiB of thumbnails. Playback offline needs a saved copy.
 
 ### Import from Google Takeout
 
@@ -124,16 +124,16 @@ Keep the exports private. Importing leaves your Google account unchanged and sen
 
 ### Playback and downloads
 
-**Search YouTube** finds up to 12 public videos at a time. **Open video link** accepts a video URL or the 11-character ID. Both work without an account. Search and lookup run on the TV, so a cold start may take a while. Press Back to cancel.
+**Search YouTube** uses the Rust InnerTube client for public videos and can fall back to yt-dlp. **Related videos** requests suggestions for the selected video. **Open video link** accepts a video URL or the 11-character ID. These work without an account. Press Back to cancel a lookup.
 
-- **Stream with yt-dlp** resolves a public video, then the TV decoder reads a seekable H.264/AAC MP4 through a temporary loopback address. It can start before the file finishes downloading and needs no USB drive. A combined stream with audio is required, often available only at 360p. Some videos have no compatible stream. The app discards the temporary media URL when playback stops.
+- **Stream in player** tries a compatible direct public MP4 from InnerTube, then yt-dlp if needed. The TV decoder reads a seekable H.264/AAC MP4 through a temporary loopback address. It can start before the file finishes downloading and needs no USB drive. A combined stream with audio is required, often available only at 360p. Some videos have no compatible stream. The app discards the temporary media URL when playback stops.
 - **Save to USB** uses the selected drive. **Download quality** cycles through 360p, 720p and 1080p ceilings, with 720p as the default. Higher qualities can use separate audio and video tracks. The TV's bundled FFmpeg joins them without transcoding. Allow roughly twice the final file size in free space during this step, plus the reserve. Find completed items under **Saved videos**.
 - **Play in YouTube** uses the [official IFrame player](https://developers.google.com/youtube/iframe_api_reference) inside Plex Offline. Some creators disable embedding. The TV browser may also block autoplay, embedded cookies or playback. Try OK to start, or use **Open in YouTube app**. The embedded player uses its own session. Signing into the Samsung app or connecting the Data API does not sign in this player.
 - **Open in YouTube app** hands a watch URL to Samsung's YouTube app, including the local resume time if available. Firmware may ignore the link or timestamp. **Continue on phone** displays the same URL as a QR code. Sign in to YouTube with your Premium account and enable Watch History there for YouTube's own recommendations, account history and resume behavior.
 
 **Continue watching** lists unfinished videos. **Watch history** shows the last 500 entries. Streamed videos, saved copies and Android exports share the same bookmark by video ID. Use **Mark watched**, **Mark unwatched** or **Reset progress** in the video details to correct a bookmark. The TV cannot observe playback in the separate Samsung or phone app.
 
-**Clear history…** removes local bookmarks, imported views, cached thumbnails and recent search results. It turns off device sync and discards pending playlist entries. Saved files, Plex history, existing Drive files and YouTube playlist entries remain.
+**Clear history…** removes local bookmarks, imported views, cached thumbnails and recent search results. It turns off device sync, hides YouTube history and discards pending progress and playlist updates. Saved files, Plex history, existing Drive files and YouTube playlist entries remain.
 
 Only use the resolver for videos you are authorized to access this way. Live, protected and sign-in-only content are unsupported. The resolver never receives account tokens or browser cookies. YouTube may change or restrict public access. Premium benefits and [official offline downloads](https://support.google.com/youtube/answer/11977233?hl=en) stay with YouTube. Review the [YouTube Terms](https://www.youtube.com/t/terms) and [API policies](https://developers.google.com/youtube/terms/developer-policies) before use or distribution. The API policies restrict downloading and storing audiovisual content. This private prototype has no YouTube approval.
 
@@ -142,9 +142,19 @@ Only use the resolver for videos you are authorized to access this way. Live, pr
 This is optional. The TV can read subscriptions, browse channel uploads and search with your Google account. Videos found through the YouTube Data API use the official player options. The app never passes Google authorization to the media resolver.
 
 1. Create or select a [Google Cloud project](https://console.cloud.google.com/). Enable **YouTube Data API v3**. For Android watch sync also enable **Google Drive API**. Configure Google Auth Platform and add your account as a test user if needed. Testing grants can expire after seven days.
-2. Create a **TVs and Limited Input devices** OAuth client following [Google's device authorization guide](https://developers.google.com/identity/protocols/oauth2/limited-input-device). Use `youtube.readonly` for browsing. The two optional sync features below request separate permissions.
+2. Create a **TVs and Limited Input devices** OAuth client following [Google's device authorization guide](https://developers.google.com/identity/protocols/oauth2/limited-input-device). Use `youtube.readonly` for browsing. Playback sharing and the watched playlist require YouTube management access. Device sync uses Drive app data.
 3. Download the client JSON with an `installed` object. Place it at the top level of a trusted USB drive as `Plex Offline YouTube.json`. Keep it private and outside the checkout and test kit. No account credentials ship in the build.
 4. Choose **YouTube → YouTube account → Connect YouTube**. Scan the Google link on your phone, enter the code and check the project, channel and permissions. Approve read-only access. Back cancels a pending login. After the correct channel appears, remove the JSON from the drive. The TV stores the client configuration and refresh token in its private database. Treat the device and its backups as signed in.
+
+#### YouTube history through InnerTube
+
+InnerTube is undocumented. Google may decline the TV app's OAuth grant, and YouTube may ignore progress reports. Signed-in feeds and watch history need verification on your account. The public YouTube Data API cannot provide these features. A Premium subscription adds no API permissions.
+
+1. Choose **YouTube account → Show YouTube history…** and confirm. Open **Watch history**. A percentage marker can give an approximate resume point. A view without a time appears as **Viewed on YouTube**. Existing Plex Offline bookmarks and explicit resets take priority.
+2. To send future progress, choose **Share playback with YouTube…**. If asked, approve YouTube management on your phone, then select **Share future playback** on the TV. Only the native player's actual viewing intervals qualify. Seeking, manual marks, embedded playback and imported history never generate reports.
+3. Watch part of a saved video you control offline, stop and reconnect. Choose **YouTube account → Sync YouTube history**. A pending report still needs delivery. **Unconfirmed** means the request was accepted. A matching position or completion in a later YouTube history response clears that status. Verify in YouTube on another device. The kit's test pattern is excluded.
+
+The TV keeps the latest playback interval per video for up to 500 videos and discards reports older than 30 days at sync. **Stop sharing playback…** discards pending reports. **Hide YouTube history…** also removes the account's cached views and progress markers. Neither changes history already on Google. The following two sync options work independently of InnerTube.
 
 #### Sync watch state with Android
 
@@ -162,7 +172,7 @@ Choose **YouTube account → Sync finished videos… → Allow playlist access**
 
 The app creates or reuses **Plex Offline · Watched**, a private YouTube playlist. Finish a saved video offline, reconnect with the app open, then wait or choose **Sync watched playlist**. Check the pending count and verify the video appears once. The app checks ownership, privacy and existing entries before adding a video. Only actual local completions after opt-in are queued. Imported views, manual marks and bookmarks from other devices never trigger an addition.
 
-**YouTube Watch History is separate.** The [public API](https://developers.google.com/youtube/v3/docs/playlistItems/list) cannot submit third-party playback, update YouTube's own resume time or backfill offline views. [Premium](https://support.google.com/youtube/answer/7437519?hl=en) does not add those API permissions. Use the signed-in YouTube app for YouTube's own recommendations, history and Premium features.
+The playlist holds completed video IDs. For resume positions across your devices, use **Sync with Android**.
 
 #### Disconnect or change permissions
 

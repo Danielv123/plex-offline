@@ -318,10 +318,19 @@ impl Controller {
             && matches!(
                 page,
                 Page::YouTube
-                    | Page::Tube(TubePage::Feed(_) | TubePage::Channels | TubePage::Uploads(_))
+                    | Page::Tube(TubePage::Feed(_) | TubePage::Channels | TubePage::History)
             )
         {
             self.youtube.request_feed();
+        }
+        // Library pages paint their cached rows immediately. Only entering
+        // the page can start a fetch, never a periodic redraw.
+        if visible && let Page::Tube(p @ (TubePage::Library(_) | TubePage::Uploads(_))) = &page {
+            let youtube = self.youtube.clone();
+            let p = p.clone();
+            self.rt.spawn(async move {
+                youtube.check_shelf(&p).await;
+            });
         }
         let title = self.nav.frame.title.clone();
         let login = page == Page::SignIn;
@@ -659,8 +668,10 @@ impl Controller {
             Event::Pause | Event::Terminate => {
                 self.hidden = true;
                 self.cancel_lookup(ui);
-                if matches!(self.nav.frame.page, Page::Tube(TubePage::PublicSearch(_)))
-                    && self.request.is_some()
+                if matches!(
+                    self.nav.frame.page,
+                    Page::Tube(TubePage::PublicSearch(_) | TubePage::Related(_))
+                ) && self.request.is_some()
                 {
                     self.back(ui);
                 }

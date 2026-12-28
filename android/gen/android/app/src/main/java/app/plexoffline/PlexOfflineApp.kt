@@ -13,5 +13,6 @@ class PlexOfflineApp : Application() {
         NativeBridge.attach(this)
         Notifications.createChannels(this)
         Background.install(this)
+        VideoEntryActivity.register(this)
     }
 }

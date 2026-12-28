@@ -6,7 +6,11 @@ use anyhow::{Context, Result, bail, ensure};
 use plex_offline_core::{
     db::Db,
     model::AppEvent,
-    youtube::{Api, drive, feed, playlist},
+    youtube::{
+        Api, drive, feed,
+        innertube::{self, Shelf},
+        playlist,
+    },
 };
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
@@ -326,6 +330,10 @@ impl Google {
             a.drive || !drive::enabled(&self.db, &a.channel)?,
             "Reconnect with device sync access"
         );
+        ensure!(
+            a.write || !innertube::reporting(&self.db, &a.channel)?,
+            "Reconnect with YouTube management access"
+        );
         feed::connect(&self.db, &a.channel, &a.name)?;
         self.db.kv_set(ACCOUNT, &serde_json::to_string(&a)?)?;
         if let Ok(mut cache) = self.access.try_lock() {
@@ -452,24 +460,76 @@ impl Google {
         self.db.kv_delete(STATUS)
     }
 
-    pub async fn refresh(&self, force: bool) -> Result<feed::Refresh> {
+    pub async fn refresh(&self, force: bool, changed: impl Fn()) -> Result<feed::Refresh> {
         let _guard = self
             .refreshing
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Already refreshing videos"))?;
-        let grant = if account(&self.db)?.is_some() {
+        let connected = account(&self.db)?.is_some();
+        let grant = if connected {
             self.grant().await.ok()
         } else {
             None
         };
-        self.shared
-            .refresh(
+        let mut report = self
+            .shared
+            .refresh_library(
                 &self.db,
                 grant
                     .as_ref()
                     .map(|(owner, token)| (owner.as_str(), token.as_str())),
                 force,
+                changed,
             )
+            .await?;
+        report.account_error |= connected && grant.is_none();
+        Ok(report)
+    }
+
+    pub fn inner(&self) -> &innertube::InnerTube {
+        &self.shared.inner
+    }
+
+    pub async fn refresh_shelf(&self, shelf: Shelf, force: bool) -> Result<bool> {
+        let (owner, token) = self.grant().await?;
+        self.inner()
+            .refresh_shelf(&self.db, &owner, &token, shelf, force)
+            .await
+    }
+
+    pub async fn set_history(&self, on: bool) -> Result<()> {
+        let _guard = self.writes.lock().await;
+        let a = account(&self.db)?.context("Connect YouTube")?;
+        innertube::set_history(&self.db, &a.channel, on)
+    }
+
+    pub async fn set_reporting(&self, on: bool) -> Result<()> {
+        let _guard = self.writes.lock().await;
+        if !on {
+            return innertube::disable_reporting(&self.db);
+        }
+        let a = account(&self.db)?.context("Connect YouTube")?;
+        ensure!(a.write, "Allow YouTube management first");
+        innertube::enable_reporting(&self.db, &a.channel)
+    }
+
+    pub async fn sync_history(&self, force: bool) -> Result<innertube::ReportStatus> {
+        // A slow player response must not prevent someone from turning off
+        // sharing. The shared client rechecks consent before each send.
+        let a = account(&self.db)?.context("Connect YouTube")?;
+        ensure!(
+            innertube::history_enabled(&self.db, &a.channel)?,
+            "YouTube history is off"
+        );
+        if !innertube::reporting(&self.db, &a.channel)? {
+            self.refresh_shelf(Shelf::History, force).await?;
+            return innertube::report_status(&self.db);
+        }
+        ensure!(a.write, "Reconnect with YouTube management access");
+        let (owner, token) = self.grant().await?;
+        ensure!(a.channel == owner, "YouTube account changed");
+        self.inner()
+            .sync_progress(&self.db, &owner, &token, force)
             .await
     }
 
@@ -545,8 +605,29 @@ pub async fn worker(service: Arc<Service>) {
     let mut events = app.events.subscribe();
     let mut next = Instant::now();
     let mut next_devices = next;
+    let mut next_progress = next;
     loop {
         let net = app.downloads.network();
+        if Instant::now() >= next_progress && (!net.known || net.connected) && !service.streaming()
+        {
+            let pending = innertube::report_status(&app.db)
+                .ok()
+                .is_some_and(|r| r.queued + r.unconfirmed > 0);
+            let mut delay = 60;
+            if pending {
+                let result = tokio::select! {
+                    _=app.shutdown.cancelled()=>return,
+                    result=tokio::time::timeout(Duration::from_secs(60),service.google.sync_history(false))=>result
+                };
+                if !matches!(result,Ok(Ok(r)) if r.problem.is_empty()) {
+                    delay = 300;
+                }
+                service
+                    .queue_changed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            next_progress = Instant::now() + Duration::from_secs(delay);
+        }
         if Instant::now() >= next_devices && (!net.known || net.connected) {
             let result = tokio::select! {
                 _=app.shutdown.cancelled()=>return,
@@ -570,11 +651,15 @@ pub async fn worker(service: Arc<Service>) {
         }
         tokio::select! {
             _=app.shutdown.cancelled()=>break,
-            _=service.sync_now.notified()=>next_devices=Instant::now(),
+            _=service.sync_now.notified()=>{
+                next_devices=Instant::now();
+                next_progress=next_devices;
+            },
             _=sleep(Duration::from_secs(5))=>{},
             ev=events.recv()=>if let Ok(AppEvent::NetworkChanged{connected:true,..})=ev {
                 next=Instant::now();
                 next_devices=next;
+                next_progress=next;
                 service.request_feed();
             }
         }

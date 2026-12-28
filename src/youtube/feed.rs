@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const OWNER: &str = "yt.feed.owner";
+pub(super) const OWNER: &str = "yt.feed.owner";
 const NAME: &str = "yt.feed.name";
 const MEMBERS: &str = "yt.feed.members";
 const CHART: &str = "yt.feed.chart";
@@ -85,6 +85,7 @@ pub struct Refresh {
     pub failed: usize,
     pub remaining: usize,
     pub account_error: bool,
+    pub youtube_updated: bool,
 }
 
 pub fn account(db: &Db) -> Result<Option<(String, String)>> {
@@ -122,6 +123,7 @@ pub fn connect(db: &Db, id: &str, name: &str) -> Result<()> {
 pub fn disconnect(db: &Db) -> Result<()> {
     db.with(|c| {
         let tx = c.unchecked_transaction()?;
+        super::innertube::disconnect(&tx)?;
         tx.execute("DELETE FROM yt_channels WHERE owner<>''", [])?;
         tx.execute("DELETE FROM yt_catalog WHERE owner<>''", [])?;
         tx.execute("DELETE FROM yt_thumbnails", [])?;
@@ -257,8 +259,7 @@ fn store(
     Ok(())
 }
 
-/// A short-lived pool from explicit public searches is also useful when no
-/// Google account is configured. Only public searches may seed native playback.
+/// Keep a small offline pool from explicit public searches and related videos.
 pub fn remember_search(db: &Db, videos: &[Video]) -> Result<()> {
     ensure!(videos.len() <= 50, "Too many results");
     db.with(|c| {
@@ -276,6 +277,37 @@ pub fn remember_search(db: &Db, videos: &[Video]) -> Result<()> {
 fn due(db: &Db, key: &str, age: i64) -> Result<bool> {
     let t = db.kv_get(key)?.and_then(|s| s.parse().ok()).unwrap_or(0);
     Ok(!(0..age).contains(&(now() - t)))
+}
+
+impl super::innertube::InnerTube {
+    /// On-demand public channel browsing works independently of subscription
+    /// membership. A failed request leaves the last offline list in place.
+    pub async fn refresh_channel(&self, db: &Db, id: &str, force: bool) -> Result<bool> {
+        ensure!(valid_channel(id), "Invalid channel");
+        let checked = now();
+        if !force
+            && db.with(|c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM yt_catalog WHERE owner=''
+            AND origin='channel' AND channel=?1 AND fetched BETWEEN ?2 AND ?3)",
+                    params![id, checked - HOUR / 4, checked],
+                    |row| row.get::<_, bool>(0),
+                )
+            })?
+        {
+            return Ok(false);
+        }
+        let videos = self.uploads(id).await?;
+        db.with(|c|{
+            let tx=c.unchecked_transaction()?;
+            tx.execute("DELETE FROM yt_catalog WHERE owner='' AND origin='channel' AND channel=?1",[id])?;
+            store(&tx,"","channel",&videos,checked)?;
+            tx.execute("DELETE FROM yt_catalog WHERE origin='channel' AND rowid NOT IN
+                (SELECT rowid FROM yt_catalog WHERE origin='channel' ORDER BY rowid DESC LIMIT 500)",[])?;
+            tx.commit()
+        })?;
+        Ok(true)
+    }
 }
 
 fn timestamp(s: &str) -> i64 {
@@ -398,6 +430,27 @@ fn save_members(db: &Db, owner: &str, channels: &[(String, String)]) -> Result<(
 }
 
 impl Api {
+    /// Native clients prefer the ordered YouTube shelves. The Data API and
+    /// public channel feeds independently maintain the local/offline library.
+    pub async fn refresh_library(
+        &self,
+        db: &Db,
+        grant: Option<(&str, &str)>,
+        force: bool,
+        changed: impl Fn(),
+    ) -> Result<Refresh> {
+        let Some((owner, token)) = grant else {
+            return self.refresh(db, None, force).await;
+        };
+        let (online, local) = tokio::join!(
+            self.inner.refresh_feeds(db, owner, token, force, changed),
+            self.refresh(db, grant, force)
+        );
+        let mut result = local?;
+        result.youtube_updated = online.unwrap_or(false);
+        Ok(result)
+    }
+
     async fn memberships(&self, db: &Db, owner: &str, token: &str) -> Result<()> {
         let mut pages = HashSet::new();
         let mut members = vec![];
@@ -612,20 +665,22 @@ fn catalog(db: &Db, channel: Option<&str>, id: Option<&str>) -> Result<Vec<Card>
             SELECT * FROM (SELECT * FROM yt_catalog WHERE origin='upload' AND fetched>=?3
                 AND (?1 IS NULL OR channel=?1) AND (?2 IS NULL OR id=?2)
                 ORDER BY published DESC LIMIT 3000)
-            UNION ALL SELECT * FROM yt_catalog WHERE origin IN ('chart','search'))
+            UNION ALL SELECT * FROM yt_catalog WHERE origin IN ('chart','search')
+                OR (origin='channel' AND (?1 IS NOT NULL OR ?2 IS NOT NULL)))
             SELECT v.id,v.title,v.channel,v.author,v.published,v.description,
-            v.owner='',v.origin='upload',COALESCE(h.position,0),COALESCE(h.duration,0),COALESCE(h.watched,0),v.origin,COALESCE(a.seen,0)
+            v.owner='',v.origin='upload',COALESCE(h.position,y.position,0),COALESCE(h.duration,y.duration,0),COALESCE(h.watched,y.watched,0),v.origin,COALESCE(a.seen,0)
             FROM pool v LEFT JOIN tv_video_history h ON v.id=h.id
-            LEFT JOIN yt_activity a ON h.id IS NULL AND a.id=v.id
+            LEFT JOIN yt_inner_history y ON y.id=v.id
+            LEFT JOIN yt_activity a ON h.id IS NULL AND y.id IS NULL AND a.id=v.id
             WHERE (?1 IS NULL OR v.channel=?1) AND (?2 IS NULL OR v.id=?2) AND v.fetched>=?3
             AND (v.owner='' OR (v.owner=(SELECT value FROM kv WHERE key=?4)
             AND (v.origin='chart' OR (SELECT CAST(value AS INTEGER) FROM kv WHERE key=?5)>=?3)))
-            ORDER BY v.origin='upload' DESC, v.published DESC,v.owner,v.id")?;
+            ORDER BY v.origin='channel' DESC,v.origin='upload' DESC, v.published DESC,v.owner,v.id")?;
         let rows=q.query_map(params![channel,id,now()-EXPIRY,OWNER,MEMBERS],|r| {
             let origin:String=r.get(11)?;
             Ok(Card{video:Video{id:r.get(0)?,title:r.get(1)?,channel:r.get(2)?,author:r.get(3)?,published:r.get(4)?,description:r.get(5)?},
                 public:r.get(6)?,subscribed:r.get(7)?,position:r.get(8)?,duration:r.get(9)?,watched:r.get(10)?,seen:r.get(12)?,
-                reason:match origin.as_str(){"chart"=>"Popular on YouTube","search"=>"From your searches",_=>"Subscribed"}.into()})
+                reason:match origin.as_str(){"chart"=>"Popular on YouTube","search"=>"From your searches","channel"=>"Channel",_=>"Subscribed"}.into()})
         })?;
         let mut seen=HashSet::new();
         let mut out=vec![];
@@ -638,6 +693,9 @@ fn catalog(db: &Db, channel: Option<&str>, id: Option<&str>) -> Result<Vec<Card>
 }
 
 pub fn video(db: &Db, id: &str) -> Result<Option<Card>> {
+    if let Some(card) = super::innertube::card(db, id)? {
+        return Ok(Some(card));
+    }
     Ok(catalog(db, None, Some(id))?.into_iter().next())
 }
 
@@ -750,19 +808,31 @@ fn rank(cards: Vec<Card>, plays: Vec<history::Entry>) -> Vec<Card> {
 }
 
 pub fn list(db: &Db, view: View) -> Result<Vec<Card>> {
+    if view == View::Recommended {
+        let home = super::innertube::list(db, super::innertube::Shelf::Home)?;
+        if !home.is_empty() {
+            return Ok(home);
+        }
+    }
     let cards = catalog(db, None, None)?;
     if view == View::Subscriptions {
-        return Ok(cards
-            .into_iter()
-            .filter(|c| c.subscribed)
-            .take(500)
-            .collect());
+        return super::innertube::subscriptions(
+            db,
+            cards
+                .into_iter()
+                .filter(|c| c.subscribed)
+                .take(500)
+                .collect(),
+        );
     }
     let plays = history::recent(db)?;
     if view == View::Recommended {
         return Ok(rank(cards, plays));
     }
     let mut by_id: HashMap<_, _> = cards.into_iter().map(|c| (c.video.id.clone(), c)).collect();
+    for card in super::innertube::list(db, super::innertube::Shelf::History)? {
+        by_id.entry(card.video.id.clone()).or_insert(card);
+    }
     let mut result = vec![];
     for entry in plays {
         if view == View::Continue && (entry.watched || entry.position == 0) {
@@ -771,8 +841,15 @@ pub fn list(db: &Db, view: View) -> Result<Vec<Card>> {
         let mut card = by_id
             .remove(&entry.clip.id)
             .unwrap_or_else(|| Card::from_history(&entry));
-        card.public = entry.native;
-        card.reason.clear();
+        card.public = entry.native || entry.remote;
+        card.position = entry.position;
+        card.duration = entry.duration;
+        card.watched = entry.watched;
+        card.reason = if entry.remote {
+            "YouTube history".into()
+        } else {
+            String::new()
+        };
         result.push(card);
     }
     Ok(result)

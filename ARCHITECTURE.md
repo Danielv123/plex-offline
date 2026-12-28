@@ -16,6 +16,8 @@ history with Plex in both directions. The same core also runs inside an Android 
 - `android/`, package `plex-offline-android` (its own cargo workspace, so the desktop build never
   compiles Tauri): the Android shell. `gen/android/` is the Gradle project (Kotlin code in
   `app/src/main/java/app/plexoffline/`).
+- `tizen/` builds the Samsung TV shell with TizenForge and Slint. Android and TV enable
+  the shared core's `youtube` feature. Both can open the video library without signing into Plex.
 
 ## Goals (user's mandatory requirements)
 1. **Downloads that actually finish**: resume after network drops, app crash, sleep, PC shutdown.
@@ -288,6 +290,40 @@ itself stays the only fetch from Plex (every byte once).
   only from the playhead's bitrate estimate. Android plays the same URL through Media3 with an
   OkHttp source without a read timeout. A changed server file stops playback with a message
   (`Player::source_changed`) and the download restarts.
+
+## Native YouTube library
+
+The Rust client in `src/youtube/innertube/` owns protocol requests, renderer parsing,
+account caches and playback reporting. The phone calls it through the typed requests in
+`youtube/mobile.rs`. The Samsung shell calls it directly from `tizen/src/youtube/`.
+The client version and public Videos tab selector live together in `innertube/mod.rs`.
+Use the ignored `public_web_protocol` test to check protocol drift without sending
+account information or requesting media.
+
+- Public search, channel uploads, related results and direct MP4 lookup are anonymous.
+  Signed-in Home, subscriptions, Watch later, Liked videos and optional history use
+  the app's own Google grant. The client refuses redirects and signed-out answers to
+  account requests. Each shelf preserves server order and has a separate refresh time
+  and failure state. A connection generation guards against late replies after sign-out.
+- `feed.rs` keeps Data API membership, Atom uploads and local ranking available
+  independently. A selected channel can refresh its public Videos tab without changing
+  membership. The media resolver and the official embedded player receive no API grants.
+  The direct player accepts only compatible public HTTPS Googlevideo MP4 URLs.
+- `yt_inner_history` exposes cached resume points while read consent is active.
+  A real bookmark or explicit reset in `tv_video_history` always wins. YouTube gives an
+  order without reliable view timestamps, so the history screen interleaves the two lists.
+- With separate sharing consent, the native decoder starts a fresh sample at play,
+  resume and seek. Only plausible advancing samples can queue an interval. A local
+  bookmark and its queued interval commit together. The latest interval per video
+  survives restart. Each send uses a fresh account player response, checks the video ID,
+  duration and destination, then rechecks consent and the queued revision. A successful
+  HTTP response stays unconfirmed until a subsequent history read matches. The queue
+  never stores access tokens or tracking URLs. Android WorkManager and the TV worker
+  retry independently of Drive and playlist sync.
+- `drive.rs` exchanges Plex Offline bookmarks through private Drive app data.
+  `playlist.rs` optionally adds completions to a private playlist. Neither service
+  submits plays to YouTube history. Takeout imports and manual marks never create
+  watch reports.
 
 ## App updates (`app/update.rs`, `.github/workflows/build.yml`)
 

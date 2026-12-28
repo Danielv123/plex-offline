@@ -13,6 +13,7 @@ class VideoLinkTest {
         listOf(
             "https://www.youtube.com/watch?v=$id&list=playlist&t=12",
             "https://m.youtube.com/watch?feature=share&v=$id",
+            "https://music.youtube.com/watch?v=$id&list=radio",
             "http://youtube.com/shorts/$id?si=tracking",
             " https://youtu.be/$id#test ",
             "https://youtube.com/live/$id", "https://youtube.com/embed/$id"

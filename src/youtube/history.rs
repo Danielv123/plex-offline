@@ -1,6 +1,6 @@
 //! Device-local viewing progress. Completion and its optional playlist update are
 //! one transaction so losing power between playback and reconnect is safe.
-use super::{drive, valid_id, Clip};
+use super::{drive, innertube, valid_id, Clip};
 use crate::db::Db;
 use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
@@ -37,7 +37,8 @@ pub(super) fn init(db: &Db) -> Result<()> {
             id TEXT PRIMARY KEY, title TEXT NOT NULL, seen INTEGER NOT NULL
         );",
         )
-    })
+    })?;
+    innertube::init(db)
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -49,6 +50,7 @@ pub struct Entry {
     pub native: bool,
     /// Only set for a Takeout view without a real Plex Offline bookmark.
     pub seen: i64,
+    pub remote: bool,
 }
 
 fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
@@ -62,6 +64,7 @@ fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         watched: row.get(4)?,
         native: row.get(5)?,
         seen: row.get(6)?,
+        remote: row.get(7)?,
     })
 }
 
@@ -69,8 +72,9 @@ pub fn lookup(db: &Db, id: &str) -> Result<Option<Entry>> {
     db.with(|c| {
         c.query_row(
             "SELECT id,title,position,duration,watched,
-            id IN (SELECT id FROM tv_video_native),0 FROM tv_video_history WHERE id=?1
-            UNION ALL SELECT id,title,0,0,0,0,seen FROM yt_activity WHERE id=?1 LIMIT 1",
+            id IN (SELECT id FROM tv_video_native),0,0 FROM tv_video_history WHERE id=?1
+            UNION ALL SELECT id,title,position,duration,watched,0,0,1 FROM yt_inner_history WHERE id=?1
+            UNION ALL SELECT id,title,0,0,0,0,seen,0 FROM yt_activity WHERE id=?1 LIMIT 1",
             [id],
             entry,
         )
@@ -81,19 +85,30 @@ pub fn lookup(db: &Db, id: &str) -> Result<Option<Entry>> {
 /// An imported view has no playhead. It must not mask a position saved by
 /// an older player. An explicit reset has a real position of zero.
 pub fn resume(db: &Db, id: &str) -> Result<Option<i64>> {
-    Ok(lookup(db, id)?.filter(|e| e.seen == 0).map(|e| e.position))
+    Ok(lookup(db, id)?
+        .filter(|e| e.seen == 0 && (!e.remote || e.position > 0 || e.watched))
+        .map(|e| e.position))
 }
 
 pub fn recent(db: &Db) -> Result<Vec<Entry>> {
     db.with(|c| {
+        // FEhistory gives an order, not reliable timestamps. Interleave in
+        // that order so large Takeout imports can't hide recent YouTube views.
         let mut s = c.prepare(
-            "SELECT id,title,position,duration,watched,id IN (SELECT id FROM tv_video_native),
+            "WITH local AS (
+             SELECT id,title,position,duration,watched,id IN (SELECT id FROM tv_video_native) AS native,
                     0 AS seen,changed,tv_video_history.rowid AS seq
              FROM tv_video_history LEFT JOIN yt_watch_clock USING (id)
              WHERE watched OR position>0
              UNION ALL SELECT id,title,0,0,0,0,seen,seen,rowid FROM yt_activity
              WHERE NOT EXISTS (SELECT 1 FROM tv_video_history h WHERE h.id=yt_activity.id)
-             ORDER BY changed DESC, seq DESC LIMIT 500",
+             AND NOT EXISTS (SELECT 1 FROM yt_inner_history y WHERE y.id=yt_activity.id)
+             ORDER BY changed DESC, seq DESC LIMIT 500)
+             SELECT id,title,position,duration,watched,native,seen,0 AS remote,
+                    ROW_NUMBER() OVER (ORDER BY changed DESC,seq DESC) AS priority FROM local
+             UNION ALL SELECT id,title,position,duration,watched,0,0,1,
+                    ROW_NUMBER() OVER (ORDER BY idx,id) FROM yt_inner_history
+             ORDER BY priority,remote LIMIT 500",
         )?;
         let rows = s.query_map([], entry)?;
         rows.collect()
@@ -123,15 +138,7 @@ fn save(db: &Db, clip: &Clip, position: i64, duration: i64, eof: bool, native: b
     if !done && position < 1000 {
         return Ok(());
     }
-    write(
-        db,
-        clip,
-        if done { 0 } else { position },
-        duration.max(0),
-        done,
-        native,
-        done,
-    )
+    write(db, clip, position, duration.max(0), done, native, done)
 }
 
 /// An explicit mark or reset never reports a playback to YouTube.
@@ -150,6 +157,8 @@ fn write(
     native: bool,
     finished: bool,
 ) -> Result<()> {
+    let observed = position;
+    let position = if watched { 0 } else { observed };
     db.with(|c| {
         let tx = c.unchecked_transaction()?;
         if native {
@@ -183,6 +192,9 @@ fn write(
             ],
         )?;
         drive::checkpoint(&tx, &clip.id)?;
+        if clip.id != "tv_test_001" {
+            innertube::checkpoint(&tx, &clip.id, observed, duration, native, finished)?;
+        }
         if finished && clip.id != "tv_test_001" {
             tx.execute(
                 "INSERT OR IGNORE INTO tv_video_pending(id,channel)
@@ -248,13 +260,17 @@ pub fn disable(db: &Db) -> Result<()> {
 pub fn clear(db: &Db) -> Result<()> {
     db.with(|c| {
         let tx = c.unchecked_transaction()?;
+        innertube::clear_history(&tx)?;
         tx.execute("DELETE FROM tv_video_pending", [])?;
         tx.execute("DELETE FROM tv_video_history", [])?;
         tx.execute("DELETE FROM yt_watch_clock", [])?;
         tx.execute("DELETE FROM yt_local_bookmarks", [])?;
         tx.execute("DELETE FROM yt_activity", [])?;
         tx.execute("DELETE FROM yt_thumbnails", [])?;
-        tx.execute("DELETE FROM yt_catalog WHERE origin='search'", [])?;
+        tx.execute(
+            "DELETE FROM yt_catalog WHERE origin IN ('search','channel')",
+            [],
+        )?;
         drive::stop(&tx)?;
         tx.execute("DELETE FROM tv_video_native", [])?;
         tx.execute("DELETE FROM kv WHERE key LIKE 'usb-video.%'", [])?;

@@ -85,11 +85,45 @@ impl Service {
         self.sync_now.notify_one();
     }
 
+    pub async fn check_shelf(&self, page: &browse::Page) {
+        let net = self.app.downloads.network();
+        if (net.known && !net.connected) || self.streaming() {
+            return;
+        }
+        tokio::select! {
+            _=self.app.shutdown.cancelled()=>{},
+            changed=async {
+                match page{
+                    browse::Page::Library(shelf)=>self.google.refresh_shelf(*shelf,false).await,
+                    browse::Page::Uploads(id)=>self.google.inner().refresh_channel(&self.app.db,id,false).await,
+                    _=>Ok(false),
+                }
+            }=>{
+                if !matches!(changed,Ok(false)){
+                    self.queue_changed.store(true,Ordering::Release);
+                }
+            }
+        }
+    }
+
     pub async fn refresh_feed(&self, force: bool) -> Result<usize> {
-        let report = self.google.refresh(force).await?;
+        let report = self
+            .google
+            .refresh(force, || {
+                self.queue_changed.store(true, Ordering::Release);
+            })
+            .await?;
         let db = &self.app.db;
-        if report.account_error || report.failed > 0 || report.updated > 0 || force {
+        if report.account_error
+            || report.failed > 0
+            || report.updated > 0
+            || report.youtube_updated
+            || force
+        {
             let mut summary = format!("{} channels updated", report.updated);
+            if report.youtube_updated {
+                summary = "YouTube updated".into();
+            }
             if report.failed > 0 {
                 summary.push_str(&format!(" · {} unavailable", report.failed));
             }

@@ -278,3 +278,112 @@ async fn drive_grant_requires_a_separate_confirmation_and_preserves_playlist_sco
     assert_eq!(history::lookup(&db, &clip.id)?.unwrap().position, 7500);
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_control_requires_separate_read_and_playback_consent() -> Result<()> {
+    use crate::catalog::{Action as Nav, Page as Screen};
+    use crate::youtube::browse::{self, Action, Page};
+    let (app, _, root) = crate::tests::fixture()?;
+    let service = Service::new(app.clone(), root.path().into())?;
+    let db = &app.db;
+    let grant = |write| Account {
+        channel: CHANNEL.into(),
+        name: "Television".into(),
+        write,
+        drive: false,
+        refresh: "example".into(),
+        client: ClientInfo {
+            client_id: "test.apps.googleusercontent.com".into(),
+            client_secret: "mock-client".into(),
+        },
+    };
+    assert!(
+        !browse::home(&app, &[])?
+            .iter()
+            .any(|r| matches!(r.action, Nav::Open(Screen::Tube(Page::Library(_)))))
+    );
+    service.google.accept(grant(false))?;
+    let home = browse::home(&app, &[])?;
+    for shelf in [Shelf::WatchLater, Shelf::Liked] {
+        let page = Page::Library(shelf);
+        assert!(
+            home.iter()
+                .any(|r| matches!(&r.action,Nav::Open(Screen::Tube(p)) if p==&page))
+        );
+        assert!(page.local());
+        let empty = browse::load(&service, &page, &[]).await?;
+        assert!(matches!(empty[0].action,Nav::Tube(Action::RefreshShelf(s)) if s==shelf));
+    }
+    let account = browse::load(&service, &Page::Account, &[]).await?;
+    assert!(
+        account
+            .iter()
+            .any(|r| matches!(r.action, Nav::Open(Screen::Tube(Page::HistoryConsent))))
+    );
+    assert!(
+        !account
+            .iter()
+            .any(|r| matches!(r.action, Nav::Open(Screen::Tube(Page::ReportConsent))))
+    );
+    assert!(
+        browse::perform(&service, Action::ShareProgress(true))
+            .await
+            .is_err()
+    );
+    browse::perform(&service, Action::ShowHistory(true)).await?;
+    let consent = browse::load(&service, &Page::ReportConsent, &[]).await?;
+    assert!(matches!(consent[0].action, Nav::Back));
+    assert!(matches!(
+        consent[1].action,
+        Nav::Open(Screen::Tube(Page::Connect(true, false)))
+    ));
+    assert!(
+        browse::perform(&service, Action::ShareProgress(true))
+            .await
+            .is_err()
+    );
+    service.google.accept(grant(true))?;
+    assert!(!innertube::reporting(db, CHANNEL)?);
+    let consent = browse::load(&service, &Page::ReportConsent, &[]).await?;
+    assert!(matches!(
+        consent[1].action,
+        Nav::Tube(Action::ShareProgress(true))
+    ));
+    browse::perform(&service, Action::ShareProgress(true)).await?;
+    assert!(innertube::reporting(db, CHANNEL)?);
+    assert!(service.google.accept(grant(false)).is_err());
+    assert!(!drive::enabled(db, CHANNEL)? && db.kv_get(history::SYNC)?.is_none());
+    db.with(|c|c.execute_batch("
+        INSERT INTO yt_inner_cards(owner,shelf,id,idx,title,channel,author,published,description,duration,position,watched,fetched)
+        SELECT value,'FEhistory','v12345678_A',0,'A lecture','','',0,'',100000,0,0,strftime('%s','now')*1000
+        FROM kv WHERE key='yt.feed.owner';"))?;
+    let recent = browse::load(&service, &Page::History, &[]).await?;
+    assert_eq!(recent[0].note, "Viewed on YouTube");
+    let Nav::Open(Screen::Tube(detail @ Page::Detail(_, browse::Source::Public))) =
+        &recent[0].action
+    else {
+        panic!("expected native detail")
+    };
+    let choices = browse::load(&service, detail, &[]).await?;
+    assert!(
+        choices
+            .iter()
+            .any(|r| matches!(r.action, Nav::Tube(Action::Stream(_))))
+    );
+    assert!(
+        choices
+            .iter()
+            .any(|r| matches!(r.action, Nav::Open(Screen::Tube(Page::Related(_)))))
+    );
+    assert!(
+        !choices
+            .iter()
+            .any(|r| matches!(r.action, Nav::Tube(Action::Follow(..))))
+    );
+    assert!(!Page::Related("v12345678_A".into()).local());
+    browse::perform(&service, Action::ShowHistory(false)).await?;
+    assert!(!innertube::reporting(db, CHANNEL)?);
+    assert!(history::recent(db)?.is_empty());
+    assert!(service.google.sync_history(true).await.is_err());
+    Ok(())
+}

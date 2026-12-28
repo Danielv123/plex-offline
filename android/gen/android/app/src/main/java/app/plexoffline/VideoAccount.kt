@@ -1,6 +1,8 @@
 package app.plexoffline
 
 import android.content.Context
+import android.net.ConnectivityManager
+import androidx.lifecycle.MutableLiveData
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -26,6 +28,8 @@ internal object VideoAccount {
     private const val WRITE = "https://www.googleapis.com/auth/youtube"
     private const val DRIVE = "https://www.googleapis.com/auth/drive.appdata"
     val network = Executors.newFixedThreadPool(2)
+    val refreshes = Executors.newSingleThreadExecutor()
+    val feedsChanged = MutableLiveData<Unit>()
     class Problem(val reason: String) : Exception()
 
     fun call(ctx: Context, op: String, access: String? = null, args: JSONObject.() -> Unit = {}): JSONObject {
@@ -43,7 +47,10 @@ internal object VideoAccount {
     }
 
     fun resume(entry: JSONObject?, fallback: Long = 0) =
-        entry?.takeIf { it.optLong("seen") == 0L }?.getLong("position") ?: fallback
+        entry?.takeIf {
+            it.optLong("seen") == 0L &&
+                (!it.optBoolean("remote") || it.optLong("position") > 0 || it.optBoolean("watched"))
+        }?.getLong("position") ?: fallback
 
     fun position(ctx: Context, id: String, fallback: Long = 0) =
         resume(call(ctx, "position") { put("id", id) }.optJSONObject("history"), fallback)
@@ -73,15 +80,15 @@ internal object VideoAccount {
         if (saved.optBoolean("pending")) VideoSyncWorker.schedule(ctx, immediate || ended)
     }
 
-    fun request(devices: Boolean, playlist: Boolean): AuthorizationRequest =
+    fun request(devices: Boolean, write: Boolean): AuthorizationRequest =
         AuthorizationRequest.builder().setRequestedScopes(buildList {
-            add(Scope(if (playlist) WRITE else READ))
+            add(Scope(if (write) WRITE else READ))
             if (devices) add(Scope(DRIVE))
         }).build()
 
-    fun grant(result: AuthorizationResult, devices: Boolean, playlist: Boolean): String {
+    fun grant(result: AuthorizationResult, devices: Boolean, write: Boolean): String {
         val canRead = result.grantedScopes.contains(READ) || result.grantedScopes.contains(WRITE)
-        if (result.hasResolution() || !canRead || (playlist && !result.grantedScopes.contains(WRITE)) ||
+        if (result.hasResolution() || !canRead || (write && !result.grantedScopes.contains(WRITE)) ||
             (devices && !result.grantedScopes.contains(DRIVE))) throw Problem("Reconnect your Google account")
         return result.accessToken ?: throw Problem("Reconnect your Google account")
     }
@@ -89,23 +96,37 @@ internal object VideoAccount {
     /** Only the foreground Account action can launch Google's consent screen. */
     fun silent(ctx: Context, state: JSONObject): String {
         val devices = state.optBoolean("sync")
-        val playlist = state.optBoolean("playlist")
+        val write = state.optBoolean("playlist") || state.optBoolean("reporting")
         val result = Tasks.await(Identity.getAuthorizationClient(ctx.applicationContext)
-            .authorize(request(devices, playlist)), 20, TimeUnit.SECONDS)
-        return grant(result, devices, playlist)
+            .authorize(request(devices, write)), 20, TimeUnit.SECONDS)
+        return grant(result, devices, write)
     }
 
-    fun enabled(state: JSONObject) = state.optBoolean("sync") || state.optBoolean("playlist")
+    fun enabled(state: JSONObject) = state.optBoolean("sync") || state.optBoolean("playlist") ||
+        state.optBoolean("reporting")
+
+    fun hasReports(state: JSONObject): Boolean {
+        val progress = state.optJSONObject("progress") ?: return false
+        return state.optBoolean("reporting") && (progress.optInt("queued") > 0 || progress.optInt("unconfirmed") > 0)
+    }
+
+    fun autoSyncAllowed(ctx: Context) = !Background.config(ctx).wifiOnly ||
+        ctx.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == false
 
     /** A failure on one service must not prevent the other queue from draining. */
     fun sync(ctx: Context, state: JSONObject, token: String): Boolean {
+        if (!autoSyncAllowed(ctx)) return false
         val drive = !state.optBoolean("sync") || runCatching {
             !call(ctx, "sync", token).optBoolean("pending")
         }.getOrDefault(false)
         val playlist = !state.optBoolean("playlist") || runCatching {
             call(ctx, "sync_playlist", token).getInt("queue") == 0
         }.getOrDefault(false)
-        return drive && playlist
+        val progress = !hasReports(state) || runCatching {
+            call(ctx, "sync_youtube", token) { put("force", false) }.getInt("queued") == 0
+        }.getOrDefault(false)
+        feedsChanged.postValue(Unit)
+        return drive && playlist && progress
     }
 }
 
@@ -114,7 +135,9 @@ class VideoSyncWorker(ctx: Context, args: WorkerParameters) : Worker(ctx, args) 
         val ctx = applicationContext
         return try {
             val state = VideoAccount.call(ctx, "status")
-            if (!state.optBoolean("sync") && state.optInt("queue") == 0) return Result.success()
+            if (!state.optBoolean("sync") && state.optInt("queue") == 0 && !VideoAccount.hasReports(state))
+                return Result.success()
+            if (!VideoAccount.autoSyncAllowed(ctx)) return Result.retry()
             val token = VideoAccount.silent(ctx, state)
             when {
                 VideoAccount.sync(ctx, state, token) -> Result.success()
@@ -148,7 +171,7 @@ class VideoSyncWorker(ctx: Context, args: WorkerParameters) : Worker(ctx, args) 
             if (on) {
                 val periodic = PeriodicWorkRequestBuilder<VideoSyncWorker>(1, TimeUnit.HOURS)
                     .setConstraints(constraints(ctx)).build()
-                work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.KEEP, periodic)
+                work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, periodic)
             } else {
                 work.cancelUniqueWork(NOW)
                 work.cancelUniqueWork(PERIODIC)

@@ -47,6 +47,8 @@ def verify(apk, runtime):
             require(any(marker in dex for dex in code), f"{apk} is missing installer code {marker!r}")
         for marker in (b"Lapp/plexoffline/VideoWorker;", b"po-progress:", b"--ffmpeg-location",
                        b"Lapp/plexoffline/VideoHubActivity;", b"Lapp/plexoffline/VideoPlaybackActivity;",
+                       b"Lapp/plexoffline/VideoEntryActivity;", b"begin_interval", b"refresh_shelf",
+                       b"sync_youtube", b"enable_report", b"youtube_history", b"onVideoFeedsChanged",
                        b"Lapp/plexoffline/VideoSyncWorker;", b"nativeVideoHistory", b"nativeVideoThumbnail",
                        b"youtube.readonly", b"drive.appdata"):
             require(any(marker in dex for dex in code), f"{apk} is missing video code {marker!r}")
@@ -68,7 +70,9 @@ def verify(apk, runtime):
                 for marker in (b"Java_app_plexoffline_NativeBridge_nativeVideo\0",
                                b"Java_app_plexoffline_NativeBridge_nativeVideoHistory\0",
                                b"Java_app_plexoffline_NativeBridge_nativeVideoThumbnail\0",
-                               b"yt_catalog", b"yt_watch_clock", b"www.youtube.com/iframe_api"):
+                               b"yt_catalog", b"yt_watch_clock", b"www.youtube.com/iframe_api", b"onVideoFeedsChanged",
+                               b"youtubei.googleapis.com/youtubei/v1", b"yt_inner_cards", b"yt_inner_progress",
+                               b"FEwhat_to_watch", b"FEsubscriptions", b"FEhistory", b"videostatsWatchtimeUrl"):
                     require(marker in data, f"{name} is missing {marker!r}")
             if name.endswith(".zip.so"):
                 with ZipFile(BytesIO(data)) as nested:

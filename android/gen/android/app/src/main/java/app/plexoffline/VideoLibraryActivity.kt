@@ -5,7 +5,6 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.net.ConnectivityManager
 import androidx.activity.result.contract.ActivityResultContracts
 import android.os.Bundle
@@ -223,13 +222,7 @@ class VideoLibraryActivity : AppCompatActivity() {
     }
 
     private fun youtube(link: String) {
-        for (pkg in listOf("com.google.android.youtube", "com.google.android.youtube.tv", null)) {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage(pkg))
-                return
-            } catch (_: ActivityNotFoundException) { /* Try the next installed handler. */ }
-        }
-        message("YouTube is unavailable")
+        if (!VideoEntryActivity.openExternal(this, link)) message("YouTube is unavailable")
     }
 
     private fun message(text: String) {

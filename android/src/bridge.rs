@@ -491,7 +491,14 @@ mod android {
                 let input: String = env.get_string(&request)?.into();
                 let grant = get_string(&mut env, access.into())?;
                 if LIBRARY.get().is_none() {
-                    let _ = LIBRARY.set(Library::new(app.db.clone())?);
+                    let mut library = Library::new(app.db.clone())?;
+                    library.feeds_changed = || {
+                        let _ = with_bridge(|env, cls| {
+                            env.call_static_method(cls, "onVideoFeedsChanged", "()V", &[])?;
+                            Ok(())
+                        });
+                    };
+                    let _ = LIBRARY.set(library);
                 }
                 let lib = LIBRARY.get().context("Video library unavailable")?;
                 Ok(rt.block_on(lib.handle(&input, grant.as_deref())))

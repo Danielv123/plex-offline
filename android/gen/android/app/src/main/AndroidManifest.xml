@@ -62,6 +62,35 @@
             </intent-filter>
         </activity>
         <activity
+            android:name=".VideoEntryActivity"
+            android:label="Plex Offline · YouTube"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:noHistory="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:scheme="http" />
+                <data android:host="youtube.com" />
+                <data android:host="www.youtube.com" />
+                <data android:host="m.youtube.com" />
+                <data android:host="music.youtube.com" />
+                <data android:path="/watch" />
+                <data android:pathPrefix="/shorts/" />
+                <data android:pathPrefix="/live/" />
+                <data android:pathPrefix="/embed/" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="youtu.be" android:pathPrefix="/" />
+                <data android:scheme="http" />
+            </intent-filter>
+        </activity>
+        <activity
             android:name=".VideoHubActivity"
             android:label="Plex Offline · YouTube"
             android:windowSoftInputMode="adjustResize"

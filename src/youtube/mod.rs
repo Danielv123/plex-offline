@@ -3,6 +3,7 @@
 pub mod drive;
 pub mod feed;
 pub mod history;
+pub mod innertube;
 #[cfg(any(target_os = "android", test))]
 pub mod mobile;
 pub mod playlist;
@@ -106,6 +107,7 @@ fn now() -> i64 {
 /// Only fixed Google endpoints receive an access token. Never follow a
 /// redirect or pass a raw response body to UI or logs.
 pub struct Api {
+    pub inner: innertube::InnerTube,
     http: reqwest::Client,
     youtube: String,
     drive: String,
@@ -115,6 +117,7 @@ pub struct Api {
 impl Api {
     pub fn new() -> Result<Self> {
         Ok(Self {
+            inner: innertube::InnerTube::new()?,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(8))

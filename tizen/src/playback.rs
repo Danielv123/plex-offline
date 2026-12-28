@@ -160,10 +160,19 @@ enum Media {
 enum Feedback {
     Plex(u64, Report),
     Bookmark(Clip, i64, i64, bool),
+    BeginInterval(String, i64, i64),
     Flush(Sender<()>),
 }
 
 impl Media {
+    fn begin_interval(&self, tx: &Sender<Feedback>, position: i64, duration: i64) {
+        let id = match self {
+            Self::Plex(_) => return,
+            Self::Usb(v) => &v.id,
+            Self::Stream(s) => &s.clip.id,
+        };
+        let _ = tx.send(Feedback::BeginInterval(id.clone(), position, duration));
+    }
     fn title(&self) -> &str {
         match self {
             Self::Plex(req) => &req.title,
@@ -400,6 +409,11 @@ impl Playback {
                             log::warn!("Could not save video position: {e}");
                         }
                     }
+                    Feedback::BeginInterval(id, position, duration) => {
+                        let _ = plex_offline_core::youtube::innertube::begin_interval(
+                            &core.db, &id, position, duration,
+                        );
+                    }
                     Feedback::Flush(done) => {
                         let _ = done.send(());
                     }
@@ -522,6 +536,10 @@ impl Playback {
                 m.awake = (!paused).then(Hold::new);
                 m.paused = paused;
                 m.sample();
+                if !paused {
+                    m.media
+                        .begin_interval(&self.reports, m.position, m.duration);
+                }
             }
             Control::Seek(ms) if m.ready => {
                 let ms = ms
@@ -529,6 +547,7 @@ impl Playback {
                     .min(if m.duration > 0 { m.duration } else { i64::MAX });
                 m.decoder
                     .set_position(Duration::from_millis(ms as u64), true)?;
+                m.media.begin_interval(&self.reports, ms, m.duration);
                 m.position = ms;
                 m.caption_end = None;
                 ui.set_caption("".into());
@@ -599,6 +618,8 @@ impl Playback {
                 if let Err(e) = m.start() {
                     self.finish(ui, End::Error, Some(e.to_string()));
                 } else {
+                    m.media
+                        .begin_interval(&self.reports, m.position, m.duration);
                     m.report(
                         &self.reports,
                         Report::Loaded {

@@ -1,5 +1,5 @@
-//! Native TV browsing. Entries from the Google Data API always open the
-//! official player path. Personal imports require a separately supplied link.
+//! Native TV browsing. Account feeds, public media lookup and the embedded
+//! player keep their own credentials and playback paths.
 use super::{Clip, Service, google, history, media, queue, valid_id};
 use crate::{
     catalog::{Action as Nav, Art, Outcome, Page as Screen, Row, size},
@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use plex_offline_core::youtube::{
     drive,
     feed::{self, View},
-    takeout,
+    innertube::{self, Shelf},
+    takeout, valid_channel,
 };
 use plex_offline_core::{app::App, db::Db, player::native::clock};
 use serde_json::Value;
@@ -26,6 +27,8 @@ pub enum Page {
     ImportHistory,
     Devices,
     PublicSearch(String),
+    Related(String),
+    Library(Shelf),
     Search(String, String),
     Subscriptions(String),
     Channel(String),
@@ -33,6 +36,8 @@ pub enum Page {
     Detail(Clip, Source),
     Saved,
     History,
+    HistoryConsent,
+    ReportConsent,
     Account,
     Connect(bool, bool),
     Consent,
@@ -59,6 +64,7 @@ impl Page {
             self,
             Self::Search(..)
                 | Self::PublicSearch(_)
+                | Self::Related(_)
                 | Self::Subscriptions(_)
                 | Self::Channel(_)
                 | Self::Playlist(..)
@@ -77,6 +83,11 @@ pub enum Action {
     Follow(String, String, bool),
     Mark(Clip, bool),
     RefreshFeed,
+    RefreshShelf(Shelf),
+    RefreshChannel(String),
+    ShowHistory(bool),
+    ShareProgress(bool),
+    SyncHistory,
     DeviceSync(bool),
     SyncNow,
     Check,
@@ -128,6 +139,9 @@ pub fn home(app: &App, drives: &[Drive]) -> Result<Vec<Row>> {
     let saved =
         queue::list(db)?.iter().filter(|j| j.ready()).count() + videos::list(db, drives)?.len();
     let following = feed::channels(db)?.len();
+    let home = innertube::status(db, Shelf::Home)?;
+    let subscriptions = innertube::status(db, Shelf::Subscriptions)?;
+    let history = innertube::status(db, Shelf::History)?;
     let resume = history::recent(db)?
         .iter()
         .filter(|e| !e.watched && e.position > 0)
@@ -135,18 +149,26 @@ pub fn home(app: &App, drives: &[Drive]) -> Result<Vec<Row>> {
     let mut rows = vec![
         Row::new(
             "Subscriptions",
-            if following > 0 {
+            if subscriptions.count > 0 {
+                subscriptions.label("YouTube", "")
+            } else if following > 0 {
                 format!("{following} channels")
             } else {
                 "Follow a channel or connect YouTube".into()
             },
             open(Page::Feed(View::Subscriptions)),
-        ),
+        )
+        .describe(subscriptions.problem),
         Row::new(
-            "Recommended",
-            "Picked on this device",
+            if home.count > 0 {
+                "YouTube Home"
+            } else {
+                "Recommended"
+            },
+            home.label("For you", "Picked on this device"),
             open(Page::Feed(View::Recommended)),
-        ),
+        )
+        .describe(home.problem),
         Row::new(
             "Continue watching",
             format!("{resume} in progress"),
@@ -162,7 +184,12 @@ pub fn home(app: &App, drives: &[Drive]) -> Result<Vec<Row>> {
         )
         .describe("Place subscriptions.csv at the top level of a USB drive."),
         row("Open video link", "Link or video ID", Action::Link),
-        Row::new("Watch history", "Plex Offline", open(Page::History)),
+        Row::new(
+            "Watch history",
+            history.label("YouTube + this TV", "Plex Offline"),
+            open(Page::History),
+        )
+        .describe(history.problem),
         Row::new(
             "Import watch history…",
             "Google Takeout · USB",
@@ -175,6 +202,26 @@ pub fn home(app: &App, drives: &[Drive]) -> Result<Vec<Row>> {
             Action::RefreshFeed,
         ),
     ];
+    if account.is_some() {
+        for (idx, (name, shelf)) in [
+            ("Watch later", Shelf::WatchLater),
+            ("Liked videos", Shelf::Liked),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let status = innertube::status(db, shelf)?;
+            rows.insert(
+                5 + idx,
+                Row::new(
+                    name,
+                    status.label(&format!("{} videos", status.count), "YouTube"),
+                    open(Page::Library(shelf)),
+                )
+                .describe(status.problem),
+            );
+        }
+    }
     rows.push(Row::new(
         "YouTube account",
         account.map(|a| a.name).unwrap_or_else(|| "Connect".into()),
@@ -236,7 +283,7 @@ pub fn downloads(db: &Db, ready: bool) -> Result<Vec<Row>> {
 fn position(db: &Db, id: &str) -> Result<String> {
     Ok(match history::lookup(db, id)? {
         Some(e) if e.watched => "Watched".into(),
-        Some(e) if e.seen > 0 => "Viewed on YouTube".into(),
+        Some(e) if e.seen > 0 || (e.remote && e.position == 0) => "Viewed on YouTube".into(),
         Some(e) if e.position > 0 => format!("Resume {}", clock(e.position)),
         _ => String::new(),
     })
@@ -324,7 +371,7 @@ fn detail(app: &App, clip: &Clip, source: &Source) -> Result<Vec<Row>> {
             let note = "Only for public videos you have permission to access this way.";
             rows.push(
                 row(
-                    "Stream with yt-dlp",
+                    "Stream in player",
                     if resume > 0 {
                         format!("Resume at {} · MP4", clock(resume))
                     } else {
@@ -376,7 +423,10 @@ fn detail(app: &App, clip: &Clip, source: &Source) -> Result<Vec<Row>> {
                     first.description.clone()
                 };
             }
-            if matches!(source, Source::Public) || (matches!(source, Source::Usb(_)) && card.public)
+            if valid_channel(&v.channel)
+                && !v.author.is_empty()
+                && (matches!(source, Source::Public)
+                    || (matches!(source, Source::Usb(_)) && card.public))
             {
                 let local = feed::channels(db)?
                     .iter()
@@ -391,7 +441,8 @@ fn detail(app: &App, clip: &Clip, source: &Source) -> Result<Vec<Row>> {
                     Action::Follow(v.channel.clone(), v.author.clone(), !local),
                 ));
             }
-            if card.subscribed {
+            if (card.subscribed || card.public) && valid_channel(&v.channel) && !v.author.is_empty()
+            {
                 rows.push(Row::new(
                     v.author,
                     "Channel",
@@ -399,6 +450,11 @@ fn detail(app: &App, clip: &Clip, source: &Source) -> Result<Vec<Row>> {
                 ));
             }
         }
+        rows.push(Row::new(
+            "Related videos",
+            "YouTube",
+            open(Page::Related(clip.id.clone())),
+        ));
         rows.push(row(
             if watched {
                 "Mark unwatched"
@@ -443,7 +499,7 @@ fn account(db: &Db) -> Result<Vec<Row>> {
         return Ok(vec![
             Row::new(
                 "Connect YouTube",
-                "Read subscriptions and browse channels",
+                "Home, subscriptions and playlists",
                 open(Page::Connect(false, false)),
             )
             .describe(format!(
@@ -461,6 +517,55 @@ fn account(db: &Db) -> Result<Vec<Row>> {
         ),
         row("Search with account", "YouTube player", Action::Search),
     ];
+    if innertube::history_enabled(db, &a.channel)? {
+        let shelf = innertube::status(db, Shelf::History)?;
+        let status = innertube::report_status(db)?;
+        let state = if status.queued > 0 {
+            format!("{} pending", status.queued)
+        } else if status.unconfirmed > 0 {
+            format!("{} unconfirmed", status.unconfirmed)
+        } else if !shelf.problem.is_empty() {
+            shelf.label("History", "Unavailable")
+        } else if shelf.updated > 0 {
+            feed::age(shelf.updated)
+        } else {
+            "Check now".into()
+        };
+        let detail = if !status.problem.is_empty() {
+            status.problem
+        } else if !shelf.problem.is_empty() {
+            shelf.problem
+        } else if status.confirmed > 0 {
+            format!(
+                "Progress matched on YouTube {}",
+                feed::age(status.confirmed)
+            )
+        } else {
+            String::new()
+        };
+        rows.push(row("Sync YouTube history", state, Action::SyncHistory).describe(detail));
+        let sharing = innertube::reporting(db, &a.channel)?;
+        rows.push(Row::new(
+            if sharing {
+                "Stop sharing playback…"
+            } else {
+                "Share playback with YouTube…"
+            },
+            if sharing { "On" } else { "Off" },
+            open(Page::ReportConsent),
+        ));
+        rows.push(Row::new(
+            "Hide YouTube history…",
+            "This TV",
+            open(Page::HistoryConsent),
+        ));
+    } else {
+        rows.push(Row::new(
+            "Show YouTube history…",
+            "Off",
+            open(Page::HistoryConsent),
+        ));
+    }
     if drive::enabled(db, &a.channel)? {
         let status = db
             .kv_get(drive::STATUS)?
@@ -606,6 +711,8 @@ fn history_rows(db: &Db, drives: &[Drive], unfinished: bool) -> Result<Vec<Row>>
             format!("Viewed on YouTube · {}", feed::age(e.seen))
         } else if e.watched {
             "Watched".to_string()
+        } else if e.remote && e.position == 0 {
+            "Viewed on YouTube".into()
         } else {
             format!("Resume {}", clock(e.position))
         };
@@ -616,6 +723,8 @@ fn history_rows(db: &Db, drives: &[Drive], unfinished: bool) -> Result<Vec<Row>>
             .map(Source::Usb)
             .unwrap_or(if e.native {
                 Source::Personal
+            } else if e.remote {
+                Source::Public
             } else {
                 Source::History
             });
@@ -651,10 +760,11 @@ pub async fn load(service: &Service, page: &Page, drives: &[Drive]) -> Result<Ve
         Page::Feed(View::Continue) | Page::Feed(View::History) => {
             rows = history_rows(db, drives, !matches!(page, Page::Feed(View::History)))?;
         }
-        Page::Feed(_) | Page::Uploads(_) => {
+        Page::Feed(_) | Page::Uploads(_) | Page::Library(_) => {
             let cards = match page {
                 Page::Feed(view) => feed::list(db, *view)?,
                 Page::Uploads(channel) => feed::channel(db, channel)?,
+                Page::Library(shelf) => innertube::list(db, *shelf)?,
                 _ => unreachable!(),
             };
             let exports: std::collections::HashMap<_, _> = videos::list(db, drives)?
@@ -685,6 +795,9 @@ pub async fn load(service: &Service, page: &Page, drives: &[Drive]) -> Result<Ve
                 if card.video.published > 0 {
                     meta.push(feed::age(card.video.published));
                 }
+                if card.duration > 0 && card.position == 0 && !card.watched {
+                    meta.push(clock(card.duration));
+                }
                 let source = if let Some(video) = export {
                     Source::Usb(video.clone())
                 } else if card.public {
@@ -704,6 +817,20 @@ pub async fn load(service: &Service, page: &Page, drives: &[Drive]) -> Result<Ve
                     card.video.description
                 };
                 rows.push(r);
+            }
+            if let Page::Library(shelf) = page {
+                let status = innertube::status(db, *shelf)?;
+                let label = if !status.problem.is_empty() {
+                    status.problem
+                } else if status.updated == 0 {
+                    "Check YouTube".into()
+                } else if rows.is_empty() {
+                    "No videos".into()
+                } else {
+                    feed::age(status.updated)
+                };
+                rows.push(row("Refresh", label, Action::RefreshShelf(*shelf)));
+                return Ok(rows);
             }
             if rows.is_empty() {
                 rows.push(row(
@@ -737,11 +864,19 @@ pub async fn load(service: &Service, page: &Page, drives: &[Drive]) -> Result<Ve
                     Action::Follow(c.id, c.name, false),
                 ));
             }
-            rows.push(row(
-                "Refresh videos",
-                db.kv_get("yt.tv.feed.status")?.unwrap_or_default(),
-                Action::RefreshFeed,
-            ));
+            if let Page::Uploads(id) = page {
+                rows.push(row(
+                    "Refresh channel",
+                    "Latest uploads",
+                    Action::RefreshChannel(id.clone()),
+                ));
+            } else {
+                rows.push(row(
+                    "Refresh videos",
+                    db.kv_get("yt.tv.feed.status")?.unwrap_or_default(),
+                    Action::RefreshFeed,
+                ));
+            }
         }
         Page::ImportHistory => {
             let path = takeout_file(drives, "watch-history.json", takeout::MAX_BYTES)?;
@@ -817,8 +952,15 @@ pub async fn load(service: &Service, page: &Page, drives: &[Drive]) -> Result<Ve
             let data = service.google.get("search", &args).await?;
             rows = response_rows(db, page, data)?;
         }
-        Page::PublicSearch(q) => {
-            let hits = media::public_search(&service.runtime, q).await?;
+        Page::PublicSearch(_) | Page::Related(_) => {
+            let hits = match page {
+                Page::Related(id) => service.google.inner().related(id).await?,
+                Page::PublicSearch(q) => match service.google.inner().search(q).await {
+                    Ok(v) => v,
+                    Err(_) => media::public_search(&service.runtime, q).await?,
+                },
+                _ => unreachable!(),
+            };
             feed::remember_search(db, &hits)?;
             for hit in hits {
                 if let Some(r) = video_row(db, &hit.id, &hit.title, &hit.author, Source::Public)? {
@@ -881,6 +1023,55 @@ pub async fn load(service: &Service, page: &Page, drives: &[Drive]) -> Result<Ve
             ));
         }
         Page::History => rows = history_rows(db, drives, false)?,
+        Page::HistoryConsent => {
+            let a = google::account(db)?.context("Connect YouTube")?;
+            if innertube::history_enabled(db, &a.channel)? {
+                rows.push(Row::new("Keep history visible", &a.name, Nav::Back));
+                rows.push(row("Hide YouTube history","Stop sharing and discard pending updates",Action::ShowHistory(false))
+                    .describe("Remove YouTube history from this TV. Local bookmarks and your Google account stay unchanged."));
+            } else {
+                rows.push(Row::new("Keep history off", &a.name, Nav::Back));
+                rows.push(row("Show YouTube history",&a.name,Action::ShowHistory(true))
+                    .describe("Keep recent views and available resume points on this TV for offline use. Sharing playback is a separate setting."));
+            }
+        }
+        Page::ReportConsent => {
+            let a = google::account(db)?.context("Connect YouTube")?;
+            if innertube::reporting(db, &a.channel)? {
+                rows.push(Row::new("Keep sharing", &a.name, Nav::Back));
+                rows.push(
+                    row(
+                        "Stop sharing playback",
+                        "Discard pending reports",
+                        Action::ShareProgress(false),
+                    )
+                    .describe("YouTube history on your account stays unchanged."),
+                );
+            } else {
+                rows.push(Row::new("Keep sharing off", &a.name, Nav::Back));
+                if !innertube::history_enabled(db, &a.channel)? {
+                    rows.push(Row::new(
+                        "Show YouTube history…",
+                        &a.name,
+                        open(Page::HistoryConsent),
+                    ));
+                } else if a.write {
+                    rows.push(row("Share future playback",&a.name,Action::ShareProgress(true))
+                        .describe("Send viewing progress from the TV player to YouTube, including after reconnecting. This may change your history and recommendations. YouTube may decline reports."));
+                } else {
+                    rows.push(
+                        Row::new(
+                            "Allow YouTube management",
+                            &a.name,
+                            open(Page::Connect(true, a.drive)),
+                        )
+                        .describe(
+                            "Grant access on your phone, then confirm playback sharing on this TV.",
+                        ),
+                    );
+                }
+            }
+        }
         Page::Connect(..) | Page::Phone(..) => rows.push(Row::new("Back", "", Nav::Back)),
         Page::Consent => {
             let a = google::account(db)?.context("Connect your account")?;
@@ -916,10 +1107,10 @@ pub async fn load(service: &Service, page: &Page, drives: &[Drive]) -> Result<Ve
             rows.push(
                 row(
                     "Clear history on this TV",
-                    "Also discard pending playlist entries",
+                    "Discard pending updates",
                     Action::Clear,
                 )
-                .describe("Removes imported views and recent search results and turns off device sync. Existing Drive files, YouTube and Plex history stay unchanged."),
+                .describe("Removes local views and searches. Turns off device sync and YouTube history sharing. Drive files, YouTube and Plex history stay unchanged."),
             );
         }
         Page::Remove(clip) => {
@@ -989,6 +1180,50 @@ pub async fn perform(service: &Arc<Service>, action: Action) -> Result<Outcome> 
             service.force_refresh();
             Refresh("Refreshing videos")
         }
+        Action::RefreshShelf(shelf) => {
+            service.google.refresh_shelf(shelf, true).await?;
+            Refresh("Videos updated")
+        }
+        Action::RefreshChannel(id) => {
+            service
+                .google
+                .inner()
+                .refresh_channel(db, &id, true)
+                .await?;
+            Refresh("Channel updated")
+        }
+        Action::ShowHistory(on) => {
+            service.google.set_history(on).await?;
+            if on {
+                service.request_feed();
+            }
+            YouTubeBack(if on {
+                "YouTube history enabled"
+            } else {
+                "YouTube history hidden"
+            })
+        }
+        Action::ShareProgress(on) => {
+            service.google.set_reporting(on).await?;
+            YouTubeBack(if on {
+                "Sharing future playback"
+            } else {
+                "Playback sharing off"
+            })
+        }
+        Action::SyncHistory => {
+            let r = service.google.sync_history(true).await?;
+            if !r.problem.is_empty() {
+                bail!("{}", r.problem)
+            }
+            Refresh(if r.queued > 0 {
+                "Playback pending"
+            } else if r.unconfirmed > 0 {
+                "Waiting for YouTube to confirm progress"
+            } else {
+                "YouTube history checked"
+            })
+        }
         Action::DeviceSync(on) => {
             service.google.set_device_sync(on).await?;
             if on {
@@ -1015,6 +1250,12 @@ pub async fn perform(service: &Arc<Service>, action: Action) -> Result<Outcome> 
         }
         Action::Stream(clip) => {
             let start = history::lookup(db, &clip.id)?.map_or(0, |e| e.position);
+            if let Ok(stream) = service.google.inner().stream(&clip.id, height(db)).await
+                && let Ok(ready) =
+                    media::serve(app.clone(), service.http.clone(), stream.into(), start).await
+            {
+                return Ok(Outcome::Stream(ready));
+            }
             let video = media::resolve(&service.runtime, &clip.id, height(db), false).await?;
             Outcome::Stream(media::serve(app.clone(), service.http.clone(), video, start).await?)
         }

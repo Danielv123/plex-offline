@@ -26,6 +26,11 @@ internal object PublicVideo {
     fun search(ctx: Context, text: String): JSONArray {
         val query = text.trim().take(150)
         require(query.isNotBlank() && query.none { it.isISOControl() })
+        try {
+            return VideoAccount.call(ctx, "find") { put("query", query) }.getJSONArray("videos")
+        } catch (_: VideoAccount.Problem) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        }
         VideoDownload.initialize(ctx, merging = false)
         val request = lookup("ytsearch15:$query").addOption("--flat-playlist")
             .addOption("--playlist-end", 15)
@@ -50,7 +55,7 @@ internal object PublicVideo {
 
     // Sensitive signed URL, in memory only. No data class toString or logging.
     class Track(val url: String, val agent: String)
-    class Stream(val title: String, val video: Track, val audio: Track?)
+    class Stream(val title: String, val video: Track, val audio: Track?, val direct: Boolean = false)
 
     fun validCdn(raw: String): Boolean {
         val uri = raw.toHttpUrlOrNull() ?: return false
@@ -80,7 +85,19 @@ internal object PublicVideo {
             .addOption("--print", "%(.{id,title,availability,has_drm,is_live,url,http_headers,requested_formats})j")
     }
 
-    fun resolve(ctx: Context, id: String, quality: VideoQuality): Stream {
+    fun resolve(ctx: Context, id: String, quality: VideoQuality, tryDirect: Boolean = true): Stream {
+        if (tryDirect) {
+            val limit = quality.height.takeIf { it > 0 } ?: 1080
+            try {
+                val direct = VideoAccount.call(ctx, "stream") { put("id", id); put("height", limit) }
+                if (direct.optString("id") == id && validCdn(direct.optString("url"))) {
+                    return Stream(direct.optString("title", id),
+                        Track(direct.getString("url"), direct.optString("agent")), null, direct = true)
+                }
+            } catch (_: VideoAccount.Problem) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            }
+        }
         val request = streamRequest(id, quality)
         VideoDownload.initialize(ctx, merging = false)
         val output = YoutubeDL.execute(request).out.trim()

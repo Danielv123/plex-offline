@@ -4,7 +4,7 @@ Plex Offline downloads your Plex shows and movies for offline playback on Window
 
 On Windows it's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothing needs installing.
 
-The [Samsung S95C prototype](tizen/README.md) and [Android app](#youtube-on-android) have native YouTube feeds, local recommendations, in-app playback and offline viewing. You can sync Plex Offline bookmarks across the two devices and add completed videos to a private YouTube playlist. Day-to-day use needs no computer at home. The TizenForge build still needs a physical S95C test.
+The [Samsung S95C prototype](tizen/README.md) and [Android app](#youtube-on-android) have native YouTube feeds, in-app playback and offline viewing. The 0.4 development line adds a shared Rust InnerTube client for discovery and experimental account history. You can also sync Plex Offline bookmarks across devices and add completed videos to a private YouTube playlist. Day-to-day use needs no computer at home. The TizenForge build still needs a physical S95C test.
 
 ## Windows features
 
@@ -130,19 +130,22 @@ The same core runs in an Android app (Tauri 2, in `android/`, package `app.plexo
 
 ### YouTube on Android
 
-Open **YouTube** in the header. No Plex login is needed. To get started without configuring Google, search for a public video, tap **⋮** and choose **Follow**. You can also import your channels from [Google Takeout](https://takeout.google.com/).
+Open **YouTube** in the header or long-press the app icon and choose **YouTube** on a supported launcher. No Plex login is needed. Android can offer the app for individual YouTube links. If available, choose the domains under **App info → Open by default**. A link opens video options. **Share → Plex Offline** still opens the download form.
 
-- **Subscriptions** shows recent public uploads, newest first. Choose **Channels** to filter. Use **Refresh** to check for updates. The feed opens from local storage while the app checks up to three channels at a time. A large import fills in over several batches. The app caches up to 8 MiB of thumbnails.
-- **Picks** ranks videos on the device using recent uploads, public search results, titles and channels you have watched, plus popular videos when connected to Google. It skips viewed and in-progress videos. These picks are independent of YouTube's personalized Home feed.
+Search for a public video and tap **⋮** for **Related videos**, **More from** or **Follow**. Search, related videos and public channel pages use the shared Rust client without a Google account. You can also import your channels from [Google Takeout](https://takeout.google.com/).
+
+- **Subscriptions** shows the account feed in YouTube order when available, then adds missing uploads from followed channels. **Channels** filters the list. Local follows work independently. The app caches up to 8 MiB of thumbnails and checks up to three public channel feeds at a time.
+- **Home** shows the signed-in recommendations YouTube returns. **Picks** appears when the app uses local ranking based on uploads, public search results, watch history and popular videos. Local ranking skips viewed and in-progress videos.
+- **Watch later** and **Liked videos** appear after connecting a channel. They refresh when opened. Swipe across the tab row on a narrow screen. The app opens cached results first. **Refresh** requests up to three pages of a feed, with a limit of 200 videos. A failed refresh keeps the last successful copy for up to 30 days.
 - **Continue** resumes unfinished videos. **History** shows the most recent 500 entries. Use **⋮** to mark watched, mark unwatched or reset a position. A saved copy takes priority when you tap a card.
 - **Account → Import subscriptions…** accepts the extracted `subscriptions.csv` from Takeout's YouTube and YouTube Music export. Import up to 5,000 channels in a 2 MiB file. Repeating the import adds missing channels. Local follows stay on this device and leave your Google subscriptions unchanged.
 - **Account → Import watch history…** accepts `watch-history.json` up to 128 MiB. Choose JSON as the Takeout format for history. The last 500 distinct views help rank recommendations locally. A **Viewed on YouTube** entry has a date but no reliable completion or position. Importing preserves existing bookmarks and sends no watch events. Keep exports private.
 
 #### Playback and downloads
 
-Tap a card to play, or use **⋮** for player choices. For public links and locally followed channels, **Stream in player** uses yt-dlp for lookup and Media3 for playback. Android can play separate H.264 video and AAC audio tracks together. On a 3 Mbit/s connection, try **Video quality → 360p** first. This setting also applies to downloads. Stream quality tops out at 1080p. If lookup is slow, you can switch to the official embedded player.
+Tap a card to play, or use **⋮** for player choices. **Stream in player** asks InnerTube for a compatible public MP4, then tries yt-dlp if needed. Media3 can play separate H.264 video and AAC audio tracks together. On a 3 Mbit/s connection, try **Video quality → 360p** first. This setting also applies to downloads. Stream quality tops out at 1080p. If lookup is slow, you can switch to the official embedded player.
 
-**YouTube player** opens the official [IFrame player](https://developers.google.com/youtube/iframe_api_reference) inside Plex Offline. Account-sourced videos use that path. Embedding depends on YouTube, the creator and WebView support. The Google API grant does not sign in the player.
+**YouTube player** opens the official [IFrame player](https://developers.google.com/youtube/iframe_api_reference) inside Plex Offline. Entries available only through the YouTube Data API use that path. Embedding depends on YouTube, the creator and WebView support. Google API authorization and the embedded player's sign-in are separate.
 
 - **Open YouTube** and **Premium downloads** hand off to the official app, with a browser fallback. Use the Google account with Premium there. Some versions open YouTube's home screen instead of the downloads page. [Premium files](https://support.google.com/youtube/answer/11977233?hl=en) remain in YouTube.
 - **Download…** opens **Saved** with the link filled in. You can also use **Share → Plex Offline** on a single video. Choose 360p, 720p (default), 1080p or Best available and confirm **Download**. Use the independent [yt-dlp](https://github.com/yt-dlp/yt-dlp) resolver only for public videos you are authorized to access this way. It receives no login cookies or API grants. Live, protected and sign-in-only streams are unsupported. Some public videos may also be unavailable.
@@ -160,9 +163,17 @@ Tap a card to play, or use **⋮** for player choices. For public links and loca
 
 Offline changes survive restarts. Android schedules retries with WorkManager using your Wi-Fi-only preference and checks periodically while sync is enabled. Use **Sync now** or **Sync watched playlist** to check immediately. If needed, reconnect the same account to keep pending work.
 
-**Turn off device sync** and **Turn off playlist sync** each discard their own pending changes. **Clear watch history** also removes imported views, search results and local bookmarks and turns off device sync. **Disconnect** removes Google subscriptions, imported remote progress and local account association. Local follows, imported views and saved videos remain. Remove the grant under [Google Account connections](https://myaccount.google.com/connections). Previously stored Drive data and playlist entries remain until removed through Google.
+**Turn off device sync** and **Turn off playlist sync** each discard their own pending changes. **Clear watch history** removes imported views, search results and local bookmarks and turns off device sync and YouTube history sharing. **Disconnect** removes account feeds, remote progress and pending reports. Local follows, imported views and saved videos remain. Remove the grant under [Google Account connections](https://myaccount.google.com/connections). Previously stored Drive data and playlist entries remain until removed through Google.
 
-YouTube's public API cannot write [Watch History](https://developers.google.com/youtube/v3/docs/playlistItems/list), set YouTube's own resume bar or backfill third-party offline playback. Premium does not add those permissions. Use the signed-in official app for those features. Review the [API policies](https://developers.google.com/youtube/terms/developer-policies) and [YouTube terms](https://www.youtube.com/t/terms) before use or distribution.
+#### YouTube history through InnerTube
+
+These features use an undocumented interface. YouTube can reject the app's OAuth grant, return a different layout or ignore a progress report. Public discovery works without sign-in. Signed-in feeds and history require a live account test. Premium does not grant additional API permissions.
+
+1. Choose **Account → Show YouTube history…** to cache recent views and available resume points. A percentage marker gives an approximate position. An existing Plex Offline bookmark or explicit reset takes priority.
+2. Optionally choose **Share playback with YouTube…** and approve Google's broader `youtube` permission. Only future viewing in the native player is eligible. This can affect your account history and recommendations. Manual marks, Takeout imports, embedded playback and Drive updates never queue a report.
+3. Play part of an authorized saved video offline. Reopen the app after reconnecting, then tap **Account → YouTube history**. **Pending** means a report is still queued. **Unconfirmed** means YouTube accepted the HTTP request. **Matched** means a later history read showed a corresponding position or completion. Verify the result in YouTube. If the account endpoint is unavailable, device sync through Drive still works independently.
+
+The app queues the latest playback interval per video for up to 500 videos and discards reports older than 30 days at sync. **Stop sharing playback…** clears pending reports. **Hide YouTube history…** also removes cached YouTube views and resume markers. Neither deletes history on Google. Review the [API policies](https://developers.google.com/youtube/terms/developer-policies) and [YouTube terms](https://www.youtube.com/t/terms) before use or distribution.
 
 #### Android video runtime
 
@@ -223,7 +234,9 @@ $env:PLEX_OFFLINE_PREVIEW = "1"
 Remove-Item Env:PLEX_OFFLINE_PREVIEW
 ```
 
-The default tests use local fixtures to check imports, authorization scopes, bookmarks, resolver selection, Media3 playback with separate tracks, resumable HTTP transfers, QuickJS and FFmpeg merging. Add `-Pandroid.testInstrumentationRunnerArguments.publicLookup=true` for an optional public search, thumbnail and metadata lookup without playing a YouTube stream. For a 16 KiB emulator, add `-Pandroid.testInstrumentationRunnerArguments.requirePageSize=16384` to verify the actual page size. Run `cargo test --locked --lib --features youtube youtube` for shared mock API, replay and offline conflict tests. Run `node --test tools/youtube-player.test.mjs` for embedded player controls and progress reporting without contacting YouTube. Recreate equivalent assets with FFmpeg in `android/gen/android/app/src/androidTest/assets`.
+The default tests use local fixtures to check imports, authorization scopes, bookmarks, resolver selection, Media3 playback with separate tracks, resumable HTTP transfers, QuickJS and FFmpeg merging. Add `-Pandroid.testInstrumentationRunnerArguments.publicLookup=true` for an optional public search, thumbnail and metadata lookup without playing a YouTube stream. For a 16 KiB emulator, add `-Pandroid.testInstrumentationRunnerArguments.requirePageSize=16384` to verify the actual page size.
+
+Run `cargo test --locked --lib --features youtube youtube` for shared mock API, consent, replay and offline conflict tests. Run `cargo test --locked --lib --features youtube public_web_protocol -- --ignored --nocapture` for a live metadata check that uses no account and fetches no media. It prints the player status even if playback is unavailable. Run `node --test tools/youtube-player.test.mjs` for embedded player controls and progress reporting without contacting YouTube. Recreate equivalent assets with FFmpeg in `android/gen/android/app/src/androidTest/assets`.
 
 ```sh
 ffmpeg -f lavfi -i testsrc=size=192x108:rate=10 -t 15 -an -c:v libx264 -pix_fmt yuv420p pattern.mp4

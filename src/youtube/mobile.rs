@@ -1,6 +1,10 @@
 //! Android JNI contract. The UI and WorkManager use the same library even
 //! when a shared link starts the process without a Tauri window.
-use super::{drive, feed, history, player_html, playlist, valid_id, Api, Clip};
+use super::{
+    drive, feed, history,
+    innertube::{self, Shelf},
+    player_html, playlist, valid_id, Api, Clip,
+};
 use crate::db::Db;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -19,6 +23,10 @@ enum Request {
     Channel {
         id: String,
     },
+    RefreshChannel {
+        id: String,
+        force: bool,
+    },
     Follow {
         id: String,
         name: String,
@@ -27,11 +35,43 @@ enum Request {
     Search {
         videos: Vec<feed::Video>,
     },
+    Find {
+        query: String,
+    },
+    Related {
+        id: String,
+    },
+    Stream {
+        id: String,
+        height: u16,
+    },
+    SavedShelf {
+        shelf: Shelf,
+    },
+    RefreshShelf {
+        shelf: Shelf,
+        force: bool,
+    },
+    #[serde(rename = "youtube_history")]
+    YouTubeHistory {
+        on: bool,
+    },
+    EnableReport,
+    DisableReport,
+    #[serde(rename = "sync_youtube")]
+    SyncYouTube {
+        force: bool,
+    },
     Import {
         csv: String,
     },
     Position {
         id: String,
+    },
+    BeginInterval {
+        id: String,
+        position: i64,
+        duration: i64,
     },
     Saved {
         ids: Vec<String>,
@@ -68,6 +108,8 @@ enum Request {
 }
 
 pub struct Library {
+    /// Runs on a background thread after a YouTube account shelf changes.
+    pub feeds_changed: fn(),
     db: Db,
     api: Api,
     account: Mutex<()>,
@@ -102,6 +144,7 @@ impl playlist::Transport for Grant<'_> {
 impl Library {
     pub fn new(db: Db) -> Result<Self> {
         Ok(Self {
+            feeds_changed: || {},
             db,
             api: Api::new()?,
             account: Mutex::new(()),
@@ -159,6 +202,12 @@ impl Library {
                 };
                 let mut value = json!({"account":id,"name":name,"sync":drive::enabled(db,&id)?,
                     "playlist":playlist,"queue":queue,
+                    "remote_history":innertube::history_enabled(db,&id)?,
+                    "reporting":innertube::reporting(db,&id)?,
+                    "progress":innertube::report_status(db)?,
+                    "home":innertube::status(db,Shelf::Home)?,
+                    "subscriptions":innertube::status(db,Shelf::Subscriptions)?,
+                    "history_feed":innertube::status(db,Shelf::History)?,
                     "playlist_id":db.kv_get(history::PLAYLIST)?.unwrap_or_default(),
                     "pending":drive::pending(db)?,"last":db.kv_get(drive::STATUS)?.unwrap_or_default()});
                 if matches!(r, State) {
@@ -167,7 +216,36 @@ impl Library {
                 return Ok(value);
             }
             Page { view } => return Ok(json!({"videos":feed::list(db,view)?})),
+            Find { query } => return Ok(json!({"videos":self.api.inner.search(&query).await?})),
+            Related { id } => return Ok(json!({"videos":self.api.inner.related(&id).await?})),
+            Stream { id, height } => {
+                return Ok(serde_json::to_value(
+                    self.api.inner.stream(&id, height).await?,
+                )?)
+            }
+            SavedShelf { shelf } => {
+                return Ok(json!({"videos":innertube::list(db,shelf)?,
+                "status":innertube::status(db,shelf)?}))
+            }
+            RefreshShelf { shelf, force } => {
+                let owner = self.verified(access).await?;
+                let updated = self
+                    .api
+                    .inner
+                    .refresh_shelf(
+                        db,
+                        &owner,
+                        access.context("Reconnect Google")?,
+                        shelf,
+                        force,
+                    )
+                    .await?;
+                return Ok(json!({"updated":updated}));
+            }
             Channel { id } => return Ok(json!({"videos":feed::channel(db,&id)?})),
+            RefreshChannel { id, force } => {
+                return Ok(json!({"updated":self.api.inner.refresh_channel(db,&id,force).await?}));
+            }
             Follow { id, name, on } => feed::follow(db, &id, &name, on)?,
             Import { csv } => {
                 let channels = feed::takeout(csv.as_bytes())?;
@@ -192,6 +270,11 @@ impl Library {
                 return Ok(json!({"videos":hits}));
             }
             Position { id } => return Ok(json!({"history":history::lookup(db,&id)?})),
+            BeginInterval {
+                id,
+                position,
+                duration,
+            } => innertube::begin_interval(db, &id, position, duration)?,
             Saved { ids } => {
                 ensure!(
                     ids.len() <= 500 && ids.iter().all(|id| valid_id(id)),
@@ -200,8 +283,10 @@ impl Library {
                 let ids = serde_json::to_string(&ids)?;
                 let mut rows = json!({});
                 db.with(|c| {
-                    let mut query=c.prepare("SELECT id,position,watched FROM tv_video_history
-                        WHERE id IN (SELECT value FROM json_each(?1))")?;
+                    let mut query=c.prepare("WITH wanted AS (SELECT value FROM json_each(?1))
+                        SELECT id,position,watched FROM tv_video_history WHERE id IN wanted
+                        UNION ALL SELECT id,position,watched FROM yt_inner_history
+                        WHERE id IN wanted AND (position>0 OR watched)")?;
                     let mut cursor=query.query([ids])?;
                     while let Some(row)=cursor.next()? {
                         let key:String=row.get(0)?;
@@ -227,7 +312,9 @@ impl Library {
                 } else {
                     history::embedded(db, &clip, position, duration, ended)?
                 }
-                let pending = drive::pending(db)? || (ended && db.kv_get(history::SYNC)?.is_some());
+                let pending = drive::pending(db)?
+                    || (ended && db.kv_get(history::SYNC)?.is_some())
+                    || innertube::pending(db)? > 0;
                 return Ok(json!({"pending":pending}));
             }
             Mark { clip, watched } => {
@@ -245,12 +332,22 @@ impl Library {
                     .try_lock()
                     .map_err(|_| anyhow::anyhow!("Already refreshing"))?;
                 let owner = match access {
-                    Some(_) => Some(self.verified(access).await?),
+                    Some(_) => self.verified(access).await.ok(),
                     None => None,
                 };
+                let mut stats = self
+                    .api
+                    .refresh_library(db, owner.as_deref().zip(access), force, self.feeds_changed)
+                    .await?;
+                stats.account_error |= access.is_some() && owner.is_none();
+                return Ok(serde_json::to_value(stats)?);
+            }
+            SyncYouTube { force } => {
+                let owner = self.verified(access).await?;
                 return Ok(serde_json::to_value(
                     self.api
-                        .refresh(db, owner.as_deref().zip(access), force)
+                        .inner
+                        .sync_progress(db, &owner, access.context("Reconnect Google")?, force)
                         .await?,
                 )?);
             }
@@ -303,6 +400,15 @@ impl Library {
                             .context("Playlist setup timed out")??;
                     }
                     DisablePlaylist => playlist::disable(db)?,
+                    YouTubeHistory { on } => {
+                        let (owner, _) = feed::account(db)?.context("Connect YouTube")?;
+                        innertube::set_history(db, &owner, on)?;
+                    }
+                    EnableReport => {
+                        let owner = self.verified(access).await?;
+                        innertube::enable_reporting(db, &owner)?;
+                    }
+                    DisableReport => innertube::disable_reporting(db)?,
                     Disable => drive::disable(db, false)?,
                     Clear => history::clear(db)?,
                     Sync => {
@@ -350,6 +456,101 @@ mod tests {
 
     async fn request(lib: &Library, op: Value, token: Option<&str>) -> Value {
         serde_json::from_str(&lib.handle(&op.to_string(), token).await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_hub_contract_checks_account_history_and_explicit_consent() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        crate::youtube::init(&db)?;
+        let mut lib = Library::new(db.clone())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        lib.api.youtube = format!("http://{}", listener.local_addr()?);
+        lib.api.inner = innertube::InnerTube::mock().await?;
+        let router = Router::new().route(
+            "/channels",
+            get(|headers: HeaderMap| async move {
+                let channel = if headers["authorization"] == "Bearer example" {
+                    OWNER
+                } else {
+                    OTHER
+                };
+                Json(json!({"items":[{"id":channel,"snippet":{"title":"Demo"}}]}))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let call = |op| request(&lib, op, None);
+        let signed = |op| request(&lib, op, Some("example"));
+        let wrong = |op| request(&lib, op, Some("wrong-account"));
+        let state = json!({"op":"status"});
+        let show = json!({"op":"youtube_history","on":true});
+        let report = json!({"op":"enable_report"});
+        let sync = json!({"op":"sync_youtube","force":true});
+        let shelf = |name| json!({"op":"refresh_shelf","shelf":name,"force":true});
+        assert!(call(show.clone()).await.get("error").is_some());
+        assert_eq!(
+            call(json!({"op":"find","query":"lectures"})).await["videos"][0]["id"],
+            ID
+        );
+        assert_eq!(
+            call(json!({"op":"related","id":ID})).await["videos"][0]["id"],
+            "v12345678_B"
+        );
+        assert_eq!(
+            call(json!({"op":"stream","id":ID,"height":720})).await["duration"],
+            100000
+        );
+        assert_eq!(
+            signed(json!({"op":"connect","devices":false})).await,
+            json!({})
+        );
+        assert!(signed(report.clone()).await.get("error").is_some());
+        assert!(wrong(shelf("home")).await.get("error").is_some());
+        let fallback = wrong(json!({"op":"refresh","force":true})).await;
+        assert_eq!(fallback["account_error"], true);
+        assert_eq!(fallback["youtube_updated"], false);
+        assert_eq!(call(state.clone()).await["home"]["count"], 0);
+        assert_eq!(signed(shelf("home")).await["updated"], true);
+        assert_eq!(
+            call(json!({"op":"page","view":"recommended"})).await["videos"][0]["id"],
+            "v12345678_B"
+        );
+        for (name, id) in [("watch_later", "v12345678_C"), ("liked", "v12345678_B")] {
+            assert_eq!(signed(shelf(name)).await["updated"], true);
+            let v = call(json!({"op":"saved_shelf","shelf":name})).await;
+            assert_eq!(v["status"]["count"], 1);
+            assert_eq!(v["videos"][0]["id"], id);
+        }
+        assert_eq!(call(show).await, json!({}));
+        assert!(wrong(report.clone()).await.get("error").is_some());
+        assert_eq!(signed(shelf("history")).await["updated"], true);
+        let saved = call(json!({"op":"saved","ids":[ID,"v12345678_B","v12345678_C"]})).await;
+        assert_eq!(saved[ID]["position"], 40_000);
+        assert_eq!(saved["v12345678_B"]["watched"], true);
+        assert!(saved.get("v12345678_C").is_none());
+        assert_eq!(signed(report).await, json!({}));
+        let begin = json!({"op":"begin_interval","id":ID,"position":40000,"duration":100000});
+        assert_eq!(call(begin).await, json!({}));
+        db.with(|c| c.execute("UPDATE yt_inner_sample SET observed=observed-5000", []))?;
+        assert_eq!(
+            call(
+                json!({"op":"record","clip":{"id":ID,"title":"Title"},"position":45000,
+            "duration":100000,"ended":false,"native":true})
+            )
+            .await["pending"],
+            true
+        );
+        assert!(wrong(sync.clone()).await.get("error").is_some());
+        assert_eq!(call(state.clone()).await["progress"]["queued"], 1);
+        assert_eq!(signed(sync).await["unconfirmed"], 1);
+        assert_eq!(call(json!({"op":"disable_report"})).await, json!({}));
+        let status = call(state.clone()).await;
+        assert_eq!(status["remote_history"], true);
+        assert_eq!(status["reporting"], false);
+        assert_eq!(status["progress"]["unconfirmed"], 0);
+        assert_eq!(call(json!({"op":"disconnect"})).await, json!({}));
+        assert_eq!(call(state).await["home"]["count"], 0);
+        assert_eq!(history::resume(&db, ID)?, Some(45000));
+        Ok(())
     }
 
     #[tokio::test]

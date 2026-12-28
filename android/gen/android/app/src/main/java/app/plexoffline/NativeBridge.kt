@@ -44,6 +44,9 @@ object NativeBridge {
     @JvmStatic external fun nativeVideoHistory(fd: Int): Int
     @JvmStatic external fun nativeVideoThumbnail(video: String): ByteArray?
 
+    /** Rust finished one account shelf. Other feeds can still be downloading. */
+    @JvmStatic fun onVideoFeedsChanged() = VideoAccount.feedsChanged.postValue(Unit)
+
     /**
      * Player callback (JSON of `player::native::NativePlayerEvent`, e.g.
      * `{"type":"progress","position_ms":1000,"duration_ms":60000,"paused":false}`).

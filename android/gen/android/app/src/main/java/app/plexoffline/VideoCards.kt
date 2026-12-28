@@ -43,7 +43,13 @@ internal data class HubVideo(
     val time get() = DateUtils.formatElapsedTime(position / 1000)
     val label get() = listOfNotNull(
         if (saved) "Saved" else null,
-        if (watched) "Watched" else if (position > 0) "Resume $time" else if (seen > 0) "Viewed on YouTube" else null,
+        when {
+            watched -> "Watched"
+            position > 0 -> "Resume $time"
+            seen > 0 || reason == "YouTube history" -> "Viewed on YouTube"
+            duration > 0 -> DateUtils.formatElapsedTime(duration / 1000)
+            else -> null
+        },
         author.takeIf { it.isNotBlank() },
         if (published > 0) DateUtils.getRelativeTimeSpanString(
             published, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE
