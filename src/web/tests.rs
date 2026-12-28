@@ -627,7 +627,7 @@ async fn web_onboarding_and_diagnostics() {
     assert_eq!(s, StatusCode::OK);
     let text = v["text"].as_str().unwrap();
     assert!(
-        text.contains("srv-own") && text.contains("Signed in: true"),
+        text.contains("srv-own") && text.contains("Plex signed in: true"),
         "{text}"
     );
     for secret in [
@@ -905,6 +905,14 @@ impl crate::app::platform::Platform for FakeMobile {
     fn kind(&self) -> &'static str {
         "fake-mobile"
     }
+    fn native_player(&self) -> Option<Arc<dyn crate::player::native::NativePlayer>> {
+        Some(Arc::new(crate::player::native::UnavailablePlayer {
+            reason: "No decoder".into(),
+        }))
+    }
+    fn video_diagnostics(&self) -> Option<String> {
+        Some("YouTube sign-in: setup required (10)".into())
+    }
     fn features(&self) -> crate::app::platform::Features {
         let mut f = crate::app::platform::HeadlessPlatform.features();
         f.background_jobs = true;
@@ -971,6 +979,19 @@ async fn web_platform_power_battery_and_background_settings() {
     };
     let (_, v) = send(&c, req("GET", "/api/platform").body(Body::empty()).unwrap()).await;
     assert_eq!(v["kind"], "fake-mobile");
+    #[cfg(feature = "youtube")]
+    {
+        crate::youtube::init(&app.db).unwrap();
+        crate::youtube::feed::connect(&app.db, "UC0000000000000000000000", "Private name")
+            .unwrap();
+    }
+    let report = super::api::diagnostics_text(&app).unwrap();
+    assert!(report.contains("No decoder") && !report.contains("libmpv"));
+    assert!(report.contains("YouTube sign-in: setup required (10)"));
+    #[cfg(feature = "youtube")]
+    assert!(report.contains("YouTube connected: true")
+        && !report.contains("Private name")
+        && !report.contains("UC0000000000000000000000"));
     assert_eq!(v["features"]["background_jobs"], true);
     assert_eq!(v["power"]["background_restricted"], true, "{v}");
     assert_eq!(v["power"]["ignoring_battery_optimizations"], false);

@@ -90,7 +90,7 @@ internal object VideoAccount {
         val canRead = result.grantedScopes.contains(READ) || result.grantedScopes.contains(WRITE)
         if (result.hasResolution() || !canRead || (write && !result.grantedScopes.contains(WRITE)) ||
             (devices && !result.grantedScopes.contains(DRIVE))) throw Problem("Reconnect your Google account")
-        return result.accessToken ?: throw Problem("Reconnect your Google account")
+        return result.accessToken?.takeIf { it.isNotBlank() } ?: throw Problem("Reconnect your Google account")
     }
 
     /** Only the foreground Account action can launch Google's consent screen. */

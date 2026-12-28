@@ -139,6 +139,12 @@ impl Api {
         match r.status().as_u16() {
             200..=299 => {}
             401 => anyhow::bail!("Reconnect your YouTube account"),
+            403 if r.url().as_str().starts_with(&format!("{}/", self.youtube)) => {
+                // A Google error message may include the caller's project or credentials.
+                // Only use known machine-readable reasons from a bounded response.
+                let bytes = bounded(r, 64 * 1024).await.unwrap_or_default();
+                anyhow::bail!(youtube_denial(&bytes))
+            }
             403 => anyhow::bail!("Check Google API access and quota"),
             429 => anyhow::bail!("Google is busy. Try again later."),
             _ => anyhow::bail!("Google request failed"),
@@ -183,6 +189,23 @@ impl Api {
                 .collect(),
         ))
     }
+}
+
+fn youtube_denial(bytes: &[u8]) -> &'static str {
+    let response = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    for list in ["errors", "details"] {
+        for item in response["error"][list].as_array().into_iter().flatten() {
+            match item["reason"].as_str().unwrap_or_default() {
+                "accessNotConfigured" | "SERVICE_DISABLED" => return "YouTube Data API disabled",
+                "quotaExceeded" | "dailyLimitExceeded" | "QUOTA_EXCEEDED" => {
+                    return "YouTube quota exceeded"
+                }
+                "youtubeSignupRequired" => return "Choose a YouTube channel",
+                _ => {}
+            }
+        }
+    }
+    "Check Google API access and quota"
 }
 
 async fn bounded(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {

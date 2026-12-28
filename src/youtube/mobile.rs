@@ -459,6 +459,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_reports_setup_failures_without_leaking_google_errors() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        crate::youtube::init(&db)?;
+        let mut lib = Library::new(db.clone())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        lib.api.youtube = format!("http://{}", listener.local_addr()?);
+        let router = Router::new().route(
+            "/channels",
+            get(|headers: HeaderMap| async move {
+                let reason = match headers["authorization"].to_str().unwrap() {
+                    "Bearer grant-A" => json!({"details":[{"reason":"SERVICE_DISABLED"}]}),
+                    "Bearer grant-B" => json!({"errors":[{"reason":"quotaExceeded"}]}),
+                    _ => json!({"message":"private project and account details"}),
+                };
+                (StatusCode::FORBIDDEN, Json(json!({"error":reason})))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (token, expected) in [
+            ("grant-A", "YouTube Data API disabled"),
+            ("grant-B", "YouTube quota exceeded"),
+            ("grant-C", "Check Google API access and quota"),
+        ] {
+            let op = json!({"op":"connect","devices":false});
+            assert_eq!(request(&lib, op, Some(token)).await, json!({"error":expected}));
+            assert!(feed::account(&db)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn native_hub_contract_checks_account_history_and_explicit_consent() -> Result<()> {
         let db = Db::open_in_memory()?;
         crate::youtube::init(&db)?;

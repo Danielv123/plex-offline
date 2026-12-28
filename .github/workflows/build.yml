@@ -107,8 +107,8 @@ jobs:
           apks=android/gen/android/app/build/outputs/apk
           cp "$(find $apks/arm64/release -name '*.apk' | head -1)" out/plex-offline-arm64-v8a.apk
           cp "$(find $apks/x86_64/release -name '*.apk' | head -1)" out/plex-offline-x86_64.apk
-          python3 tools/android-verify-video.py out/*.apk
           build_tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          python3 tools/android-verify-video.py --dexdump "$build_tools/dexdump" out/*.apk
           signer=$(sed -n 's/.*const val CERTIFICATE = "\([0-9a-f]*\)"/\1/p' android/gen/android/app/src/main/java/app/plexoffline/AppUpdate.kt)
           test "${#signer}" -eq 64
           IFS=. read -r major minor patch <<< "$RELEASE_VERSION"

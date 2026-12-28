@@ -32,6 +32,8 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
+import app.plexoffline.VideoDiagnostics.Playback
+import app.plexoffline.VideoDiagnostics.Status
 import org.json.JSONArray
 import java.util.concurrent.Future
 
@@ -145,19 +147,28 @@ class VideoPlaybackActivity : AppCompatActivity() {
                             }
                         }, 8_000)
                         ui.postDelayed({
-                            if (ticket == generation && task != null) fail("Stream lookup timed out")
+                            if (ticket == generation && task != null) {
+                                VideoDiagnostics.stream = Status(PublicVideo.Lookup.TIMEOUT)
+                                fail("Stream lookup timed out")
+                            }
                         }, 120_000)
+                        VideoDiagnostics.stream = Status(PublicVideo.Lookup.OPENING)
                         task = VideoAccount.network.submit {
-                            val stream = runCatching { PublicVideo.resolve(ctx, id, quality, tryDirect) }.getOrNull()
+                            val result = runCatching { PublicVideo.resolve(ctx, id, quality, tryDirect) }
                             ui.post resolved@{
                                 if (ticket != generation || isFinishing) return@resolved
                                 task = null
-                                if (stream == null) fail("No compatible public MP4 found")
-                                else {
-                                    titleText = stream.title
-                                    native(stream.direct) {
-                                        setMediaSource(videoTracks(source(stream.video), stream.audio?.let(::source)), position)
-                                    }
+                                val stream = result.getOrElse {
+                                    val issue = VideoDownload.classify(it)
+                                    VideoDiagnostics.stream = Status(issue)
+                                    fail(PublicVideo.streamError(issue))
+                                    return@resolved
+                                }
+                                VideoDiagnostics.stream = Status(if (stream.direct) PublicVideo.Lookup.INNERTUBE
+                                    else PublicVideo.Lookup.YT_DLP)
+                                titleText = stream.title
+                                native(stream.direct) {
+                                    setMediaSource(videoTracks(source(stream.video), stream.audio?.let(::source)), position)
                                 }
                             }
                         }
@@ -200,6 +211,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
                 if (p !== player) return
                 controls.keepScreenOn = isPlaying
                 if (isPlaying) {
+                    VideoDiagnostics.playback = Status(if (mode == "saved") Playback.SAVED else Playback.NATIVE)
                     started = true
                     beginInterval(p)
                 }
@@ -213,6 +225,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (p !== player) return
+                VideoDiagnostics.playback = Status(Playback.PLAYER_ERROR, error.errorCode)
                 // A returned URL may fail on the first media request. Give
                 // the public resolver one attempt, without restarting a video
                 // that the viewer has already begun watching.
@@ -268,7 +281,11 @@ class VideoPlaybackActivity : AppCompatActivity() {
         w.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(view: WebView, title: String?) {
                 if (ticket != generation || finished || title == null || title.length >= 80) return
-                if (title.startsWith("error:")) { fail("Embedding is unavailable for this video"); return }
+                if (title.startsWith("error:")) {
+                    VideoDiagnostics.playback = Status(Playback.EMBED_ERROR, title.substringAfter(':').toIntOrNull())
+                    fail("Embedding is unavailable for this video")
+                    return
+                }
                 val data = runCatching { JSONArray(title) }.getOrNull() ?: return
                 if (data.length() != 3) return
                 val state = data.optInt(0, -2)
@@ -276,6 +293,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
                 val duration = data.optLong(2, -1)
                 if (state !in -1..5 || pos !in 0..604800000 || duration !in 0..604800000) return
                 ready = true
+                if (state == 1) VideoDiagnostics.playback = Status(Playback.EMBEDDED)
                 w.keepScreenOn = state == 1
                 if (state == 0) {
                     lastPosition = maxOf(lastPosition, pos)
@@ -293,7 +311,12 @@ class VideoPlaybackActivity : AppCompatActivity() {
         root.addView(w, -1, -1)
         w.loadDataWithBaseURL("https://$packageName/", html, "text/html", "UTF-8", null)
         ui.postDelayed(checkpoint, 5_000)
-        ui.postDelayed({ if (ticket == generation && !ready) fail("YouTube player timed out") }, 35_000)
+        ui.postDelayed({
+            if (ticket == generation && !ready) {
+                VideoDiagnostics.playback = Status(Playback.EMBED_TIMEOUT)
+                fail("YouTube player timed out")
+            }
+        }, 35_000)
     }
 
     private fun save(immediate: Boolean, ended: Boolean = false) {
@@ -326,6 +349,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
     private fun fail(reason: String) {
         if (isFinishing || failure != null) return
         release()
+        root.removeAllViews()
         val dialog = AlertDialog.Builder(this).setTitle(reason)
             .setNegativeButton("Close") { _, _ -> finish() }
             .setPositiveButton("Retry") { _, _ -> failure = null; start() }

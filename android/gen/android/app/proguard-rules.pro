@@ -27,6 +27,13 @@
 # The wrapper maps its optional metadata model through Jackson.
 -keep class com.yausername.youtubedl_android.mapper.** { *; }
 
+# Commons Compress registers ZIP extra fields via Class.newInstance() when
+# the video runtime extracts Python and FFmpeg on first use. R8 otherwise
+# removes the empty constructors and ExtraFieldUtils cannot initialize.
+-keep class org.apache.commons.compress.archivers.zip.** implements org.apache.commons.compress.archivers.zip.ZipExtraField {
+    public <init>();
+}
+
 # Room 2.6 creates WorkManager's generated database by reflection. Its bundled
 # rule keeps the class name but R8 can still drop its no-arg constructor and
 # then optimize away the entire worker execution path, including res/raw/ytdlp.

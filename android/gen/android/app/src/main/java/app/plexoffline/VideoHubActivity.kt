@@ -1,6 +1,9 @@
 package app.plexoffline
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -23,6 +26,7 @@ import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -31,12 +35,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import com.google.android.gms.auth.api.identity.AuthorizationResult
-import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.material.button.MaterialButton
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.Executor
 import java.util.concurrent.Future
 
@@ -52,6 +55,7 @@ class VideoHubActivity : AppCompatActivity() {
     private lateinit var empty: ScrollView
     private lateinit var emptyTitle: TextView
     private lateinit var connect: MaterialButton
+    private lateinit var accountButton: MaterialButton
     private lateinit var importButton: MaterialButton
     private lateinit var findButton: MaterialButton
     private lateinit var unfollowButton: MaterialButton
@@ -76,12 +80,8 @@ class VideoHubActivity : AppCompatActivity() {
     private var refreshed = false
     private var lastForegroundRefresh = 0L
     private var scrollToTop = false
-    private var askDevices = false
-    private var askWrite = false
-    private var enablePlaylist = false
-    private var enableReporting = false
-    private var waitingForGrant = false
-    private var authorizing = false
+    private val connection by viewModels<VideoConnection>()
+    private var connectionDialog: AlertDialog? = null
     private var searchTask: Future<*>? = null
     private val searchTimeout = Runnable {
         if (cancelSearch()) {
@@ -130,11 +130,7 @@ class VideoHubActivity : AppCompatActivity() {
         }
     }
     private val authorization = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        waitingForGrant = false
-        if (result.resultCode == RESULT_OK && result.data != null) {
-            runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(result.data) }
-                .onSuccess { accept(it) }.onFailure { message("Google sign-in failed") }
-        }
+        connection.returned(result)
     }
 
     private fun dp(n: Int) = videoDp(n)
@@ -175,11 +171,6 @@ class VideoHubActivity : AppCompatActivity() {
             relatedTitle = savedInstanceState?.getString("relatedTitle")
         }
         restoringPosition = savedInstanceState?.getInt("position", -1) ?: -1
-        askDevices = savedInstanceState?.getBoolean("drive") ?: false
-        askWrite = savedInstanceState?.getBoolean("write") ?: false
-        enablePlaylist = savedInstanceState?.getBoolean("enablePlaylist") ?: false
-        enableReporting = savedInstanceState?.getBoolean("enableReporting") ?: false
-        waitingForGrant = savedInstanceState?.getBoolean("grant") ?: false
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
@@ -194,7 +185,8 @@ class VideoHubActivity : AppCompatActivity() {
                 text = "YouTube"; typeface = Typeface.DEFAULT_BOLD; textSize = 24f; setTextColor(Color.WHITE)
             }, 1f, 10)
             place(button("Saved") { library() })
-            place(button("Account") { account() }, margin = 6)
+            accountButton = button("Account") { account() }
+            place(accountButton, margin = 6)
         }, -1, -2)
         input = EditText(this).apply {
             isSingleLine = true
@@ -294,6 +286,7 @@ class VideoHubActivity : AppCompatActivity() {
             isVisible = false
         }
         root.addView(empty, LinearLayout.LayoutParams(-1, 0, 1f))
+        connection.step.observe(this, ::onConnectionStep)
         onBackPressedDispatcher.addCallback(this) { back() }
         VideoAccount.feedsChanged.observe(this) {
             // A slow channel or sync pass can outlast the signed-in feeds.
@@ -316,20 +309,16 @@ class VideoHubActivity : AppCompatActivity() {
         outState.putInt("position", (list.layoutManager as GridLayoutManager).findFirstVisibleItemPosition())
         outState.putInt("tab", tab.ordinal)
         outState.putString("channel", channel)
-        outState.putBoolean("drive", askDevices)
-        outState.putBoolean("write", askWrite)
-        outState.putBoolean("enablePlaylist", enablePlaylist)
-        outState.putBoolean("enableReporting", enableReporting)
-        outState.putBoolean("grant", waitingForGrant)
         super.onSaveInstanceState(outState)
     }
 
     override fun onStart() {
         super.onStart()
         load()
-        if (channel != null && !waitingForGrant) refreshChannel(false)
-        if (tab.shelf != null && search == null && channel == null && !waitingForGrant) refreshShelf(false)
-        if ((!refreshed || SystemClock.elapsedRealtime() - lastForegroundRefresh > 90_000) && !waitingForGrant) {
+        if (connection.busy) return
+        if (channel != null) refreshChannel(false)
+        if (tab.shelf != null && search == null && channel == null) refreshShelf(false)
+        if (!refreshed || SystemClock.elapsedRealtime() - lastForegroundRefresh > 90_000) {
             refreshed = true
             refresh(false)
         }
@@ -352,6 +341,11 @@ class VideoHubActivity : AppCompatActivity() {
     override fun onStop() {
         cancelSearch()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        connectionDialog?.dismiss()
+        super.onDestroy()
     }
 
     private fun show(t: Tab) {
@@ -384,8 +378,8 @@ class VideoHubActivity : AppCompatActivity() {
     private fun busy() {
         val checking = (channel ?: tab.shelf) in fetchingShelves && search == null
         val fetching = checking || (online && tab.shelf == null && channel == null && search == null)
-        progress.visibility = if (fetching || loading) View.VISIBLE else View.INVISIBLE
-        refresh.isEnabled = !fetching && !loading
+        progress.visibility = if (fetching || loading || connection.busy) View.VISIBLE else View.INVISIBLE
+        refresh.isEnabled = !fetching && !loading && !connection.busy
     }
 
     private fun load() {
@@ -854,6 +848,7 @@ class VideoHubActivity : AppCompatActivity() {
                 .setNegativeButton("Cancel", null).setPositiveButton("Confirm") { _, _ ->
                     run(VideoAccount.network, {
                         VideoAccount.call(ctx, op) { if (op == "youtube_history") put("on", false) }
+                        if (op == "disconnect") VideoDiagnostics.signIn = VideoDiagnostics.Status(VideoConnection.Result.DISCONNECTED)
                         VideoSyncWorker.enable(ctx, VideoAccount.enabled(VideoAccount.call(ctx, "status")))
                         if (op == "clear" || op == "disconnect") VideoThumbnails.clear()
                         if (op == "clear") VideoStore.get(ctx).clearPositions()
@@ -868,6 +863,7 @@ class VideoHubActivity : AppCompatActivity() {
             add("Import watch history…" to { importHistory() })
             if (name.isEmpty()) {
                 add("Connect YouTube" to { authorize(false) })
+                add("Google setup…" to connection::setup)
             } else {
                 if (state.optBoolean("remote_history")) {
                     val progress = state.optJSONObject("progress")
@@ -977,60 +973,101 @@ class VideoHubActivity : AppCompatActivity() {
     }
 
     private fun authorize(devices: Boolean, playlist: Boolean = false, reporting: Boolean = false) {
-        if (waitingForGrant || authorizing) return
-        askDevices = devices
-        askWrite = playlist || reporting || state.optBoolean("playlist") || state.optBoolean("reporting")
-        enablePlaylist = playlist
-        enableReporting = reporting
-        authorizing = true
-        val request = runCatching {
-            Identity.getAuthorizationClient(this).authorize(VideoAccount.request(devices, askWrite))
-        }.getOrElse {
-            authorizing = false
-            message("Google sign-in requires Google Play services")
-            return
-        }
-        request.addOnSuccessListener { result ->
-                authorizing = false
-                if (isDestroyed || isFinishing || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
-                    return@addOnSuccessListener
-                val pending = result.pendingIntent
-                if (result.hasResolution() && pending != null) {
-                    waitingForGrant = true
-                    runCatching { authorization.launch(IntentSenderRequest.Builder(pending).build()) }.onFailure {
-                        waitingForGrant = false
-                        message("Could not open Google sign-in")
-                    }
-                } else {
-                    waitingForGrant = false
-                    accept(result)
-                }
-            }.addOnFailureListener {
-                authorizing = false
-                message("Google sign-in unavailable. Check the Android OAuth client.")
-            }
+        val write = playlist || reporting || state.optBoolean("playlist") || state.optBoolean("reporting")
+        connection.start(VideoConnection.Request(devices, write, playlist, reporting))
     }
 
-    private fun accept(result: AuthorizationResult) {
-        val devices = askDevices
-        val write = askWrite
-        val playlist = enablePlaylist
-        val reporting = enableReporting
-        val ctx = applicationContext
-        run(VideoAccount.network, {
-            val token = VideoAccount.grant(result, devices, write)
-            if (reporting) VideoAccount.call(ctx, "enable_report", token)
-            else if (playlist) VideoAccount.call(ctx, "enable_playlist", token)
-            else VideoAccount.call(ctx, "connect", token) { put("devices", devices) }
-            if (devices || write) VideoSyncWorker.enable(ctx, true)
-        }) { res ->
-            res.onFailure { message(error(it, "Google authorization failed")) }
-            res.onSuccess {
-                if (playlist) message("Private playlist sync enabled")
-                if (reporting) message("Sharing future playback with YouTube")
-                show(Tab.SUBSCRIPTIONS)
-                refresh(!playlist)
-            }
+    private fun onConnectionStep(step: VideoConnection.Step) {
+        connectionDialog?.dismiss()
+        connectionDialog = null
+        val active = connection.busy
+        accountButton.isEnabled = !active
+        connect.isEnabled = !active
+        connect.text = when (step) {
+            VideoConnection.Checking -> "Checking YouTube channel…"
+            else -> if (active) "Connecting…" else "Connect YouTube"
         }
+        busy()
+        when (step) {
+            VideoConnection.Setup -> googleSetup()
+            is VideoConnection.Consent -> connection.launch {
+                authorization.launch(IntentSenderRequest.Builder(it).build())
+            }
+            is VideoConnection.Failed -> {
+                val detail = step.issue.detail + (step.code?.let { "\n\nGoogle status $it" } ?: "")
+                connectionDialog = AlertDialog.Builder(this).setTitle("YouTube authorization incomplete")
+                    .setMessage(detail)
+                    .setNegativeButton("Close") { _, _ -> connection.acknowledge() }
+                    .setNeutralButton("Google setup") { _, _ -> connection.setup() }
+                    .setPositiveButton("Retry") { _, _ -> connection.start(step.request) }
+                    .setOnCancelListener { connection.acknowledge() }
+                    .show()
+            }
+            is VideoConnection.Connected -> {
+                connection.acknowledge()
+                message(when {
+                    step.request.playlist -> "Private playlist sync enabled"
+                    step.request.reporting -> "Sharing future playback with YouTube"
+                    step.request.devices -> "YouTube connected · Device sync enabled"
+                    else -> "YouTube connected"
+                })
+                show(Tab.SUBSCRIPTIONS)
+                refresh(!step.request.playlist)
+            }
+            else -> Unit
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun googleSetup() {
+        // Use the installed certificate so Preview and local builds get their own values.
+        val fingerprint = runCatching {
+            val signature = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+                .signatures?.singleOrNull() ?: return@runCatching null
+            MessageDigest.getInstance("SHA-1").digest(signature.toByteArray()).joinToString(":") {
+                "%02X".format(it)
+            }
+        }.getOrNull()
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(10), dp(22), 0)
+        }
+        fun link(label: String, path: String) {
+            body.addView(button(label) {
+                val url = Uri.parse("https://console.cloud.google.com/$path")
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+                    .onFailure { message("Browser unavailable") }
+            }, -1, -2)
+        }
+        fun field(label: String, value: String) {
+            body.addView(row().apply {
+                place(TextView(context).apply {
+                    text = label
+                    setTextColor(videoMuted)
+                }, 1f)
+                place(button("Copy") {
+                    getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, value))
+                    if (android.os.Build.VERSION.SDK_INT < 33) message("Copied $label")
+                }.apply { contentDescription = "Copy $label" })
+            }, -1, -2)
+            body.addView(TextView(this).apply {
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.WHITE)
+                text = value
+                setTextIsSelectable(true)
+                setPadding(0, 0, 0, dp(8))
+            }, -1, -2)
+        }
+        link("1. Enable YouTube Data API v3", "apis/library/youtube.googleapis.com")
+        link("2. Configure audience and test users", "auth/audience")
+        link("3. Create an Android OAuth client", "auth/clients")
+        field("Package name", packageName)
+        if (fingerprint != null) field("Certificate SHA-1", fingerprint)
+        else message("Signing certificate unavailable")
+        connectionDialog = AlertDialog.Builder(this).setTitle("Google Cloud setup")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setPositiveButton("Done") { _, _ -> connection.acknowledge() }
+            .setOnCancelListener { connection.acknowledge() }
+            .show()
     }
 }

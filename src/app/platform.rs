@@ -157,6 +157,10 @@ pub trait Platform: Send + Sync + 'static {
     fn native_player(&self) -> Option<Arc<dyn NativePlayer>> {
         None
     }
+    /// Fixed diagnostic labels and status codes only. No accounts or media URLs.
+    fn video_diagnostics(&self) -> Option<String> {
+        None
+    }
     /// Settings were saved (Android: reschedule background jobs with new constraints).
     fn settings_changed(&self, _s: &crate::model::Settings) {}
     /// Battery/background restrictions, where the platform has them.

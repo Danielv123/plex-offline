@@ -2466,7 +2466,7 @@ pub fn diagnostics_text(app: &std::sync::Arc<crate::app::App>) -> anyhow::Result
         free.map(|b| format!("{:.1} GB", b as f64 / 1e9))
             .unwrap_or_else(|| "?".into())
     )?;
-    writeln!(o, "Signed in: {}", app.db.account_token()?.is_some())?;
+    writeln!(o, "Plex signed in: {}", app.db.account_token()?.is_some())?;
     let mut sv = serde_json::to_value(&s)?;
     for k in [
         "opensubtitles_api_key",
@@ -2543,11 +2543,27 @@ pub fn diagnostics_text(app: &std::sync::Arc<crate::app::App>) -> anyhow::Result
             redact(err.as_deref().unwrap_or(""))
         )?;
     }
-    writeln!(
-        o,
-        "\nPlayer: {}",
-        serde_json::to_string(&app.player.libmpv_status(app))?
-    )?;
+    if let Some(player) = app.platform.native_player() {
+        let error = player.available().err().map(|e| redact(&e.to_string()));
+        let status = json!({"backend": player.name(), "available": error.is_none(), "error": error});
+        writeln!(o, "\nPlayer: {status}")?;
+    } else {
+        writeln!(
+            o,
+            "\nPlayer: {}",
+            serde_json::to_string(&app.player.libmpv_status(app))?
+        )?;
+    }
+    if let Some(report) = app.platform.video_diagnostics() {
+        #[cfg(feature = "youtube")]
+        {
+            let connected = crate::youtube::feed::account(&app.db)
+                .map(|a| a.is_some().to_string())
+                .unwrap_or_else(|_| "unknown".into());
+            writeln!(o, "YouTube connected: {connected}")?;
+        }
+        writeln!(o, "{report}")?;
+    }
     writeln!(o, "\nRecent warnings/errors:")?;
     for l in recent_log_problems(&app.paths.log_dir(), 40) {
         writeln!(o, "  {l}")?;

@@ -20,6 +20,19 @@ internal object VideoDownload {
 
     @Synchronized
     fun initialize(ctx: Context, merging: Boolean = true) {
+        try {
+            prepare(ctx, merging)
+        } catch (_: LinkageError) {
+            // Includes failure to initialize the ZIP reader in an optimized build.
+            throw RuntimeUnavailable()
+        } catch (_: Exception) {
+            throw RuntimeUnavailable()
+        }
+    }
+
+    class RuntimeUnavailable : Exception()
+
+    private fun prepare(ctx: Context, merging: Boolean) {
         // The wrapper caches the raw resource permanently. Invalidate only its
         // own copy after an APK update with a newer, build-verified release.
         val prefs = ctx.getSharedPreferences("video-runtime", Context.MODE_PRIVATE)
@@ -87,18 +100,31 @@ internal object VideoDownload {
         return Transfer(percent, part, speed, eta)
     }
 
-    /** Map errors to fixed messages. Extractor output can contain private media URLs. */
-    fun failure(error: Exception): String {
+    enum class Failure(val message: String) {
+        STORAGE("Low storage"),
+        SIGN_IN("Requires YouTube sign-in"),
+        QUALITY("Quality unavailable"),
+        NETWORK("Connection interrupted"),
+        RUNTIME("Could not start the video tools"),
+        UNAVAILABLE("Video unavailable or transfer failed")
+    }
+
+    /** Extractor output can contain private media URLs. Only report a fixed category. */
+    fun classify(error: Throwable): Failure {
         val reason = (error as? YoutubeDLException)?.message.orEmpty().lowercase()
         return when {
-            "no space left" in reason -> "Low storage"
-            "sign in" in reason || "private video" in reason || "members-only" in reason -> "Requires YouTube sign-in"
-            "requested format is not available" in reason -> "Quality unavailable"
+            error is RuntimeUnavailable || error is LinkageError -> Failure.RUNTIME
+            "no space left" in reason -> Failure.STORAGE
+            "sign in" in reason || "private video" in reason || "members-only" in reason -> Failure.SIGN_IN
+            "requested format is not available" in reason -> Failure.QUALITY
             "timed out" in reason || "network is unreachable" in reason ||
-                "connection reset" in reason || "name resolution" in reason -> "Connection interrupted"
-            else -> "Video unavailable or transfer failed"
+                "connection reset" in reason || "name resolution" in reason ||
+                "unable to resolve host" in reason || "failed to resolve" in reason -> Failure.NETWORK
+            else -> Failure.UNAVAILABLE
         }
     }
+
+    fun failure(error: Exception) = classify(error).message
 
     class LowStorage : Exception()
 

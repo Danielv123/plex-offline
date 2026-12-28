@@ -1,10 +1,14 @@
 package app.plexoffline
 
+import android.app.Activity
+import android.app.Application
 import android.os.Bundle
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import androidx.activity.result.ActivityResult
+import androidx.lifecycle.SavedStateHandle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
@@ -20,6 +24,29 @@ class VideoHubTest {
     private val app = instrumentation.targetContext
     private val id = UUID.randomUUID().toString().take(11)
     private val channel = "UC1111111111111111111111"
+
+    @Test fun interruptedConsentReturnsToAnActionableStateAfterRecreation() {
+        val options = VideoConnection.Request(devices = false, write = true, playlist = false, reporting = true)
+        instrumentation.runOnMainSync {
+            val saved = SavedStateHandle(mapOf("picker" to options))
+            val model = VideoConnection(app.applicationContext as Application, saved)
+            assertTrue(model.busy)
+            model.setup()
+            assertSame(VideoConnection.Waiting, model.step.value)
+            model.returned(ActivityResult(Activity.RESULT_CANCELED, null))
+            val failure = model.step.value as VideoConnection.Failed
+            assertEquals(options, failure.request)
+            assertEquals(VideoConnection.Issue.INCOMPLETE, failure.issue)
+            assertFalse(model.busy)
+            assertFalse(saved.contains("picker"))
+            assertTrue(NativeBridge.videoDiagnostics().contains("YouTube sign-in: INCOMPLETE"))
+            model.setup()
+            assertSame(VideoConnection.Setup, model.step.value)
+            model.acknowledge()
+            model.returned(ActivityResult(Activity.RESULT_OK, Intent()))
+            assertEquals(VideoConnection.Idle, model.step.value)
+        }
+    }
 
     @Test fun authorizationSeparatesSubscriptionPlaylistAndDriveAccess() {
         val base = "https://www.googleapis.com/auth/"

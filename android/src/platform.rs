@@ -94,6 +94,9 @@ impl Platform for AndroidPlatform {
     fn native_player(&self) -> Option<Arc<dyn NativePlayer>> {
         Some(Arc::new(AndroidPlayer))
     }
+    fn video_diagnostics(&self) -> Option<String> {
+        bridge::video_diagnostics()
+    }
     fn settings_changed(&self, s: &plex_offline_core::model::Settings) {
         bridge::background_config_changed(&bridge::background_config_json(s));
     }

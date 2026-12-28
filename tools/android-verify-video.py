@@ -4,12 +4,26 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import struct
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / "android/gen/android/app/build/generated/videoRuntime/res/raw/ytdlp"
 PAGE = 16 * 1024
+
+# Commons Compress 1.12 ExtraFieldUtils registers each of these reflectively
+# when youtubedl-android unpacks Python and FFmpeg on a clean installation.
+ZIP_PACKAGE = "org.apache.commons.compress.archivers.zip"
+ZIP_FIELDS = {
+    "AsiExtraField", "X5455_ExtendedTimestamp", "X7875_NewUnix", "JarMarker",
+    "UnicodePathExtraField", "UnicodeCommentExtraField", "Zip64ExtendedInformationExtraField",
+    "X000A_NTFS", "X0014_X509Certificates", "X0015_CertificateIdForFile",
+    "X0016_CertificateIdForCentralDirectory", "X0017_StrongEncryptionHeader",
+    "X0019_EncryptionRecipientCertificateList",
+}
 
 
 def require(ok, reason):
@@ -35,7 +49,30 @@ def check_elf(name, data):
     return 1
 
 
-def verify(apk, runtime):
+def check_zip_fields(apk, code, dexdump):
+    missing = ZIP_FIELDS.copy()
+    for dex in code:
+        prefix = b"Lorg/apache/commons/compress/archivers/zip/"
+        if prefix not in dex:
+            continue
+        if not dexdump:
+            missing -= {name for name in ZIP_FIELDS if prefix + name.encode() + b";" in dex}
+            continue
+        # Windows dexdump cannot map compressed DEX entries inside the APK.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "classes.dex"
+            path.write_bytes(dex)
+            xml = subprocess.check_output([dexdump, "-e", "-l", "xml", str(path)])
+        for cls in ET.fromstring(xml).findall(f"./package[@name='{ZIP_PACKAGE}']/class"):
+            if cls.get("visibility") == "public" and any(
+                ctor.get("visibility") == "public" and ctor.find("parameter") is None
+                for ctor in cls.findall("constructor")
+            ):
+                missing.discard(cls.get("name"))
+    require(not missing, f"{apk} missing ZIP runtime classes or public no-arg constructors: {sorted(missing)}")
+
+
+def verify(apk, runtime, dexdump=None):
     with ZipFile(apk) as z:
         # Release builds shorten resource paths. Compare content with the
         # checksum-verified Gradle output, independent of the resource name.
@@ -43,13 +80,14 @@ def verify(apk, runtime):
                     and z.read(f) == runtime for f in z.infolist()),
                 f"{apk} is missing the pinned yt-dlp resource")
         code = [z.read(n) for n in z.namelist() if n.startswith("classes") and n.endswith(".dex")]
+        check_zip_fields(apk, code, dexdump)
         for marker in (b"installApk", b"regularVersion", b"Unexpected app or signing certificate"):
             require(any(marker in dex for dex in code), f"{apk} is missing installer code {marker!r}")
         for marker in (b"Lapp/plexoffline/VideoWorker;", b"po-progress:", b"--ffmpeg-location",
                        b"Lapp/plexoffline/VideoHubActivity;", b"Lapp/plexoffline/VideoPlaybackActivity;",
                        b"Lapp/plexoffline/VideoEntryActivity;", b"begin_interval", b"refresh_shelf",
                        b"sync_youtube", b"enable_report", b"youtube_history", b"onVideoFeedsChanged",
-                       b"Lapp/plexoffline/VideoSyncWorker;", b"nativeVideoHistory", b"nativeVideoThumbnail",
+                       b"Lapp/plexoffline/VideoSyncWorker;", b"nativeVideoHistory", b"nativeVideoThumbnail", b"videoDiagnostics",
                        b"youtube.readonly", b"drive.appdata"):
             require(any(marker in dex for dex in code), f"{apk} is missing video code {marker!r}")
         libs = {n for n in z.namelist() if n.startswith("lib/") and n.endswith(".so")}
@@ -69,7 +107,7 @@ def verify(apk, runtime):
                     require(marker in data, f"{name} is missing updater code {marker!r}")
                 for marker in (b"Java_app_plexoffline_NativeBridge_nativeVideo\0",
                                b"Java_app_plexoffline_NativeBridge_nativeVideoHistory\0",
-                               b"Java_app_plexoffline_NativeBridge_nativeVideoThumbnail\0",
+                               b"Java_app_plexoffline_NativeBridge_nativeVideoThumbnail\0", b"videoDiagnostics",
                                b"yt_catalog", b"yt_watch_clock", b"www.youtube.com/iframe_api", b"onVideoFeedsChanged",
                                b"youtubei.googleapis.com/youtubei/v1", b"yt_inner_cards", b"yt_inner_progress",
                                b"FEwhat_to_watch", b"FEsubscriptions", b"FEhistory", b"videostatsWatchtimeUrl"):
@@ -89,7 +127,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", nargs="+", type=Path)
     parser.add_argument("--runtime", type=Path, default=RUNTIME)
+    parser.add_argument("--dexdump", type=Path, help="Android SDK dexdump for constructor checks")
     args = parser.parse_args()
     verified = args.runtime.read_bytes()
     for path in args.apk:
-        verify(path, verified)
+        verify(path, verified, args.dexdump)

@@ -56,6 +56,14 @@ internal object PublicVideo {
     // Sensitive signed URL, in memory only. No data class toString or logging.
     class Track(val url: String, val agent: String)
     class Stream(val title: String, val video: Track, val audio: Track?, val direct: Boolean = false)
+    enum class Lookup { OPENING, INNERTUBE, YT_DLP, TIMEOUT }
+
+    fun streamError(issue: VideoDownload.Failure) = when (issue) {
+        VideoDownload.Failure.QUALITY -> "No compatible public MP4 found"
+        VideoDownload.Failure.SIGN_IN -> "YouTube requires sign-in for this video"
+        VideoDownload.Failure.UNAVAILABLE -> "Could not open the public stream"
+        else -> issue.message
+    }
 
     fun validCdn(raw: String): Boolean {
         val uri = raw.toHttpUrlOrNull() ?: return false

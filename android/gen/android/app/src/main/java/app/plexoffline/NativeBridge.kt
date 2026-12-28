@@ -179,6 +179,9 @@ object NativeBridge {
     @JvmStatic
     fun regularVersion(): String? = appContext?.let { AppUpdate.installed(it)?.versionName }
 
+    @JvmStatic
+    fun videoDiagnostics(): String = VideoDiagnostics.report()
+
     /**
      * Open the system installer for a downloaded app update (an APK in cache/updates/, shared
      * through the FileProvider). Android checks the signature and asks the user; if installs

@@ -63,6 +63,9 @@ mod host {
     pub fn regular_version() -> Option<String> {
         None
     }
+    pub fn video_diagnostics() -> Option<String> {
+        None
+    }
     pub fn install_apk(_path: &std::path::Path, _separate: bool) -> anyhow::Result<()> {
         anyhow::bail!("not available on this host")
     }
@@ -411,6 +414,13 @@ mod android {
     pub fn regular_version() -> Option<String> {
         with_bridge(|env, cls| {
             let o = env.call_static_method(cls, "regularVersion", "()Ljava/lang/String;", &[])?.l()?;
+            get_string(env, o)
+        }).ok().flatten()
+    }
+
+    pub fn video_diagnostics() -> Option<String> {
+        with_bridge(|env, cls| {
+            let o = env.call_static_method(cls, "videoDiagnostics", "()Ljava/lang/String;", &[])?.l()?;
             get_string(env, o)
         }).ok().flatten()
     }
