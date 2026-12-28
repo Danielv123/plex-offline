@@ -1,0 +1,305 @@
+export struct ListEntry {
+    title: string,
+    note: string,
+    progress: float,
+    video: bool,
+    thumb: image,
+}
+
+component Line inherits Text {
+    color: #f8fafc;
+    font-size: 30px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Brand inherits Rectangle {
+    background: transparent;
+    Rectangle {
+        x: 0px; y: 10px; width: 43px; height: 43px;
+        background: #ffb234; border-radius: 10px;
+        Path {
+            x: 11px; y: 7px; width: 21px; height: 23px;
+            commands: "M7 0 H14 V14 H21 L10.5 23 L0 14 H7 Z";
+            fill: #171a20;
+        }
+        Rectangle { x: 9px; y: 32px; width: 25px; height: 4px; border-radius: 2px; background: #171a20; }
+    }
+    Line {
+        x: 53px; width: parent.width - 53px; height: 63px;
+        font-size: 35px; font-weight: 700; text: "Plex Offline";
+    }
+}
+
+export component Home inherits Window {
+    width: 1920px;
+    height: 1080px;
+    background: transparent;
+    default-font-size: 30px;
+    forward-focus: remote;
+    in property <int> tab;
+    in property <int> selected-tab;
+    in property <bool> sidebar;
+    in property <[ListEntry]> entries;
+    in property <int> selected;
+    in property <string> heading;
+    in property <string> count;
+    in property <string> status;
+    in property <string> disk;
+    in property <int> ready-count;
+    in property <int> pending-count;
+    in property <bool> preview;
+    in property <bool> video-grid;
+    in property <bool> show-shortcuts;
+    in property <bool> youtube-preview;
+    in property <string> message;
+    in property <string> feature-title;
+    in property <string> feature-meta;
+    in property <string> description;
+    in property <image> artwork;
+    in property <bool> show-art;
+    in property <bool> pairing;
+    in property <bool> release-qr;
+    in property <string> verification-code;
+    in property <string> verification-url;
+    in property <string> search-heading: "Search Plex";
+    in property <bool> embedded;
+    in property <bool> busy;
+    in property <bool> playing;
+    in property <bool> overlay;
+    in property <string> movie-title;
+    in property <string> playback-state;
+    in property <float> timeline;
+    in property <string> caption;
+    in-out property <bool> editing;
+    callback button(string);
+    callback activate(int, bool);
+    callback search(string);
+    public function enter-search() {
+        entry.text = "";
+        root.editing = true;
+        entry.focus();
+    }
+    function leave-search() {
+        root.editing = false;
+        remote.focus();
+    }
+
+    if !root.playing && !root.embedded: Rectangle {
+        width: 100%; height: 100%;
+        background: @linear-gradient(126deg, #181e28 0%, #0c1017 62%, #171a20 100%);
+        Rectangle {
+            x: 0px; width: 355px; height: 100%; background: #0e1219;
+            Brand { x: 55px; y: 68px; width: 290px; height: 63px; }
+            for label[index] in ["Home", "Browse", "Downloads", "YouTube", "Settings"]: Rectangle {
+                x: 35px; y: 212px + 97px * index; width: 285px; height: 81px;
+                property <bool> hot: root.sidebar && root.selected-tab == index;
+                border-radius: 16px;
+                background: hot ? #ffb234 : root.tab == index ? #262e39 : transparent;
+                if root.tab == index && !hot: Rectangle {
+                    x: 0px; y: 21px; height: 39px; width: 5px;
+                    border-radius: 3px; background: #ffb234;
+                }
+                Line {
+                    x: 27px; width: parent.width - 35px; height: 100%;
+                    font-weight: 600; text: label;
+                    color: parent.hot ? #161c24 : root.tab == index ? #ffffff : #b5c1ce;
+                }
+                TouchArea { clicked => { root.activate(index, true); } }
+            }
+            Line { x: 57px; y: 871px; width: 260px; height: 48px; text: "USB"; color: #8796ac; font-size: 23px; font-weight: 600; }
+            Line { x: 57px; y: 919px; width: 275px; height: 43px; text: root.disk; font-size: 27px; }
+        }
+        Line { x: 416px; y: 63px; width: 904px; height: 78px; text: root.heading; font-size: 51px; font-weight: 700; }
+        Line { x: 1318px; y: 74px; width: 520px; height: 56px; text: root.status; horizontal-alignment: right; color: #bbcadc; font-size: 26px; }
+        Rectangle { x: 418px; y: 167px; width: 1420px; height: 1px; background: #38404c; }
+
+        if root.video-grid: Rectangle {
+            width: 100%; height: 100%; background: transparent;
+            for item[index] in root.entries: Rectangle {
+                property <bool> focused: !root.sidebar && root.selected == index;
+                x: 417px + mod(index, 3) * 482px;
+                y: 196px + floor(index / 3) * 383px;
+                width: 456px; height: 359px;
+                background: focused ? #ffb234 : #1f2733;
+                border-radius: 16px;
+                Rectangle {
+                    x: 5px; y: 5px; width: 446px; height: 238px; border-radius: 12px; clip: true;
+                    background: @linear-gradient(139deg, #354154, #202937);
+                    if item.video && item.thumb.width == 0: Path {
+                        x: 204px; y: 88px; width: 48px; height: 60px;
+                        commands: "M0 0 L48 30 L0 60 Z"; fill: #92a4bd;
+                    }
+                    if !item.video: Path {
+                        x: 185px; y: 85px; width: 74px; height: 68px;
+                        commands: "M0 28 H51 L31 8 L39 0 L74 34 L39 68 L31 60 L51 40 H0 Z"; fill: #dce6f1;
+                    }
+                    if item.thumb.width > 0: Image {
+                        width: 100%; height: 100%; source: item.thumb; image-fit: cover;
+                    }
+                    if item.progress > 0: Rectangle {
+                        x: 0px; y: parent.height - 7px; width: 100%; height: 7px;
+                        background: #141b25be;
+                        Rectangle { width: parent.width * item.progress; height: 100%; background: #ff4b5c; }
+                    }
+                }
+                Text {
+                    x: 17px; y: 249px; width: 422px; height: 68px; wrap: word-wrap;
+                    overflow: elide; font-size: 27px; font-weight: 600;
+                    color: parent.focused ? #121820 : #f7f9fd; text: item.title;
+                }
+                Line {
+                    x: 17px; y: 318px; width: 422px; height: 32px;
+                    font-size: 21px; color: parent.focused ? #49350b : #b2c1d4; text: item.note;
+                }
+                TouchArea { clicked => { root.activate(index, false); } }
+            }
+            Line {
+                x: 419px; y: 964px; width: 950px; height: 56px; font-size: 24px;
+                color: #b4c4d6; text: root.busy ? "Loading…" : root.count + (root.description == "" ? "" : "     ·     " + root.description);
+            }
+            Line {
+                x: 1396px; y: 964px; height: 56px; width: 437px; horizontal-alignment: right;
+                font-size: 24px; color: #d0dbe7; text: root.show-shortcuts ? "Play   ·   OK for details" : "";
+            }
+        }
+        if !root.video-grid: Rectangle {
+            width: 100%; height: 100%; background: transparent;
+            for item[index] in root.entries: Rectangle {
+                property <bool> focus-row: !root.sidebar && root.selected == index;
+                x: 415px; y: 209px + 122px * index;
+                width: 765px; height: 109px;
+                border-radius: 17px;
+                background: focus-row ? #ffb234 : root.selected == index ? #2b3442 : #202733;
+                Line {
+                    x: 29px; y: item.note == "" ? 24px : 11px;
+                    width: parent.width - 59px; height: 56px;
+                    text: item.title; font-weight: 600; font-size: 32px;
+                    color: parent.focus-row ? #10141a : #f7fafc;
+                }
+                Line {
+                    x: 29px; y: 61px; width: parent.width - 61px; height: 35px;
+                    text: item.note; font-size: 24px; color: parent.focus-row ? #4e3506 : #a6b6ca;
+                }
+                if item.progress > 0: Rectangle {
+                    x: 24px; y: 102px; width: parent.width - 48px; height: 4px; background: #080c1738;
+                    Rectangle { x: 0px; width: parent.width * item.progress; height: parent.height; background: !root.sidebar && root.selected == index ? #543700 : #ffb234; }
+                }
+                TouchArea { clicked => { root.activate(index, false); } }
+            }
+            if root.entries.length == 0: Line {
+                x: 418px; y: 233px; width: 750px; height: 58px;
+                color: #afbdcf; text: root.busy ? "Loading…" : "No items";
+            }
+            Line { x: 419px; y: 949px; width: 380px; height: 50px; text: root.busy ? "Loading…" : root.count; color: #92a4bc; font-size: 24px; }
+
+            if root.show-art: Image {
+                x: 1240px; y: 210px; width: 595px; height: 459px;
+                source: root.artwork; image-fit: contain;
+                image-rendering: root.pairing || root.release-qr ? pixelated : smooth;
+            }
+            if root.youtube-preview && !root.show-art: Rectangle {
+                x: 1240px; y: 210px; width: 595px; height: 387px; border-radius: 28px;
+                background: @linear-gradient(145deg, #482634 0%, #301f2a 56%, #1f1b25 100%);
+                Rectangle {
+                    x: 170px; y: 104px; width: 255px; height: 179px; border-radius: 45px;
+                    background: #ff0033;
+                    Path { x: 104px; y: 48px; width: 73px; height: 83px;
+                        commands: "M0 0 L73 41.5 L0 83 Z"; fill: white; }
+                }
+            }
+            if !root.show-art && root.preview && !root.youtube-preview: Rectangle {
+                x: 1240px; y: 210px; width: 595px; height: 387px; border-radius: 28px;
+                background: @linear-gradient(145deg, #38404e 0%, #242b36 50%, #1a2029 100%);
+                Path { x: 237px; y: 99px; width: 122px; height: 146px;
+                    commands: "M40 0 H82 V88 H122 L61 146 L0 88 H40 Z"; fill: #ffb234; }
+                Rectangle { x: 222px; y: 264px; width: 152px; height: 18px; border-radius: 8px; background: #ffb234; }
+            }
+            if !root.preview: Rectangle {
+                x: 1240px; y: 210px; width: 595px; height: 460px; border-radius: 22px;
+                background: @linear-gradient(142deg, #283343 0%, #1f2734 60%, #171f2b 100%);
+                Line { x: 40px; y: 31px; width: 515px; height: 62px; text: "On this TV"; font-weight: 600; font-size: 36px; }
+                Rectangle {
+                    x: 40px; y: 133px; width: 515px; height: 110px; background: transparent;
+                    Line { x: 0px; width: 310px; height: 100%; text: "Ready offline"; color: #c2cedd; }
+                    Line { x: 285px; width: 230px; height: 100%; text: root.ready-count; horizontal-alignment: right;
+                        font-size: 66px; font-weight: 600; color: #ffb234; }
+                }
+                Rectangle { x: 40px; y: 265px; width: 515px; height: 1px; background: #3f4d60; }
+                Rectangle {
+                    x: 40px; y: 292px; width: 515px; height: 110px; background: transparent;
+                    Line { x: 0px; width: 310px; height: 100%; text: "In queue"; color: #c2cedd; }
+                    Line { x: 285px; width: 230px; height: 100%; text: root.pending-count; horizontal-alignment: right;
+                        font-size: 66px; font-weight: 600; }
+                }
+            }
+            if root.preview: Text {
+                x: 1240px; y: root.show-art ? 696px : 633px; width: 595px; height: 100px;
+                text: root.verification-code != "" ? root.verification-code : root.feature-title; wrap: word-wrap; overflow: elide;
+                vertical-alignment: top; color: #ffffff; font-size: 37px; font-weight: 700;
+            }
+            if root.preview: Line {
+                x: 1240px; y: root.show-art ? 804px : 741px; width: 595px; height: 40px;
+                text: root.verification-url != "" ? root.verification-url : root.feature-meta; color: #ffb234; font-weight: 600; font-size: 25px;
+            }
+            Text {
+                x: 1240px; y: !root.preview ? 712px : root.show-art ? 864px : 801px; width: 595px; height: root.show-art ? 146px : 209px;
+                text: root.verification-code != "" ? "Scan with your phone and enter this code." : root.description; color: #b5c1d1; wrap: word-wrap; overflow: elide;
+                vertical-alignment: top; font-size: 26px;
+            }
+        }
+        if root.message != "": Rectangle {
+            x: 411px; y: 938px; width: 776px; height: 84px; border-radius: 17px;
+            background: #354257;
+            Text {
+                x: 20px; width: parent.width - 40px; height: 100%; vertical-alignment: center;
+                color: white; font-size: 25px; text: root.message; wrap: word-wrap; overflow: elide;
+            }
+        }
+    }
+    if root.playing && root.overlay: Rectangle {
+        x: 0px; y: 808px; height: 272px; width: 100%;
+        background: @linear-gradient(180deg, transparent, #000000dc);
+        Line { x: 85px; y: 92px; width: 1110px; height: 60px; font-size: 38px; font-weight: 600; text: root.movie-title; }
+        Line { x: 1197px; y: 92px; width: 634px; height: 60px; horizontal-alignment: right; text: root.playback-state; }
+        Rectangle {
+            x: 85px; y: 176px; width: 1746px; height: 9px; background: #ffffff50;
+            Rectangle { x: 0px; width: parent.width * root.timeline; height: 100%; background: #ffb234; }
+        }
+    }
+    if root.playing && root.caption != "": Rectangle {
+        x: (parent.width - self.width) / 2; width: min(1660px, sub.preferred-width + 46px);
+        height: sub.preferred-height + 18px; y: (root.overlay ? 886px : 994px) - self.height;
+        background: #000000bf; border-radius: 8px;
+        sub := Text {
+            x: 23px; width: parent.width - 46px; height: 100%; text: root.caption;
+            font-size: 47px; wrap: word-wrap; color: white; horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    remote := FocusScope {
+        key-pressed(event) => {
+            if root.editing {
+                if event.text == Key.Escape { root.leave-search(); return accept; }
+                return reject;
+            }
+            if !event.repeat || event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.RightArrow || event.text == Key.LeftArrow {
+                root.button(event.text);
+            }
+            return accept;
+        }
+        Rectangle {
+            visible: root.editing;
+            width: 100%; height: 100%; background: #000000c9;
+            Line { x: 413px; y: 146px; width: 1100px; height: 75px; font-weight: 600; font-size: 44px; text: root.search-heading; }
+            Rectangle {
+                x: 413px; y: 246px; width: 1100px; height: 99px; background: #242b36;
+                border-color: #ffb234; border-width: 3px; border-radius: 16px;
+                entry := TextInput {
+                    x: 27px; width: parent.width - 54px; height: 100%; vertical-alignment: center;
+                    single-line: true; color: #ffffff; font-size: 38px;
+                    accepted => { root.leave-search(); root.search(self.text); }
+                }
+            }
+        }
+    }
+}

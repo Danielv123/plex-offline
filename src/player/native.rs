@@ -9,6 +9,7 @@
 //! [`Reporter`] (progress every 10 s and on pause, stop position, watched at the real end,
 //! autoplay of the next episode), so watch-state sync behaves the same on every platform.
 use super::logic::{self, Source, SubSpec};
+pub use super::logic::{clock, lang_rank};
 use super::session::{PlayRequest, Reporter};
 use super::PlayerStatus;
 use anyhow::Result;

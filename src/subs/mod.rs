@@ -387,6 +387,7 @@ impl SubtitleService {
     /// so the player has them from the start. They are stored next to `video`, the file's
     /// final path (reserved, not written yet).
     pub async fn prefetch_for_play(&self, app: &Arc<App>, r: &ItemRef, video: PathBuf) -> Result<()> {
+        anyhow::ensure!(app.platform.media_available(), "Reconnect the media drive");
         if let Some(dir) = video.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
@@ -997,6 +998,7 @@ impl SubtitleService {
         bytes: &[u8],
         spec: SaveSpec<'_>,
     ) -> Result<Subtitle> {
+        anyhow::ensure!(app.platform.media_available(), "Reconnect the media drive");
         let video = video_path(item).ok_or_else(|| anyhow!("item is not downloaded"))?;
         let r = item.item_ref();
         let existing = app.db.subtitles(&r)?;
@@ -1652,11 +1654,13 @@ async fn worker(app: Arc<App>) {
         }
         // Undo any server-side subtitle selection left over (also from before a restart).
         app.subs.process_cleanups(&app).await;
-        if let Err(e) = app.subs.scan_all(&app).await {
-            tracing::warn!("subtitle scan: {e:#}");
-        }
-        if let Err(e) = app.subs.process_wants(&app).await {
-            tracing::warn!("subtitle worker: {e:#}");
+        if app.platform.media_available() {
+            if let Err(e) = app.subs.scan_all(&app).await {
+                tracing::warn!("subtitle scan: {e:#}");
+            }
+            if let Err(e) = app.subs.process_wants(&app).await {
+                tracing::warn!("subtitle worker: {e:#}");
+            }
         }
         // Wait for a reason to run again.
         loop {

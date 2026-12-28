@@ -59,7 +59,8 @@ object Background {
     /** Ordered, off the main thread: holding waits for transfers to checkpoint. */
     private val pusher = Executors.newSingleThreadExecutor { r -> Thread(r, "bg-policy") }
 
-    data class Config(val wifiOnly: Boolean, val hours: Int, val chargingOnly: Boolean)
+    data class Config(val wifiOnly: Boolean, val hours: Int, val chargingOnly: Boolean,
+                      val bandwidthKiB: Long, val reserveMiB: Long)
 
     // ------------------------------------------------------------ activity visibility
 
@@ -256,22 +257,34 @@ object Background {
             wifiOnly = p.getBoolean("wifi_only", true),
             hours = p.getInt("hours", 2).coerceIn(1, 24),
             chargingOnly = p.getBoolean("charging_only", false),
+            bandwidthKiB = p.getLong("bandwidth_kib", 0),
+            reserveMiB = p.getLong("reserve_mib", 512),
         )
     }
 
     /** JSON from the core (`bridge::background_config_json`). */
     fun storeConfig(ctx: Context, json: String) {
         if (json.isEmpty()) return
+        val old = config(ctx)
         try {
             val o = JSONObject(json)
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean("wifi_only", o.optBoolean("wifi_only", true))
+                .putLong("bandwidth_kib", o.optLong("bandwidth_limit_kbps", 0).coerceIn(0, 1_000_000))
+                .putLong("reserve_mib", o.optLong("min_free_space_mb", 512).coerceIn(0, 1_000_000))
                 .putInt("hours", o.optInt("background_sync_hours", 2))
                 .putBoolean("charging_only", o.optBoolean("background_charging_only", false))
                 .apply()
         } catch (e: Exception) {
             Log.w(TAG, "bad background config $json: $e")
             return
+        }
+        val updated = config(ctx)
+        if (old.wifiOnly != updated.wifiOnly || old.bandwidthKiB != updated.bandwidthKiB ||
+            old.reserveMiB != updated.reserveMiB) {
+            VideoStore.io.execute {
+                if (VideoStore.get(ctx).next() != null) VideoWorker.plan(ctx, replace = true)
+            }
         }
         schedulePeriodic(ctx)
         // A pending window keeps its old constraints: replace it.

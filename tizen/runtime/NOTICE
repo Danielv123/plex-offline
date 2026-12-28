@@ -1,0 +1,21 @@
+Plex Offline TV video runtime
+
+TizenForge Python 3.14.11 from the tools package in TizenForge SSH v0.2.0.
+https://github.com/TizenForge/sshd/tree/v0.2.0
+The Python launcher and standard library are included without pip or the SSH service.
+See python/ for the interpreter, launcher and bundled library notices.
+
+QuickJS 2026-06-04 (MIT)
+https://bellard.org/quickjs/quickjs-2026-06-04.tar.xz
+
+FFmpeg 8.1.4 (LGPL 2.1 or later), built without modifications, local MP4 remux only.
+https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz
+
+yt-dlp 2026.12.12 (Unlicense), including yt-dlp-ejs.
+https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12
+https://github.com/yt-dlp/ejs
+
+TLS trust store from the Mozilla CA list in nixpkgs cacert.
+https://curl.se/docs/caextract.html
+
+See tizen/runtime/default.nix in the Plex Offline source tree for build options and hashes.

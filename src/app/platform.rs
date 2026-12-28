@@ -107,6 +107,23 @@ pub trait Platform: Send + Sync + 'static {
     /// "windows", "android", "headless".
     fn kind(&self) -> &'static str;
     fn features(&self) -> Features;
+    /// An update may require a separate installation or an external installer.
+    fn update_target(&self) -> super::update::Target {
+        super::update::Target::Unsupported
+    }
+    /// The release app has a separate library and version alongside Android Preview.
+    fn regular_version(&self) -> Option<String> {
+        None
+    }
+    /// Recheck the paired removable drive before writing or publishing a TV kit.
+    fn update_drive(&self, _db: &crate::db::Db) -> Result<std::path::PathBuf> {
+        anyhow::bail!("No update drive on this platform")
+    }
+    /// Some shells require a particular removable volume. A different disk can
+    /// reuse its mount point, so directory existence alone is insufficient.
+    fn media_available(&self) -> bool {
+        true
+    }
     /// Show a notification. Returns false if it could not be shown.
     fn notify(&self, n: &Notification) -> bool;
     /// Called by the activity monitor when the download activity changes (at most every ~2 s)
@@ -122,6 +139,10 @@ pub trait Platform: Send + Sync + 'static {
     }
     /// Open an http(s) URL in the user's browser.
     fn open_url(&self, url: &str) -> Result<()>;
+    /// Open the native video library. This accepts no URL or intent from the UI.
+    fn open_video_library(&self) -> Result<()> {
+        anyhow::bail!("Video downloads are available on Android")
+    }
     /// Open a folder/file with the OS (Explorer, default player). Blocking.
     fn open_path(&self, path: &Path) -> Result<()>;
     /// Native folder picker; None when cancelled. Blocking.
@@ -171,6 +192,9 @@ pub struct DesktopPlatform;
 
 #[cfg(windows)]
 impl Platform for DesktopPlatform {
+    fn update_target(&self) -> super::update::Target {
+        super::update::Target::Windows
+    }
     fn kind(&self) -> &'static str {
         "windows"
     }

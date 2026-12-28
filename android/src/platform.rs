@@ -34,6 +34,20 @@ pub fn open_external(url: &str) {
 }
 
 impl Platform for AndroidPlatform {
+    fn update_target(&self) -> plex_offline_core::app::update::Target {
+        use plex_offline_core::app::update::Target;
+        if !cfg!(debug_assertions) {
+            Target::Android
+        } else if option_env!("PLEX_OFFLINE_PREVIEW") == Some("1") {
+            Target::AndroidPreview
+        } else {
+            // Regular debug builds share the app ID but use a different signing key.
+            Target::Unsupported
+        }
+    }
+    fn regular_version(&self) -> Option<String> {
+        bridge::regular_version()
+    }
     fn kind(&self) -> &'static str {
         "android"
     }
@@ -52,7 +66,7 @@ impl Platform for AndroidPlatform {
             open_url_via_api: true,
             background_jobs: true,
             battery_settings: true,
-            self_update: true,
+            self_update: self.update_target() == plex_offline_core::app::update::Target::Android,
         }
     }
     fn notify(&self, n: &Notification) -> bool {
@@ -67,6 +81,9 @@ impl Platform for AndroidPlatform {
     fn open_url(&self, url: &str) -> Result<()> {
         open_external(url);
         Ok(())
+    }
+    fn open_video_library(&self) -> Result<()> {
+        bridge::open_video_library()
     }
     fn open_path(&self, path: &Path) -> Result<()> {
         anyhow::bail!(
@@ -87,7 +104,10 @@ impl Platform for AndroidPlatform {
         bridge::open_battery_settings()
     }
     fn install_package(&self, path: &Path) -> Result<()> {
-        bridge::install_apk(path)
+        bridge::install_apk(
+            path,
+            self.update_target() == plex_offline_core::app::update::Target::AndroidPreview,
+        )
     }
 }
 

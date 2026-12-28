@@ -66,6 +66,28 @@ fn json_req(method: &str, uri: &str, v: serde_json::Value) -> HttpRequest<Body> 
 }
 
 #[tokio::test]
+async fn update_controls_require_session_and_explicit_compatible_release() {
+    let (c, _dir) = ctx();
+    let (code, status) = send(&c, req("GET", "/api/update").body(Body::empty()).unwrap()).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(status["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["state"], "idle");
+    assert_eq!(status["available"], false);
+    for action in ["check", "install", "install-regular", "cancel"] {
+        let url = format!("/api/update/{action}");
+        let unsigned = anon("POST", &url).header(CSRF_HEADER, CSRF_VALUE).body(Body::empty()).unwrap();
+        assert!(!send(&c, unsigned).await.0.is_success());
+        let missing_header = req("POST", &url).body(Body::empty()).unwrap();
+        assert_eq!(send(&c, missing_header).await.0, StatusCode::FORBIDDEN);
+        if action == "check" {
+            continue; // Keep this suite independent of GitHub availability.
+        }
+        let expected = if action == "cancel" {StatusCode::OK} else {StatusCode::BAD_REQUEST};
+        assert_eq!(send(&c, json_req("POST", &url, serde_json::json!({}))).await.0, expected);
+    }
+}
+
+#[tokio::test]
 async fn web_rejects_foreign_host() {
     let (c, _d) = ctx();
     let r = HttpRequest::builder()
@@ -1252,8 +1274,8 @@ async fn web_bootstrap_url_for_served_app() {
         .lock()
         .unwrap()
         .iter()
-        .find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&app)))
-        .map(|(_, a)| a.secret().to_string())
+        .find(|s| std::ptr::eq(s.app.as_ptr(), Arc::as_ptr(&app)))
+        .and_then(|s| s.ui.as_ref().map(|a| a.secret().to_string()))
         .unwrap();
     let published = std::fs::read_to_string(dir.path().join("instance-url.txt")).unwrap();
     assert_eq!(published, base);
@@ -1329,6 +1351,37 @@ async fn web_pending_pin_survives_reload_and_expires() {
     ctx.app.db.set_account_token(Some("tok")).unwrap();
     let (_, v) = send(&ctx, get()).await;
     assert!(v["pending"].is_null());
+}
+
+#[tokio::test]
+async fn media_only_server_has_no_control_surface() {
+    use crate::download::{live::Engine, Ranges};
+    let (c, dir) = ctx();
+    let app = &c.app;
+    let addr = serve_media(app.clone()).await.unwrap();
+    assert!(addr.ip().is_loopback() && addr.port() != 0);
+    assert_eq!(server_port(app), Some(addr.port()));
+    assert!(bootstrap_url(app).is_none());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in ["/", "/app.js", "/api/status", "/api/videos/open"] {
+        let url = format!("http://{addr}{path}");
+        assert_eq!(http.get(&url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(http.post(&url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+    let item = ItemRef { server_id: "s".into(), rating_key: "7".into() };
+    let path = dir.path().join("test.mkv.part");
+    std::fs::write(&path, b"01234567").unwrap();
+    let file = app.downloads.live_for_transfer(&item);
+    file.begin(Engine::Segmented, 1 << 33, &path, &Ranges::from_slice(&[(0, 8)]));
+    let url = media::media_url(app, &item, 18, "test.mkv").unwrap();
+    let head = http.head(&url).send().await.unwrap();
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "8589934592");
+    let part = http.get(&url).header(header::RANGE, "bytes=1-4").send().await.unwrap();
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.bytes().await.unwrap().as_ref(), b"1234");
+    app.downloads.tokens().revoke_session(18);
+    assert_eq!(http.head(&url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    app.shutdown.cancel();
 }
 
 #[tokio::test]
@@ -1456,7 +1509,7 @@ async fn web_play_while_downloading_asks_once_about_mobile_data() {
     SERVERS
         .lock()
         .unwrap()
-        .push((Arc::downgrade(&c.app), c.auth.clone()));
+        .push(Server { app: Arc::downgrade(&c.app), port: c.port, ui: Some(c.auth.clone()) });
     assert!(crate::player::plays_partial(&c.app, &r2));
     // The downloads list and the library offer it, with a readiness estimate.
     let (_, v) = send(&c, req("GET", "/api/downloads").body(Body::empty()).unwrap()).await;

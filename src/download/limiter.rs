@@ -3,7 +3,7 @@
 //! It also meters the combined download throughput and can temporarily "yield": cap the rate
 //! to a fraction of the throughput measured while not yielding, so interactive traffic
 //! (browsing the UI / Plex) gets headroom on a saturated link.
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;

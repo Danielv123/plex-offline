@@ -55,6 +55,9 @@ pub struct Plex {
     pub db: Db,
     pub client_id: String,
     pub http: reqwest::Client,
+    // Serialize account changes with the publication of discovery/probe results.
+    // Never hold this lock across the actual network requests.
+    account_generation: Mutex<u64>,
     conns: Mutex<HashMap<String, (ServerConn, Instant)>>,
     fails: Mutex<HashMap<String, (Instant, UnreachableError)>>,
     connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -225,6 +228,9 @@ pub fn is_network_error(e: &anyhow::Error) -> bool {
 
 /// Computer name for X-Plex-Device-Name.
 pub fn device_name() -> String {
+    if cfg!(feature = "tizen") {
+        return "Samsung TV".to_string();
+    }
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
@@ -238,12 +244,17 @@ pub(crate) fn plex_headers(
     client_id: &str,
     token: Option<&str>,
 ) -> reqwest::RequestBuilder {
+    let (platform, device) = if cfg!(feature = "tizen") {
+        ("Tizen", "TV")
+    } else {
+        ("Windows", "Windows")
+    };
     let mut rb = rb
         .header("X-Plex-Client-Identifier", client_id)
         .header("X-Plex-Product", PRODUCT)
         .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
-        .header("X-Plex-Platform", "Windows")
-        .header("X-Plex-Device", "Windows")
+        .header("X-Plex-Platform", platform)
+        .header("X-Plex-Device", device)
         .header("X-Plex-Device-Name", device_name())
         .header("Accept", "application/json");
     if let Some(t) = token.filter(|t| !t.is_empty()) {
@@ -353,6 +364,7 @@ impl Plex {
             db,
             client_id,
             http,
+            account_generation: Mutex::new(0),
             conns: Mutex::new(HashMap::new()),
             fails: Mutex::new(HashMap::new()),
             connect_locks: Mutex::new(HashMap::new()),
@@ -405,8 +417,7 @@ impl Plex {
         let v: Value = resp.json().await.context("invalid sign-in response")?;
         let token = v_str(v.get("authToken"))
             .ok_or_else(|| anyhow!("sign-in response contained no token"))?;
-        self.db.set_account_token(Some(&token))?;
-        self.reset_caches();
+        self.update_account(|db| db.set_account_token(Some(&token)))?;
         Ok(map_account(&v))
     }
 
@@ -442,6 +453,20 @@ impl Plex {
 
     /// Poll a PIN; on success stores the token and returns the account.
     pub async fn pin_check(&self, id: i64) -> Result<Option<Account>> {
+        if !self.pin_sign_in(id).await? {
+            return Ok(None);
+        }
+        Ok(Some(self.account().await?.unwrap_or(Account {
+            username: String::new(),
+            email: None,
+            thumb: None,
+            plex_pass: false,
+        })))
+    }
+
+    /// A TV only needs the approval. Do not make a second network request
+    /// between saving the token and reporting that sign-in succeeded.
+    pub async fn pin_sign_in(&self, id: i64) -> Result<bool> {
         let resp = self.tv(
             reqwest::Method::GET,
             &format!("{PLEX_TV}/api/v2/pins/{id}"),
@@ -457,17 +482,11 @@ impl Plex {
             .await?
             .json()
             .await?;
-        let Some(token) = v_str(v.get("authToken")) else {
-            return Ok(None);
+        let Some(token) = v_str(v.get("authToken")).filter(|t| !t.is_empty()) else {
+            return Ok(false);
         };
-        self.db.set_account_token(Some(&token))?;
-        self.reset_caches();
-        Ok(Some(self.account().await?.unwrap_or(Account {
-            username: String::new(),
-            email: None,
-            thumb: None,
-            plex_pass: false,
-        })))
+        self.update_account(|db| db.set_account_token(Some(&token)))?;
+        Ok(true)
     }
 
     /// The signed-in account (None if not signed in or the token was rejected).
@@ -491,14 +510,27 @@ impl Plex {
     }
 
     pub fn sign_out(&self) -> Result<()> {
-        self.reset_caches();
-        self.db.set_account_token(None)
+        self.update_account(|db| db.set_account_token(None))
     }
 
-    fn reset_caches(&self) {
+    pub fn disconnect(&self) -> Result<()> {
+        self.update_account(Db::forget_account)
+    }
+
+    fn lock_account(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.account_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update_account(&self, change: impl FnOnce(&Db) -> Result<()>) -> Result<()> {
+        let mut generation = self.lock_account();
+        change(&self.db)?;
+        *generation = generation.wrapping_add(1);
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.fails.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.clear_watchlist_cache();
+        Ok(())
     }
 
     // ----- servers -----
@@ -524,7 +556,14 @@ impl Plex {
             .await?
             .json()
             .await?;
-        let fresh = json::map_resources(&v);
+        self.save_servers(&token, json::map_resources(&v))
+    }
+
+    fn save_servers(&self, token: &str, fresh: Vec<ServerInfo>) -> Result<Vec<ServerInfo>> {
+        let _guard = self.lock_account();
+        if self.db.account_token()?.as_deref() != Some(token) {
+            bail!("Plex account changed during server discovery");
+        }
         for s in &fresh {
             // Changed token/connections: drop any cached connection so it is re-probed.
             if let Some(old) = self.db.server(&s.id)? {
@@ -570,7 +609,12 @@ impl Plex {
                 return Err(err.clone().into());
             }
         }
+        let generation = *self.lock_account();
         let res = self.connect_uncached(server_id).await;
+        let current = self.lock_account();
+        if *current != generation {
+            bail!("Plex account changed while connecting");
+        }
         match &res {
             Ok(conn) => {
                 self.fails
@@ -731,6 +775,30 @@ impl Plex {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn late_server_discovery_cannot_restore_disconnected_credentials() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        let plex = Plex::new(db.clone(), "test".into())?;
+        let resource = ServerInfo {
+            id: "old".into(),
+            name: "Old server".into(),
+            access_token: "server-token".into(),
+            owned: true,
+            connections: vec![],
+            best_uri: None,
+            last_seen: None,
+        };
+        db.set_account_token(Some("first"))?;
+        assert_eq!(plex.save_servers("first", vec![resource.clone()])?.len(), 1);
+        plex.disconnect()?;
+        assert!(db.account_token()?.is_none());
+        assert!(plex.save_servers("first", vec![resource.clone()]).is_err());
+        db.set_account_token(Some("second"))?;
+        assert!(plex.save_servers("first", vec![resource]).is_err());
+        assert!(db.servers()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn account_mapping() {

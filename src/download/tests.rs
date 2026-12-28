@@ -1348,6 +1348,42 @@ async fn download_manager_startup_reconcile() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unavailable_volume_cannot_claim_or_remove_another_disks_files() {
+    use crate::app::platform::{Features, HeadlessPlatform, Notification, Platform};
+    struct Unmounted;
+    impl Platform for Unmounted {
+        fn kind(&self) -> &'static str { "test" }
+        fn features(&self) -> Features { HeadlessPlatform.features() }
+        fn media_available(&self) -> bool { false }
+        fn notify(&self, _: &Notification) -> bool { false }
+        fn open_url(&self, _: &str) -> anyhow::Result<()> { unreachable!() }
+        fn open_path(&self, _: &Path) -> anyhow::Result<()> { unreachable!() }
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let paths = Paths::for_dir(folder.path().to_owned());
+    let app = App::with_platform(Db::open_in_memory().unwrap(), paths, Arc::new(Unmounted)).unwrap();
+    let media = folder.path().join("media");
+    std::fs::create_dir(&media).unwrap();
+    app.db.save_settings(&Settings {
+        media_dir: media.to_string_lossy().into_owned(), ..Settings::default()
+    }).unwrap();
+    let item = episode("srv", "1", "Test", 1, 1, "/library/parts/1/1/file.mkv", 5);
+    let r = item.item_ref();
+    app.db.upsert_item(&item).unwrap();
+    let id = app.db.enqueue_download(&r, 1, None).unwrap();
+    let file = naming::final_path(&media, &item);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"other").unwrap();
+    assert_eq!(reconcile(&app).unwrap(), None);
+    assert!(target_path(&app, &item).is_err());
+    assert!(app.db.item(&r).unwrap().unwrap().local_path.is_none());
+    app.db.set_item_local_path(&r, file.to_str()).unwrap();
+    assert!(app.downloads.remove(&app, id, true).await.is_err());
+    assert!(app.db.download(id).unwrap().is_some());
+    assert_eq!(std::fs::read(file).unwrap(), b"other");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn download_manager_reconcile_waits_for_offline_media() {
     let env = Env::new(1, 0).await;
     // Media folder on a drive that is not mounted (yet).
@@ -2400,7 +2436,9 @@ async fn download_manager_reports_live_received_bytes() {
 async fn download_manager_ui_activity_yields_bandwidth() {
     let env = Env::new(1, 0).await;
     let (it, _) = env.add_episode("srv", "501", "Yield", 1, 1, 24 * MIB as usize);
-    env.mock.st.chunk_delay_ms.store(5, Ordering::Relaxed);
+    // Four connections each fetch 96 chunks. Keep the mock transfer running
+    // beyond the one-second meter window even on high-resolution timers.
+    env.mock.st.chunk_delay_ms.store(20, Ordering::Relaxed);
     let s0 = env.app.db.settings().unwrap();
     env.app
         .db

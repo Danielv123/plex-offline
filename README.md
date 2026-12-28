@@ -1,10 +1,12 @@
 # Plex Offline
 
-Plex Offline keeps your Plex shows and movies downloaded on a Windows PC and plays them with a built-in player. Your watch history stays in sync with Plex in both directions.
+Plex Offline downloads your Plex shows and movies for offline playback on Windows and [Android](#android). Your watch history stays in sync with Plex in both directions.
 
-It's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothing needs installing.
+On Windows it's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothing needs installing.
 
-## What it does
+The [Samsung S95C prototype](tizen/README.md) and [Android app](#youtube-on-android) have native YouTube feeds, local recommendations, in-app playback and offline viewing. You can sync Plex Offline bookmarks across the two devices and add completed videos to a private YouTube playlist. Day-to-day use needs no computer at home. The TizenForge build still needs a physical S95C test.
+
+## Windows features
 
 - **Downloads that finish.** Every download resumes from the exact byte it reached. That holds through dropped Wi-Fi, sleep, crashes and pulling the power cord.
   - Data is flushed to disk every few seconds.
@@ -40,7 +42,7 @@ It's one portable `plex-offline.exe`, plus `libmpv-2.dll` for the player. Nothin
 
   It also shows a notification when a download finishes, and keeps the PC from sleeping while downloads run.
 
-## Getting started
+## Getting started on Windows
 
 1. Download `plex-offline-windows-x64.zip` from the [latest release](https://github.com/Danielv123/plex-offline/releases/latest), unzip it anywhere and run `plex-offline.exe`. A tray icon appears and the UI opens in your browser.
 2. Sign in, either with a PIN at plex.tv or with your username and password.
@@ -51,10 +53,12 @@ Open the UI again by clicking the tray icon. Right-click the tray icon for pause
 
 ### Updates
 
-Every push to `master` is built by GitHub Actions and published as a [release](https://github.com/Danielv123/plex-offline/releases) (version `0.1.<build number>`). **Settings → App updates** shows whether a newer build exists and installs it with *Update now*:
+Open **Settings → App updates** to check [GitHub Releases](https://github.com/Danielv123/plex-offline/releases/latest). The page checks automatically on first use and after an hour. **Check for updates** refreshes it immediately. Only a newer stable release with a matching package and checksums can be downloaded. You choose when to start or cancel the transfer. Updates share the download bandwidth limit and respect Wi-Fi only.
 
 - **Windows:** downloads the new `plex-offline.exe`, checks its SHA-256 against the release's `SHA256SUMS`, swaps it in next to the old one and restarts. The UI opens in a new browser tab. The folder must be writable; otherwise download the zip by hand. `libmpv-2.dll` is kept.
-- **Android:** downloads the APK for the phone's CPU, checks it the same way and opens the Android installer. The first time, Android asks you to allow installs from Plex Offline. Downloads and settings are kept.
+- **Android** downloads the APK for the phone's CPU and checks the file, package ID, version and release signing certificate. Confirm in Android's installer. If asked, allow installs from Plex Offline and try again. A verified APK can be reused. Your settings and downloads stay in place.
+- **Android Preview** offers **Install regular app** or **Update regular app** with a separate confirmation. The GitHub APK uses `app.plexoffline`. Preview keeps its own downloads, bookmarks and sign-in under `app.plexoffline.preview`. To update Preview in place, use a matching Preview APK signed with the original key.
+- **Samsung S95C** can [save the verified installer kit to USB](tizen/README.md#app-updates). Finish on a Linux laptop with the same TizenForge author certificate. The TV also displays a QR code for the release page.
 
 ### Security
 
@@ -85,7 +89,7 @@ If a folder named `data` (or a file named `portable.txt`) sits next to the exe, 
 
 The player's own settings can be tuned in `data\mpv\mpv.conf`.
 
-## Building from source
+## Building for Windows
 
 The build needs Rust stable and Windows.
 
@@ -104,13 +108,16 @@ See `ARCHITECTURE.md` for the design.
 
 ### CI
 
-`.github/workflows/build.yml` runs on every push to `master` (and by hand from the Actions tab):
+`.github/workflows/build.yml` runs on pushes to `master` that change more than Markdown, or by hand from the Actions tab.
 
-1. **Windows:** `cargo test`, then `tools\package.ps1`.
-2. **Android:** signed release APKs for arm64 and x86_64.
-3. **Release:** publishes everything as release `v0.1.<run number>`, with `SHA256SUMS` and the commit messages since the previous release.
+1. **Windows** runs Rust and JavaScript tests and packages the app.
+2. **Android** builds signed release APKs for arm64 and x86_64, runs unit tests and checks the signer and version.
+3. **Samsung** runs the ARM tests, builds the unsigned TPK and verifies the video runtime and offline S95C installation kit.
+4. **Release** publishes the six packages, `SHA256SUMS` and the commit messages since the previous release.
 
-`tools/ci-version.py` stamps the version (the patch number must stay below 1000 because Android's versionCode is derived from it; bump the minor version in `Cargo.toml`, `android/Cargo.toml` and `android/tauri.conf.json` before that). Android signing uses the repository secrets `ANDROID_KEYSTORE_B64` (base64 of `android\keystore\plex-offline-release.jks`), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. They hold the same key as local release builds, so CI builds install as updates over them.
+`tools/ci-version.py` stamps the same version into all three Cargo manifests, their lockfiles and the Tauri configuration. Run 42 on the 0.3 line produces `v0.3.42`. Run 1000 rolls over to `v0.4.0` so Android's version code keeps increasing.
+
+Android signing uses the repository secrets `ANDROID_KEYSTORE_B64` (base64 of `android\keystore\plex-offline-release.jks`), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The public signing certificate fingerprint in `AppUpdate.kt` matches the published APKs. A newly generated local key cannot update a GitHub installation. Samsung signing happens on the installer laptop. Keep its certificates private.
 
 ## Android
 
@@ -120,6 +127,48 @@ The same core runs in an Android app (Tauri 2, in `android/`, package `app.plexo
 - **Wi-Fi only.** By default the app downloads only on unmetered networks (Settings → *Download on Wi-Fi only*). On mobile data, queued downloads show "Waiting for Wi-Fi" and continue when Wi-Fi is back.
 - **Sign-in.** The PIN sign-in opens plex.tv in your browser.
 - **Built-in player (Media3/ExoPlayer).** Plays downloads, or streams anything that isn't downloaded. It resumes where you left off, reports progress and "watched" like the desktop player, and auto-plays the next episode. It picks audio and subtitles by your preferred languages and shows downloaded subtitle files (SRT, VTT, ASS/SSA) as well as the ones inside the video. Use the buttons to switch audio and subtitle tracks or turn subtitles off. Double-tap left or right to skip 10 s. Leaving the app shows the video in picture-in-picture; otherwise playback pauses. Hardware decoding is used first, with software decoders as fallback. AC-3, E-AC-3, DTS and TrueHD audio is decoded by a bundled FFmpeg audio decoder (Jellyfin's prebuilt Media3 extension, GPL-3.0; build with `-Pplexoffline.ffmpegAudio=false` to leave it out).
+
+### YouTube on Android
+
+Open **YouTube** in the header. No Plex login is needed. To get started without configuring Google, search for a public video, tap **⋮** and choose **Follow**. You can also import your channels from [Google Takeout](https://takeout.google.com/).
+
+- **Subscriptions** shows recent public uploads, newest first. Choose **Channels** to filter. Use **Refresh** to check for updates. The feed opens from local storage while the app checks up to three channels at a time. A large import fills in over several batches. The app caches up to 8 MiB of thumbnails.
+- **Picks** ranks videos on the device using recent uploads, public search results, titles and channels you have watched, plus popular videos when connected to Google. It skips viewed and in-progress videos. These picks are independent of YouTube's personalized Home feed.
+- **Continue** resumes unfinished videos. **History** shows the most recent 500 entries. Use **⋮** to mark watched, mark unwatched or reset a position. A saved copy takes priority when you tap a card.
+- **Account → Import subscriptions…** accepts the extracted `subscriptions.csv` from Takeout's YouTube and YouTube Music export. Import up to 5,000 channels in a 2 MiB file. Repeating the import adds missing channels. Local follows stay on this device and leave your Google subscriptions unchanged.
+- **Account → Import watch history…** accepts `watch-history.json` up to 128 MiB. Choose JSON as the Takeout format for history. The last 500 distinct views help rank recommendations locally. A **Viewed on YouTube** entry has a date but no reliable completion or position. Importing preserves existing bookmarks and sends no watch events. Keep exports private.
+
+#### Playback and downloads
+
+Tap a card to play, or use **⋮** for player choices. For public links and locally followed channels, **Stream in player** uses yt-dlp for lookup and Media3 for playback. Android can play separate H.264 video and AAC audio tracks together. On a 3 Mbit/s connection, try **Video quality → 360p** first. This setting also applies to downloads. Stream quality tops out at 1080p. If lookup is slow, you can switch to the official embedded player.
+
+**YouTube player** opens the official [IFrame player](https://developers.google.com/youtube/iframe_api_reference) inside Plex Offline. Account-sourced videos use that path. Embedding depends on YouTube, the creator and WebView support. The Google API grant does not sign in the player.
+
+- **Open YouTube** and **Premium downloads** hand off to the official app, with a browser fallback. Use the Google account with Premium there. Some versions open YouTube's home screen instead of the downloads page. [Premium files](https://support.google.com/youtube/answer/11977233?hl=en) remain in YouTube.
+- **Download…** opens **Saved** with the link filled in. You can also use **Share → Plex Offline** on a single video. Choose 360p, 720p (default), 1080p or Best available and confirm **Download**. Use the independent [yt-dlp](https://github.com/yt-dlp/yt-dlp) resolver only for public videos you are authorized to access this way. It receives no login cookies or API grants. Live, protected and sign-in-only streams are unsupported. Some public videos may also be unavailable.
+- **On this device** shows progress, rate and time remaining for the current video or audio stream. Android schedules one transfer at a time through WorkManager. Pause, resume or retry an interrupted job. Playback becomes available after the download and any merge finish. Saved files and resume points stay separate from Plex history.
+- The queue respects the app's Wi-Fi-only setting and bandwidth limit. Plex and yt-dlp each apply that limit independently. Pause one queue if both together saturate a slow line. Keep enough space for separate video and audio streams and the merged file. The storage check reserves at least 512 MiB or the configured minimum, whichever is larger.
+- **Export** copies a saved file through Android's system file picker. For the TV, choose a folder named `Plex Videos` at the top level of a USB drive and keep the suggested filename. Follow the [TV guide](tizen/README.md#videos-from-android). Removing the app deletes its private library. Exported copies remain.
+
+#### Optional Google connection
+
+1. Enable **YouTube Data API v3** and, for device sync, **Google Drive API** in one [Google Cloud project](https://console.cloud.google.com/). Configure Google Auth Platform and add your account as a test user if needed. Testing grants can expire after seven days. Use that same project for [the TV client](tizen/README.md#connect-a-youtube-account).
+2. Create an **Android** OAuth client with the installed package name and signing certificate SHA-1. Preview uses `app.plexoffline.preview`. A regular build uses `app.plexoffline`. Run `apksigner verify --print-certs path-to.apk` from the Android SDK build tools to check the certificate. A rebuild with a different signing key needs a matching client. The app uses Google Play services for authorization. Keep TV client files off the phone.
+3. Select **YouTube → Account → Connect YouTube** and grant `youtube.readonly` to refresh subscription membership. Both devices must use the same YouTube channel for sync. Local follows and Takeout imports stay separate.
+4. To exchange positions, choose **Account → Sync with TV…** and allow `drive.appdata`. Then enable **Sync with Android…** on the TV. The [private Drive app folder](https://developers.google.com/workspace/drive/api/guides/appdata) holds up to 500 recent changes per installation, including video ID, title, position, duration, completion, timestamp and device ID. Only new plays and manual changes after opt-in are sent. A newer change wins, even when you replay from an earlier point. Keep both clocks accurate.
+5. To see future completions in YouTube, separately enable **Account → Sync finished videos…**. This requires Google's broader `youtube` permission. The app creates or reuses **Plex Offline · Watched**, checks ownership and privacy, and checks for a previous insertion before retrying. Only videos actually finished on a device with playlist sync on are queued. Imported views, manual marks and remote bookmarks never populate the playlist.
+
+Offline changes survive restarts. Android schedules retries with WorkManager using your Wi-Fi-only preference and checks periodically while sync is enabled. Use **Sync now** or **Sync watched playlist** to check immediately. If needed, reconnect the same account to keep pending work.
+
+**Turn off device sync** and **Turn off playlist sync** each discard their own pending changes. **Clear watch history** also removes imported views, search results and local bookmarks and turns off device sync. **Disconnect** removes Google subscriptions, imported remote progress and local account association. Local follows, imported views and saved videos remain. Remove the grant under [Google Account connections](https://myaccount.google.com/connections). Previously stored Drive data and playlist entries remain until removed through Google.
+
+YouTube's public API cannot write [Watch History](https://developers.google.com/youtube/v3/docs/playlistItems/list), set YouTube's own resume bar or backfill third-party offline playback. Premium does not add those permissions. Use the signed-in official app for those features. Review the [API policies](https://developers.google.com/youtube/terms/developer-policies) and [YouTube terms](https://www.youtube.com/t/terms) before use or distribution.
+
+#### Android video runtime
+
+The Android build includes [youtubedl-android](https://github.com/yausername/youtubedl-android) and its FFmpeg package, version 0.18.1. Gradle fetches a [pinned yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12) and checks its SHA-256 before packaging. Update the version and checksum together in `android/gen/android/app/build.gradle.kts`. The app does not self-update yt-dlp.
+
+The FFmpeg package contains WebP libraries built with 4 KiB alignment. For arm64 and x86_64, `FfmpegRuntimeTask` rebuilds them from checksum-verified [libwebp 1.6.0](https://chromium.googlesource.com/webm/libwebp/+/refs/tags/v1.6.0) with 16 KiB alignment. Set `NDK_HOME` to an Android NDK with flexible page size support (tested with r29). These libraries are separate from the optional Media3 FFmpeg audio extension. Review GPL and corresponding source obligations before distributing builds.
 
 ### Building the APK
 
@@ -140,7 +189,15 @@ cargo tauri android build --debug --apk --target aarch64 --target x86_64   # bot
 
 `tools\android-build.ps1` does the same: `powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Target aarch64,x86_64 [-Release] [-Install]`. It also copies the result to `android\target\apk\plex-offline-<targets>-<profile>.apk`, so builds for different targets don't overwrite each other.
 
-`cargo tauri android build` always writes `android\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk`, which holds only the ABIs of that build. To install and start it:
+To try a development build alongside an existing release without replacing its data, run this from the repository root.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Target aarch64 -Preview
+```
+
+**Plex Offline Preview** is a debug APK with the separate ID `app.plexoffline.preview` and its own app-private storage. The file is `android\target\apk\plex-offline-aarch64-preview.apk`. Do not uninstall the regular app to install Preview. Normal debug and release builds still use `app.plexoffline`.
+
+For a regular debug build, the universal APK at `android\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk` holds only the ABIs of that build. To install and start it:
 
 ```powershell
 adb install -r android\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk
@@ -151,3 +208,24 @@ adb logcat -s PlexOffline        # app log (also written to the log files in the
 Release builds (`-Release`) produce signed, stripped APKs per ABI (`plex-offline-arm64-v8a-release.apk` for phones, `plex-offline-x86_64-release.apk` for emulators; add `-Aab` for a Play bundle). The first release build creates a signing key in `android\keystore\` (`plex-offline-release.jks` plus `keystore.properties` with its random password; both git-ignored). **Back that folder up**: Android only installs an update over an app signed with the same key, so losing it means users must uninstall (and lose their downloads) to get a new version. A release build can't be installed over a debug build (different keys): uninstall the debug build first.
 
 While the app is closed it keeps content fresh on its own: a periodic background job (every 2 h by default, on Wi-Fi when "Wi-Fi only" is on, optionally only while charging) syncs watch state, applies your rules and downloads in short bursts. Exempting the app from battery optimization (Settings → "Battery settings…", or Android's app battery usage set to "Unrestricted") lets downloads run at full speed in the background on Android 12+.
+
+### Android video tests
+
+After building an arm64 or x86_64 APK, run `python tools/android-verify-video.py <path-to-apk>` from the checkout root. CI runs this on the optimized APKs. It compares the packaged yt-dlp file with Gradle's verified download, checks for the worker and downloader code after shrinking, and checks 16 KiB alignment inside the Python and FFmpeg archives as well as the top-level libraries.
+
+Build the x86_64 Preview first so Tauri prepares its native library. With a dedicated x86_64 emulator running, use the following PowerShell commands from the checkout root. The connected tests install and remove test packages on the emulator.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Target x86_64 -Preview
+cd android\gen\android
+$env:PLEX_OFFLINE_PREVIEW = "1"
+.\gradlew.bat :app:testUniversalDebugUnitTest :app:connectedUniversalDebugAndroidTest -x :app:rustBuildUniversalDebug -PabiList=x86_64 -ParchList=x86_64 -PtargetList=x86_64
+Remove-Item Env:PLEX_OFFLINE_PREVIEW
+```
+
+The default tests use local fixtures to check imports, authorization scopes, bookmarks, resolver selection, Media3 playback with separate tracks, resumable HTTP transfers, QuickJS and FFmpeg merging. Add `-Pandroid.testInstrumentationRunnerArguments.publicLookup=true` for an optional public search, thumbnail and metadata lookup without playing a YouTube stream. For a 16 KiB emulator, add `-Pandroid.testInstrumentationRunnerArguments.requirePageSize=16384` to verify the actual page size. Run `cargo test --locked --lib --features youtube youtube` for shared mock API, replay and offline conflict tests. Run `node --test tools/youtube-player.test.mjs` for embedded player controls and progress reporting without contacting YouTube. Recreate equivalent assets with FFmpeg in `android/gen/android/app/src/androidTest/assets`.
+
+```sh
+ffmpeg -f lavfi -i testsrc=size=192x108:rate=10 -t 15 -an -c:v libx264 -pix_fmt yuv420p pattern.mp4
+ffmpeg -f lavfi -i anullsrc=r=44100:cl=mono -t 15 -vn -c:a aac -b:a 32k silence.m4a
+```

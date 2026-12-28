@@ -99,6 +99,9 @@ pub async fn media(
     let Some(r) = app.downloads.tokens().resolve(&token) else {
         return plain(StatusCode::NOT_FOUND, "no such media");
     };
+    if !app.platform.media_available() {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "media drive disconnected");
+    }
     let file = {
         let (a, r) = (app.clone(), r.clone());
         tokio::task::spawn_blocking(move || a.downloads.live_file(&a, &r)).await
@@ -138,8 +141,9 @@ pub async fn media(
         let r2 = r.clone();
         let stream = async_stream::stream! {
             let mut pos = start;
-            while pos < end {
-                let max = ((end - pos) as usize).min(CHUNK);
+            while pos < end && app.platform.media_available() {
+                // Bound the length before narrowing to usize on 32-bit TVs.
+                let max = (end - pos).min(CHUNK as u64) as usize;
                 match reader.read(pos, max, &cancel).await {
                     Ok(b) if b.is_empty() => break,
                     Ok(b) => {

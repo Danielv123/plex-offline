@@ -17,6 +17,8 @@ pub use android::*;
 pub fn background_config_json(s: &plex_offline_core::model::Settings) -> String {
     serde_json::json!({
         "wifi_only": s.wifi_only,
+        "bandwidth_limit_kbps": s.bandwidth_limit_kbps,
+        "min_free_space_mb": s.min_free_space_mb,
         "background_sync_hours": s.background_sync_hours,
         "background_charging_only": s.background_charging_only,
     })
@@ -39,6 +41,9 @@ mod host {
     pub fn open_url(url: &str) -> anyhow::Result<()> {
         anyhow::bail!("cannot open {url} on this host")
     }
+    pub fn open_video_library() -> anyhow::Result<()> {
+        anyhow::bail!("Video downloads are available on Android")
+    }
     pub fn player_unavailable_reason() -> Option<String> {
         Some("The Android player is not available on this host".into())
     }
@@ -55,7 +60,10 @@ mod host {
     pub fn open_battery_settings() -> anyhow::Result<()> {
         anyhow::bail!("not available on this host")
     }
-    pub fn install_apk(_path: &std::path::Path) -> anyhow::Result<()> {
+    pub fn regular_version() -> Option<String> {
+        None
+    }
+    pub fn install_apk(_path: &std::path::Path, _separate: bool) -> anyhow::Result<()> {
         anyhow::bail!("not available on this host")
     }
 }
@@ -298,6 +306,13 @@ mod android {
         ok.then_some(()).ok_or_else(|| anyhow!("no app can open {url}"))
     }
 
+    pub fn open_video_library() -> Result<()> {
+        let ok = with_bridge(|env, cls| {
+            Ok(env.call_static_method(cls, "openVideoLibrary", "()Z", &[])?.z()?)
+        })?;
+        ok.then_some(()).ok_or_else(|| anyhow!("Cannot open the video library"))
+    }
+
     /// None if the Kotlin player can play, else why not.
     pub fn player_unavailable_reason() -> Option<String> {
         with_bridge(|env, cls| {
@@ -393,8 +408,15 @@ mod android {
         })
     }
 
+    pub fn regular_version() -> Option<String> {
+        with_bridge(|env, cls| {
+            let o = env.call_static_method(cls, "regularVersion", "()Ljava/lang/String;", &[])?.l()?;
+            get_string(env, o)
+        }).ok().flatten()
+    }
+
     /// Open the system installer for a downloaded app update (`cache/updates/*.apk`).
-    pub fn install_apk(path: &std::path::Path) -> Result<()> {
+    pub fn install_apk(path: &std::path::Path, separate: bool) -> Result<()> {
         let path = path.to_string_lossy().into_owned();
         with_bridge(|env, cls| {
             let p = env.new_string(&path)?;
@@ -402,8 +424,8 @@ mod android {
                 .call_static_method(
                     cls,
                     "installApk",
-                    "(Ljava/lang/String;)Ljava/lang/String;",
-                    &[JValue::Object(&p)],
+                    "(Ljava/lang/String;Z)Ljava/lang/String;",
+                    &[JValue::Object(&p), JValue::Bool(separate.into())],
                 )?
                 .l()?;
             result_of(env, o)
@@ -411,6 +433,73 @@ mod android {
     }
 
     // ------------------------------------------------------------ Kotlin -> Rust
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeVideoThumbnail(
+        mut env: JNIEnv,
+        _class: JClass,
+        video: JString,
+    ) -> jni::sys::jbyteArray {
+        guard("nativeVideoThumbnail", std::ptr::null_mut(), || {
+            let mut load = || -> Option<_> {
+                let id: String = env.get_string(&video).ok()?.into();
+                let image = plex_offline_core::youtube::thumb::load(APP.get()?, &id);
+                let bytes = RT.get()?.block_on(image).ok()?;
+                Some(env.byte_array_from_slice(&bytes).ok()?.into_raw())
+            };
+            load().unwrap_or(std::ptr::null_mut())
+        })
+    }
+
+    /// The document picker supplies a file descriptor. Stream the export,
+    /// without passing private history through a webview or a large JNI string.
+    #[no_mangle]
+    pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeVideoHistory(
+        _env: JNIEnv,
+        _class: JClass,
+        fd: jint,
+    ) -> jint {
+        use plex_offline_core::youtube::takeout::Activity;
+        use std::os::fd::BorrowedFd;
+        guard("nativeVideoHistory", -1, || {
+            let read = || -> Result<usize> {
+                let app = APP.get().context("Video library unavailable")?;
+                anyhow::ensure!(fd >= 0, "No history document");
+                // SAFETY: Kotlin holds its ParcelFileDescriptor open in use {}
+                // for this synchronous call. Only our duplicate is closed here.
+                let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+                Activity::read(std::fs::File::from(owned))?.import(&app.db)
+            };
+            read().map_or(-1, |count| count as jint)
+        })
+    }
+
+    /// Native Android UI only. No URL handler or web API exposes these calls.
+    #[no_mangle]
+    pub extern "system" fn Java_app_plexoffline_NativeBridge_nativeVideo(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+        access: JString,
+    ) -> jstring {
+        use plex_offline_core::youtube::mobile::Library;
+        static LIBRARY: OnceLock<Library> = OnceLock::new();
+        guard("nativeVideo", std::ptr::null_mut(), || {
+            let run = || -> Result<String> {
+                let app = APP.get().context("Video library unavailable")?;
+                let rt = RT.get().context("Video library unavailable")?;
+                let input: String = env.get_string(&request)?.into();
+                let grant = get_string(&mut env, access.into())?;
+                if LIBRARY.get().is_none() {
+                    let _ = LIBRARY.set(Library::new(app.db.clone())?);
+                }
+                let lib = LIBRARY.get().context("Video library unavailable")?;
+                Ok(rt.block_on(lib.handle(&input, grant.as_deref())))
+            };
+            run().ok().and_then(|s| env.new_string(s).ok())
+                .map_or(std::ptr::null_mut(), |s|s.into_raw())
+        })
+    }
 
     /// `NativeBridge.nativeBackgroundConfig()`: JSON of `background_config` ("" before start).
     #[no_mangle]

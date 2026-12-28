@@ -1,61 +1,89 @@
-//! App updates from the project's GitHub releases, which CI publishes for every push to master
-//! (`.github/workflows/build.yml`: tag `v<major>.<minor>.<run number>`, assets
-//! `plex-offline.exe`, `plex-offline-windows-x64.zip`, `plex-offline-<abi>.apk`, `SHA256SUMS`).
-//!
-//! The user starts everything from Settings → App updates:
-//! - `check`: `GET /releases/latest`, newer than `CARGO_PKG_VERSION`? Which asset is ours?
-//! - `install`: download that asset into `cache/updates/`, verify its SHA-256 against the
-//!   release's `SHA256SUMS`, then
-//!   - Windows: swap `plex-offline.exe` (rename the running exe to `.old`, move the new one in)
-//!     and restart (`--wait-pid <pid> --updated`: the new process waits for this one to finish
-//!     its graceful shutdown, then opens the UI); `.old` is deleted on the next start.
-//!   - Android: hand the APK to the system installer (`Platform::install_package`); Android
-//!     checks it is signed with the same key and asks the user.
-//!
-//! Debug builds may point the check at a test server with `PLEX_OFFLINE_UPDATE_URL` (the
-//! `releases/latest` JSON URL); release builds always use GitHub.
+//! User-initiated updates from GitHub Releases. Desktop and regular Android
+//! builds install in place. Preview can explicitly install the regular app
+//! alongside it. The native TV app can only prepare the signed-installer handoff.
+mod release;
+#[cfg(test)]
+mod transfer_tests;
+
 use super::App;
-use anyhow::{anyhow, bail, Context, Result};
-use futures::StreamExt;
-use serde::{Deserialize, Serialize};
+use crate::download::network;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use release::Package;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 pub const REPO: &str = "Danielv123/plex-offline";
-const LATEST_URL: &str = "https://api.github.com/repos/Danielv123/plex-offline/releases/latest";
-const SUMS_ASSET: &str = "SHA256SUMS";
-const USER_AGENT: &str = concat!("plex-offline/", env!("CARGO_PKG_VERSION"));
+pub const TV_KIT: &str = "plex-offline-samsung-s95c.zip";
 
-/// The release asset this build updates itself from, if it can.
-pub fn asset_name() -> Option<&'static str> {
-    if cfg!(windows) {
-        Some("plex-offline.exe")
-    } else if cfg!(all(target_os = "android", target_arch = "aarch64")) {
-        Some("plex-offline-arm64-v8a.apk")
-    } else if cfg!(all(target_os = "android", target_arch = "x86_64")) {
-        Some("plex-offline-x86_64.apk")
-    } else {
-        None
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    #[default]
+    Unsupported,
+    Windows,
+    Android,
+    AndroidPreview,
+    Samsung,
+}
+
+impl Target {
+    fn asset_name(self) -> Option<&'static str> {
+        match self {
+            Self::Windows => Some("plex-offline.exe"),
+            Self::Android | Self::AndroidPreview => match std::env::consts::ARCH {
+                "aarch64" => Some("plex-offline-arm64-v8a.apk"),
+                "x86_64" => Some("plex-offline-x86_64.apk"),
+                _ => None,
+            },
+            Self::Samsung => Some(TV_KIT),
+            Self::Unsupported => None,
+        }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+/// Separate actions keep an old client or an accidental tap on "Update now"
+/// from requesting another app or writing to a removable drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Install,
+    InstallRegular,
+    SaveKit,
+}
+
+impl Action {
+    fn accepts(self, target: Target) -> bool {
+        matches!(
+            (self, target),
+            (Self::Install, Target::Windows | Target::Android)
+                | (Self::InstallRegular, Target::AndroidPreview)
+                | (Self::SaveKit, Target::Samsung)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateState {
     #[default]
     Idle,
     Checking,
     Downloading,
-    /// Windows: the new exe is in place and the app is restarting.
     Restarting,
-    /// Android: the system installer was opened.
     InstallerOpened,
+    KitSaved,
     Failed,
 }
 
-/// A published release, as shown in the UI.
+impl UpdateState {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Downloading | Self::Restarting)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -63,258 +91,339 @@ pub struct ReleaseInfo {
     pub url: String,
     pub published_at: Option<String>,
     pub notes: String,
-    /// Our asset in it (None: this release has nothing for this platform).
     pub asset: Option<String>,
     pub size: Option<u64>,
 }
 
-/// `GET /api/update`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateStatus {
     pub current: String,
-    /// This build/platform can update itself.
+    pub target: Target,
+    pub regular_version: Option<String>,
+    /// This build can install an in-place update.
     pub supported: bool,
     pub state: UpdateState,
-    /// Unix seconds of the last successful check.
     pub checked_at: Option<i64>,
     pub latest: Option<ReleaseInfo>,
-    /// `latest` is newer than this build and has an asset for it.
+    /// Newer asset for the selected target. Check target before presenting an action.
     pub available: bool,
     pub bytes_done: u64,
     pub bytes_total: Option<u64>,
     pub error: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    name: Option<String>,
-    html_url: String,
-    published_at: Option<String>,
-    body: Option<String>,
-    #[serde(default)]
-    assets: Vec<Asset>,
+struct Inner {
+    status: UpdateStatus,
+    package: Option<Package>,
+    cancel: Option<CancellationToken>,
 }
 
-#[derive(Deserialize, Clone)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
-    size: Option<u64>,
-}
-
-pub struct Updater {
-    status: Mutex<UpdateStatus>,
-    /// The release found by the last check (with download URLs).
-    release: Mutex<Option<Release>>,
-}
-
-impl Default for Updater {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub struct Updater(Mutex<Inner>);
 
 impl Updater {
-    pub fn new() -> Updater {
-        Updater {
-            status: Mutex::new(UpdateStatus {
+    pub fn new(target: Target) -> Self {
+        Self(Mutex::new(Inner {
+            status: UpdateStatus {
                 current: env!("CARGO_PKG_VERSION").into(),
+                target,
+                supported: target.asset_name().is_some() && Action::Install.accepts(target),
                 ..Default::default()
-            }),
-            release: Mutex::new(None),
+            },
+            package: None,
+            cancel: None,
+        }))
+    }
+
+    pub fn status(&self) -> UpdateStatus {
+        self.0.lock().unwrap().status.clone()
+    }
+
+    pub fn status_for(&self, app: &App) -> UpdateStatus {
+        let mut status = self.status();
+        if status.target == Target::AndroidPreview {
+            status.regular_version = app.platform.regular_version();
+            if let (Some(installed), Some(latest)) = (&status.regular_version, &status.latest) {
+                status.available &= is_newer(&latest.version, installed);
+            }
         }
+        status
     }
 
-    pub fn status(&self, app: &App) -> UpdateStatus {
-        let mut s = self.status.lock().unwrap().clone();
-        s.supported = supported(app);
-        s
+    pub async fn check(&self) {
+        self.check_at(&release::endpoint()).await;
     }
 
-    fn set(&self, f: impl FnOnce(&mut UpdateStatus)) {
-        f(&mut self.status.lock().unwrap());
-    }
-
-    /// Ask GitHub for the latest release.
-    pub async fn check(&self, app: &App) -> Result<UpdateStatus> {
-        {
-            let mut s = self.status.lock().unwrap();
-            if matches!(
-                s.state,
-                UpdateState::Checking | UpdateState::Downloading | UpdateState::Restarting
-            ) {
-                drop(s);
-                return Ok(self.status(app));
+    async fn check_at(&self, url: &str) -> UpdateStatus {
+        let (target, current) = {
+            let mut inner = self.0.lock().unwrap();
+            let s = &mut inner.status;
+            if s.state.busy() {
+                return s.clone();
             }
             s.state = UpdateState::Checking;
             s.error = None;
-        }
-        let r = fetch_latest().await;
-        match r {
-            Ok(rel) => {
-                let info = release_info(&rel, asset_name());
-                let available = info.asset.is_some() && is_newer(&info.version, env!("CARGO_PKG_VERSION"));
-                tracing::info!(
-                    "update check: latest {} ({}), current {}",
-                    info.version,
-                    if available { "newer" } else { "not newer" },
-                    env!("CARGO_PKG_VERSION")
-                );
-                *self.release.lock().unwrap() = Some(rel);
-                self.set(|s| {
-                    s.state = UpdateState::Idle;
-                    s.checked_at = Some(chrono::Utc::now().timestamp());
-                    s.latest = Some(info);
-                    s.available = available;
-                });
+            s.available = false;
+            s.bytes_done = 0;
+            s.bytes_total = None;
+            (s.target, s.current.clone())
+        };
+        let result = release::fetch(url, target, &current).await;
+        let mut inner = self.0.lock().unwrap();
+        match result {
+            Ok((info, package)) => {
+                inner.status.state = UpdateState::Idle;
+                inner.status.checked_at = Some(chrono::Utc::now().timestamp());
+                inner.status.latest = Some(info);
+                inner.status.available = package.is_some();
+                inner.package = package;
             }
             Err(e) => {
                 tracing::warn!("update check failed: {e:#}");
-                self.set(|s| {
-                    s.state = UpdateState::Failed;
-                    s.error = Some(format!("Could not check for updates: {e:#}"));
-                });
+                inner.status.state = UpdateState::Failed;
+                inner.status.error = Some(format!("Could not check for updates: {e}"));
+                inner.status.latest = None;
+                inner.package = None;
             }
         }
-        Ok(self.status(app))
+        inner.status.clone()
     }
 
-    /// Download, verify and install the release found by the last `check`. Runs until the
-    /// installer was handed the file (Android) or the restart was started (Windows).
-    pub async fn install(&self, app: &Arc<App>) -> Result<()> {
-        if !supported(app) {
-            bail!("this version of the app cannot update itself");
-        }
+    /// Claim the package synchronously so a second tap cannot race the worker.
+    pub fn start(&self, app: &Arc<App>, action: Action) -> Result<()> {
+        let status = self.status_for(app);
+        ensure!(status.available, "Check for a newer release first");
+        if let Some(reason) =
+            network::block_reason(app.settings().wifi_only, app.downloads.network())
         {
-            // Claim the updater atomically (a double tap must not start two downloads).
-            let mut s = self.status.lock().unwrap();
-            if matches!(
-                s.state,
-                UpdateState::Checking | UpdateState::Downloading | UpdateState::Restarting
-            ) {
-                bail!("an update is already in progress");
-            }
-            s.state = UpdateState::Downloading;
-            s.error = None;
+            bail!("{reason}. Try again when connected.");
         }
-        let r = self.install_inner(app).await;
-        if let Err(e) = &r {
-            tracing::warn!("update failed: {e:#}");
-            self.set(|s| {
-                s.state = UpdateState::Failed;
-                s.error = Some(format!("{e:#}"));
-            });
-        }
-        r
+        let (package, cancel) = {
+            let mut inner = self.0.lock().unwrap();
+            ensure!(
+                action.accepts(inner.status.target),
+                "Wrong installer for this build"
+            );
+            ensure!(
+                !inner.status.state.busy(),
+                "An update is already in progress"
+            );
+            let package = inner
+                .package
+                .clone()
+                .context("Check for a newer release first")?;
+            ensure!(
+                status
+                    .latest
+                    .as_ref()
+                    .is_some_and(|r| r.version == package.version),
+                "Release changed. Check for updates again."
+            );
+            let cancel = app.shutdown.child_token();
+            inner.cancel = Some(cancel.clone());
+            inner.status.state = UpdateState::Downloading;
+            inner.status.bytes_done = 0;
+            inner.status.bytes_total = Some(package.asset.size);
+            inner.status.error = None;
+            (package, cancel)
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let result = app.updates.download(&app, &package, action, &cancel).await;
+            let mut inner = app.updates.0.lock().unwrap();
+            inner.cancel = None;
+            inner.status.state = match result {
+                Ok(state) => state,
+                Err(_) if cancel.is_cancelled() => UpdateState::Idle,
+                Err(e) => {
+                    tracing::warn!("update failed: {e:#}");
+                    inner.status.error = Some(e.to_string());
+                    UpdateState::Failed
+                }
+            };
+        });
+        Ok(())
     }
 
-    async fn install_inner(&self, app: &Arc<App>) -> Result<()> {
-        let name = asset_name().ok_or_else(|| anyhow!("no update package for this platform"))?;
-        let (asset, sums, version) = {
-            let rel = self.release.lock().unwrap();
-            let rel = rel.as_ref().ok_or_else(|| anyhow!("check for updates first"))?;
-            let find = |n: &str| rel.assets.iter().find(|a| a.name == n).cloned();
-            (
-                find(name).ok_or_else(|| anyhow!("the latest release has no {name}"))?,
-                find(SUMS_ASSET).ok_or_else(|| anyhow!("the latest release has no {SUMS_ASSET}"))?,
-                version_of_tag(&rel.tag_name),
-            )
+    pub fn cancel(&self) {
+        if let Some(token) = &self.0.lock().unwrap().cancel {
+            token.cancel();
+        }
+    }
+
+    async fn download(
+        &self,
+        app: &Arc<App>,
+        package: &Package,
+        action: Action,
+        cancel: &CancellationToken,
+    ) -> Result<UpdateState> {
+        let usb = action == Action::SaveKit;
+        let dir = if usb {
+            app.platform.update_drive(&app.db)?
+        } else {
+            let dir = app.paths.cache_dir().join("updates");
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .context("Cannot create update cache")?;
+            dir
         };
-        self.set(|s| {
-            s.state = UpdateState::Downloading;
-            s.error = None;
-            s.bytes_done = 0;
-            s.bytes_total = asset.size;
-        });
-        let client = client()?;
-        let sums_text = client
-            .get(&sums.browser_download_url)
+        let file = dir.join(format!("v{}-{}", package.version, package.asset.name));
+        let client = release::client()?;
+        let hash = tokio::select! {
+            _ = cancel.cancelled() => bail!("Cancelled"),
+            result = package.checksum(&client) => result?,
+        };
+        let size = package.asset.size;
+        let check_drive = || -> Result<()> {
+            if usb {
+                ensure!(
+                    app.platform.update_drive(&app.db)? == dir,
+                    "Reconnect the original USB drive"
+                );
+            }
+            Ok(())
+        };
+        check_drive()?;
+        // An Android installer permission prompt often requires a second attempt.
+        // Rehash a complete file before reusing it, including after an app restart.
+        if !verified_file(&file, size, &hash).await? {
+            if usb {
+                ensure!(
+                    file.symlink_metadata().is_err(),
+                    "A different file with this name already exists on USB"
+                );
+            } else {
+                clean_cache(&dir).await?;
+            }
+            if let Some(free) = super::system::free_space(&dir) {
+                ensure!(free >= size, "Not enough space for this update");
+            }
+            let part = dir.join(format!(".{}.part", uuid::Uuid::new_v4()));
+            let mut output = tokio::fs::File::create_new(&part)
+                .await
+                .context("Cannot create update file")?;
+            let result = tokio::select! {
+                _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
+                result = self.transfer(app, &client, package, &hash, &mut output, cancel) => result,
+            };
+            drop(output);
+            let published = async {
+                result?;
+                ensure!(!cancel.is_cancelled(), "Cancelled");
+                check_drive()?;
+                crate::download::transfer::rename_no_replace(&part, &file)
+                    .await
+                    .context("Cannot save the verified package")
+            }
+            .await;
+            if published.is_err() {
+                let _ = tokio::fs::remove_file(&part).await;
+            }
+            published?;
+        }
+        ensure!(!cancel.is_cancelled(), "Cancelled");
+        self.0.lock().unwrap().status.bytes_done = size;
+        if usb {
+            check_drive()?;
+            return Ok(UpdateState::KitSaved);
+        }
+        #[cfg(windows)]
+        if app.platform.update_target() == Target::Windows {
+            install_file(app, &file).await?;
+            return Ok(UpdateState::Restarting);
+        }
+        let platform = app.platform.clone();
+        tokio::task::spawn_blocking(move || platform.install_package(&file)).await??;
+        Ok(UpdateState::InstallerOpened)
+    }
+
+    async fn transfer(
+        &self,
+        app: &App,
+        client: &reqwest::Client,
+        package: &Package,
+        hash: &str,
+        file: &mut tokio::fs::File,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut response = client
+            .get(&package.asset.url)
             .send()
             .await
-            .context("downloading the checksums")?
-            .error_for_status()?
-            .text()
-            .await?;
-        let want = sha256_for(&sums_text, name)
-            .ok_or_else(|| anyhow!("{SUMS_ASSET} has no entry for {name}"))?;
-
-        let dir = app.paths.cache_dir().join("updates");
-        // Only the newest download is kept.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let file = dir.join(format!("{}-{name}", version));
-        download_verified(&client, &asset.browser_download_url, &file, &want, |done, total| {
-            self.set(|s| {
-                s.bytes_done = done;
-                if total.is_some() {
-                    s.bytes_total = total;
-                }
-            })
-        })
-        .await?;
-        tracing::info!("update {version}: downloaded and verified {}", file.display());
-        install_file(app, &file).await?;
-        self.set(|s| {
-            s.state = if cfg!(windows) {
-                UpdateState::Restarting
-            } else {
-                UpdateState::InstallerOpened
+            .context("Cannot download the update")?
+            .error_for_status()
+            .context("GitHub package unavailable")?;
+        let size = package.asset.size;
+        ensure!(
+            response.content_length().is_none_or(|len| len == size),
+            "Unexpected package size"
+        );
+        let mut hasher = Sha256::new();
+        let mut done = 0u64;
+        let wifi_only = app.settings().wifi_only;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("Update interrupted. Try again.")?
+        {
+            if let Some(reason) = network::block_reason(wifi_only, app.downloads.network()) {
+                bail!("{reason}. Try again when connected.");
             }
-        });
+            done += chunk.len() as u64;
+            ensure!(done <= size, "Update exceeds the published size");
+            ensure!(
+                app.downloads
+                    .bandwidth_limiter()
+                    .acquire(chunk.len(), cancel)
+                    .await,
+                "Cancelled"
+            );
+            file.write_all(&chunk)
+                .await
+                .context("Cannot write the update file")?;
+            hasher.update(&chunk);
+            self.0.lock().unwrap().status.bytes_done = done;
+        }
+        ensure!(done == size, "Incomplete update");
+        ensure!(
+            format!("{:x}", hasher.finalize()) == hash,
+            "Update checksum mismatch. Try again."
+        );
+        file.flush().await?;
+        file.sync_all().await?;
         Ok(())
     }
 }
 
-fn supported(app: &App) -> bool {
-    asset_name().is_some() && app.platform.features().self_update
-}
-
-fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .build()?)
-}
-
-fn latest_url() -> String {
-    #[cfg(debug_assertions)]
-    if let Ok(u) = std::env::var("PLEX_OFFLINE_UPDATE_URL") {
-        return u;
+async fn verified_file(path: &Path, size: u64, expected: &str) -> Result<bool> {
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() != size {
+        return Ok(false);
     }
-    LATEST_URL.to_string()
-}
-
-async fn fetch_latest() -> Result<Release> {
-    let resp = client()?
-        .get(latest_url())
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .context("contacting GitHub")?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        bail!("no release has been published yet");
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut digest = Sha256::new();
+    loop {
+        let n = file.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
     }
-    Ok(resp.error_for_status()?.json().await?)
+    Ok(format!("{:x}", digest.finalize()) == expected)
 }
 
-fn release_info(rel: &Release, asset: Option<&str>) -> ReleaseInfo {
-    let a = asset.and_then(|n| rel.assets.iter().find(|a| a.name == n));
-    ReleaseInfo {
-        version: version_of_tag(&rel.tag_name),
-        name: rel.name.clone().unwrap_or_else(|| rel.tag_name.clone()),
-        url: rel.html_url.clone(),
-        published_at: rel.published_at.clone(),
-        notes: rel.body.clone().unwrap_or_default(),
-        asset: a.map(|a| a.name.clone()),
-        size: a.and_then(|a| a.size),
+/// Only the private update cache is ours to clean. Never prune a USB directory.
+async fn clean_cache(dir: &Path) -> Result<()> {
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_file() {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
     }
-}
-
-/// "v0.1.42" → "0.1.42".
-fn version_of_tag(tag: &str) -> String {
-    tag.trim().trim_start_matches(['v', 'V']).to_string()
+    Ok(())
 }
 
 fn parse_version(v: &str) -> Option<Vec<u64>> {
@@ -328,61 +437,13 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
         (Some(a), Some(b)) => {
             let n = a.len().max(b.len());
             let at = |v: &Vec<u64>, i: usize| v.get(i).copied().unwrap_or(0);
-            (0..n).map(|i| (at(&a, i), at(&b, i))).find(|(x, y)| x != y).is_some_and(|(x, y)| x > y)
+            (0..n)
+                .map(|i| (at(&a, i), at(&b, i)))
+                .find(|(x, y)| x != y)
+                .is_some_and(|(x, y)| x > y)
         }
         _ => false,
     }
-}
-
-/// The lower-case hex SHA-256 for `name` in a `sha256sum` style file ("<hex>  <name>" or
-/// "<hex> *<name>").
-fn sha256_for(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|l| {
-        let (hash, file) = l.trim().split_once(char::is_whitespace)?;
-        let file = file.trim_start().trim_start_matches('*');
-        (file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
-}
-
-/// Download `url` to `dest` (via `dest.part`), failing unless its SHA-256 is `want`.
-async fn download_verified(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    want: &str,
-    progress: impl Fn(u64, Option<u64>),
-) -> Result<()> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .context("downloading the update")?
-        .error_for_status()?;
-    let total = resp.content_length();
-    progress(0, total);
-    let part = dest.with_extension("part");
-    let mut f = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
-    let mut hasher = Sha256::new();
-    let mut done = 0u64;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("downloading the update")?;
-        f.write_all(&chunk)
-            .with_context(|| format!("writing {}", part.display()))?;
-        hasher.update(&chunk);
-        done += chunk.len() as u64;
-        progress(done, total);
-    }
-    f.sync_all()?;
-    drop(f);
-    let got = format!("{:x}", hasher.finalize());
-    if got != want {
-        let _ = std::fs::remove_file(&part);
-        bail!("the downloaded file is damaged (checksum mismatch); try again");
-    }
-    std::fs::rename(&part, dest)?;
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -392,11 +453,6 @@ async fn install_file(app: &Arc<App>, file: &Path) -> Result<()> {
     let exe2 = exe.clone();
     tokio::task::spawn_blocking(move || replace_exe(&exe2, &file)).await??;
     restart(app, &exe)
-}
-
-#[cfg(not(windows))]
-async fn install_file(app: &Arc<App>, file: &Path) -> Result<()> {
-    app.platform.install_package(file)
 }
 
 /// `foo.exe` → `foo.exe.old`.
@@ -441,7 +497,9 @@ pub fn replace_exe(exe: &Path, new: &Path) -> Result<()> {
 
 /// Delete `<exe>.old` left by an update (the old process has exited by now). Best effort.
 pub fn cleanup_old_exe() {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let old = old_exe_path(&exe);
     if !old.exists() {
         return;
@@ -473,7 +531,11 @@ pub fn restart_args(args: &[String], pid: u32) -> Vec<String> {
             _ => out.push(a.clone()),
         }
     }
-    out.extend(["--wait-pid".to_string(), pid.to_string(), "--updated".to_string()]);
+    out.extend([
+        "--wait-pid".to_string(),
+        pid.to_string(),
+        "--updated".to_string(),
+    ]);
     out
 }
 
@@ -510,47 +572,29 @@ mod tests {
         assert!(!is_newer("0.1", "0.1.0"));
         assert!(!is_newer("garbage", "0.1.0"));
         assert!(is_newer("0.1.3-ci", "0.1.2"));
-        assert_eq!(version_of_tag("v0.1.42"), "0.1.42");
-    }
-
-    #[test]
-    fn checksums_are_found_by_exact_name() {
-        let h = "a".repeat(64);
-        let g = "B".repeat(64);
-        let sums = format!("{h}  plex-offline.exe\n{g} *plex-offline-x86_64.apk\nzz  short\n");
-        assert_eq!(sha256_for(&sums, "plex-offline.exe"), Some(h.clone()));
-        assert_eq!(sha256_for(&sums, "plex-offline-x86_64.apk"), Some("b".repeat(64)));
-        assert_eq!(sha256_for(&sums, "plex-offline"), None);
-        assert_eq!(sha256_for(&sums, "short"), None);
-    }
-
-    #[test]
-    fn release_info_picks_our_asset() {
-        let rel: Release = serde_json::from_value(serde_json::json!({
-            "tag_name": "v0.1.7", "name": "Plex Offline 0.1.7",
-            "html_url": "https://github.com/x/y/releases/tag/v0.1.7",
-            "published_at": "2026-12-09T10:00:00Z", "body": "notes",
-            "assets": [
-                {"name": "plex-offline.exe", "browser_download_url": "https://x/exe", "size": 123},
-                {"name": "SHA256SUMS", "browser_download_url": "https://x/sums", "size": 10}
-            ]
-        }))
-        .unwrap();
-        let i = release_info(&rel, Some("plex-offline.exe"));
-        assert_eq!(i.version, "0.1.7");
-        assert_eq!(i.asset.as_deref(), Some("plex-offline.exe"));
-        assert_eq!(i.size, Some(123));
-        assert_eq!(release_info(&rel, Some("plex-offline-x86_64.apk")).asset, None);
     }
 
     #[test]
     fn restart_args_drop_one_shot_flags() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            restart_args(&a(&["--autostart", "--data-dir", "D:\\x", "--wait-pid", "5", "--updated"]), 42),
+            restart_args(
+                &a(&[
+                    "--autostart",
+                    "--data-dir",
+                    "D:\\x",
+                    "--wait-pid",
+                    "5",
+                    "--updated"
+                ]),
+                42
+            ),
             a(&["--data-dir", "D:\\x", "--wait-pid", "42", "--updated"])
         );
-        assert_eq!(restart_args(&a(&["--headless"]), 1), a(&["--headless", "--wait-pid", "1", "--updated"]));
+        assert_eq!(
+            restart_args(&a(&["--headless"]), 1),
+            a(&["--headless", "--wait-pid", "1", "--updated"])
+        );
     }
 
     #[test]
@@ -569,25 +613,5 @@ mod tests {
         std::fs::write(&src, b"<html>").unwrap();
         assert!(replace_exe(&exe, &src).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), new);
-    }
-
-    #[tokio::test]
-    async fn download_rejects_a_wrong_checksum() {
-        use axum::{routing::get, Router};
-        let body = b"hello update".to_vec();
-        let good = format!("{:x}", Sha256::digest(&body));
-        let b2 = body.clone();
-        let router = Router::new().route("/f", get(move || async move { b2.clone() }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("f.bin");
-        let url = format!("http://{addr}/f");
-        let c = client().unwrap();
-        assert!(download_verified(&c, &url, &dest, &"0".repeat(64), |_, _| {}).await.is_err());
-        assert!(!dest.exists() && !dest.with_extension("part").exists());
-        download_verified(&c, &url, &dest, &good, |_, _| {}).await.unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), body);
     }
 }

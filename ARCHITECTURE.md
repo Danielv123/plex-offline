@@ -290,30 +290,39 @@ itself stays the only fetch from Plex (every byte once).
   (`Player::source_changed`) and the download restarts.
 
 ## App updates (`app/update.rs`, `.github/workflows/build.yml`)
-- CI builds every push to master and publishes release `v<major>.<minor>.<run number>` (version
-  stamped by `tools/ci-version.py` into both Cargo.toml files and `tauri.conf.json`; the Android
-  versionCode follows from it). Assets are a contract with the updater: `plex-offline.exe`,
-  `plex-offline-windows-x64.zip`, `plex-offline-arm64-v8a.apk`, `plex-offline-x86_64.apk`,
-  `SHA256SUMS`. APKs are signed with the same key as local release builds (repo secrets).
-- `Updater` (`App.updates`): `check` reads `releases/latest` (unauthenticated GitHub API; debug
-  builds may override the URL with `PLEX_OFFLINE_UPDATE_URL`), compares versions numerically
-  with `CARGO_PKG_VERSION` and picks the asset by `cfg` (Windows exe, Android APK by
-  `target_arch`). `install` downloads it to `cache/updates/` (only the newest kept), hashing while
-  it streams, and accepts it only if it matches `SHA256SUMS`. Check/install claim the state
-  under one lock, so double taps don't run twice. `Features.self_update` gates it per platform.
-- Windows: the running exe can be renamed but not overwritten: `exe → exe.old`, staged
-  `exe.new → exe` (rolled back if that fails), then the new exe is started with the original
-  arguments minus `--autostart` plus `--wait-pid <old pid> --updated`, and the old process shuts
-  down gracefully (downloads checkpoint as on Quit). The new one waits for the old pid (≤60 s)
-  before the single-instance check, deletes `exe.old`, and opens a fresh bootstrap link (the old
-  tab's cookie died with the old process's secret).
-- Android: `Platform::install_package` → JNI `NativeBridge.installApk` → `ACTION_VIEW` on a
-  FileProvider URI (`<cache-path path="updates/">` only) with `REQUEST_INSTALL_PACKAGES`. The
-  system installer verifies the signature and asks the user (first time: allow installs from
-  this app). `BootReceiver` re-plans background jobs on `MY_PACKAGE_REPLACED`.
-- API: `GET /api/update` (status, progress), `POST /api/update/check`,
-  `POST /api/update/install` (background; poll the status). UI: Settings → App updates (checks
-  by itself when the last check is over an hour old).
+
+- `tools/ci-version.py` stamps every Cargo package and workspace lockfile plus the Tauri
+  configuration. The same version appears in the Tizen manifest, Android version name and
+  GitHub tag. The patch rolls over at 1000 to keep Android version codes monotonic.
+- The release contains `plex-offline.exe`, `plex-offline-windows-x64.zip`,
+  `plex-offline-arm64-v8a.apk`, `plex-offline-x86_64.apk`, `plex-offline-tv-unsigned.tpk`,
+  `plex-offline-samsung-s95c.zip` and `SHA256SUMS`. CI checks the Android signing fingerprint,
+  TV manifest, kit contents and checksums before publishing.
+- Each shell declares an update target. `release.rs` reads the public GitHub
+  `releases/latest` endpoint. Only debug builds can override it with
+  `PLEX_OFFLINE_UPDATE_URL`. The updater accepts stable numeric tags, chooses the exact
+  asset and rejects unexpected GitHub asset URLs, duplicates and invalid sizes. A failed
+  check invalidates any previous offer. Opening App updates checks when the last successful
+  check is over an hour old. Package downloads require an explicit action.
+- A single mutex protects the offer, progress and cancellation token. The transfer checks
+  the Wi-Fi policy and uses the same rate limiter as media. It publishes a temporary file
+  only after confirming the size, SHA-256 from `SHA256SUMS` and GitHub's asset digest when
+  present. Existing files are rehashed before reuse. Checksums establish integrity relative
+  to the GitHub release. They do not independently authenticate its publisher.
+- Windows stages the new executable alongside the current one. It renames the running exe
+  to `.old`, moves the new one into place and rolls back if the second rename fails. The
+  new process waits for the old PID, deletes the backup at startup and opens a new tab.
+- Android verifies the APK identity, version and signing certificate before handing a
+  FileProvider URI under `cache/updates/` to the system installer. Preview explicitly
+  confirms installation of the regular app. The two package IDs keep separate data.
+  A regular debug build shares the release ID but uses a different key, so it has no updater.
+- Samsung rechecks the paired USB drive before writing and publishing the versioned kit.
+  Existing files with different contents are refused. The native Settings view reports
+  `kit_saved` and shows a release QR code. The bundled laptop script verifies the kit and
+  invokes TizenForge to sign and install the TPK with the owner's certificate.
+- The authenticated web API exposes `GET /api/update` and POST operations under
+  `/api/update/` for `check`, `install`, `install-regular` and `cancel`. Samsung uses the
+  shared Rust updater directly without exposing these routes on the TV.
 
 ## Contracts
 - Services are fields of `App`; each has `start(app: Arc<App>)` spawning its loops; public methods

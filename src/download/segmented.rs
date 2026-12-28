@@ -37,7 +37,8 @@ use futures::StreamExt;
 use reqwest::header::{CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -869,8 +870,8 @@ async fn fetch(sh: &Shared<'_>, a: u64, b: u64, preempt: &CancellationToken) -> 
             Ok(None) => break None,
             Ok(Some(Err(e))) => break Some(format!("connection lost: {e}")),
             Ok(Some(Ok(c))) => {
-                let room = (end - pos) as usize - buf.len();
-                let take = c.len().min(room);
+                let room = end - pos - buf.len() as u64;
+                let take = room.min(c.len() as u64) as usize;
                 let go_on = sh.limiter.acquire(take, &sh.stop).await;
                 // Received is kept, even when stopping. Written in pieces of at most
                 // WRITE_CHUNK (network chunks can be larger).

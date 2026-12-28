@@ -23,3 +23,13 @@
 # Rust (android/src/bridge.rs) calls NativeBridge's static methods by name through JNI and
 # implements its `native*` functions: R8 must not rename or drop any of them.
 -keep class app.plexoffline.NativeBridge { *; }
+
+# The wrapper maps its optional metadata model through Jackson.
+-keep class com.yausername.youtubedl_android.mapper.** { *; }
+
+# Room 2.6 creates WorkManager's generated database by reflection. Its bundled
+# rule keeps the class name but R8 can still drop its no-arg constructor and
+# then optimize away the entire worker execution path, including res/raw/ytdlp.
+-keep class androidx.work.impl.WorkDatabase_Impl {
+    public <init>();
+}

@@ -123,7 +123,12 @@ impl Live {
 static LIVE: std::sync::OnceLock<Arc<Live>> = std::sync::OnceLock::new();
 
 /// Running web servers (normally one per process) by app, for [`bootstrap_url`].
-static SERVERS: Mutex<Vec<(Weak<App>, Arc<Auth>)>> = Mutex::new(Vec::new());
+struct Server {
+    app: Weak<App>,
+    port: u16,
+    ui: Option<Arc<Auth>>,
+}
+static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 
 /// A fresh single-use URL (`http://127.0.0.1:<port>/?k=<code>`, valid for 60 s) that logs a
 /// browser/webview into the UI served for `app` by [`serve`]: opening it sets the session
@@ -131,23 +136,23 @@ static SERVERS: Mutex<Vec<(Weak<App>, Arc<Auth>)>> = Mutex::new(Vec::new());
 /// it. `None` if [`serve`] has not been called for this app.
 pub fn bootstrap_url(app: &Arc<App>) -> Option<String> {
     let mut servers = SERVERS.lock().unwrap();
-    servers.retain(|(w, _)| w.strong_count() > 0);
+    servers.retain(|s| s.app.strong_count() > 0);
     servers
         .iter()
         .rev()
-        .find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(app)))
-        .map(|(_, a)| a.bootstrap_url())
+        .find(|s| std::ptr::eq(s.app.as_ptr(), Arc::as_ptr(app)))
+        .and_then(|s| s.ui.as_ref().map(|a| a.bootstrap_url()))
 }
 
-/// Port of the web server running for `app` (None if [`serve`] has not been called for it).
+/// Port of the UI or media-only server running for `app`.
 pub fn server_port(app: &Arc<App>) -> Option<u16> {
     let mut servers = SERVERS.lock().unwrap();
-    servers.retain(|(w, _)| w.strong_count() > 0);
+    servers.retain(|s| s.app.strong_count() > 0);
     servers
         .iter()
         .rev()
-        .find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(app)))
-        .map(|(_, a)| a.port())
+        .find(|s| std::ptr::eq(s.app.as_ptr(), Arc::as_ptr(app)))
+        .map(|s| s.port)
 }
 
 /// Live status of the running web server (for the tray tooltip).
@@ -507,11 +512,23 @@ pub fn router(ctx: Ctx) -> Router {
 /// Bind 127.0.0.1:<settings.web_port> (or the next free port), serve until shutdown.
 /// Returns the bound address.
 pub async fn serve(app: Arc<App>) -> anyhow::Result<SocketAddr> {
-    let base = app.settings().web_port;
-    {
-        let dir = app.paths.cache_dir().join("img");
-        tokio::task::spawn_blocking(move || api::prune_image_cache(&dir, api::IMG_CACHE_MAX_BYTES));
-    }
+    let dir = app.paths.cache_dir().join("img");
+    tokio::task::spawn_blocking(move || api::prune_image_cache(&dir, api::IMG_CACHE_MAX_BYTES));
+    let port = app.settings().web_port;
+    serve_with(app, port, true).await
+}
+
+/// Native shells only need the per-session range endpoint for partial files.
+/// Pick an ephemeral loopback port and leave the UI and control API unmounted.
+pub async fn serve_media(app: Arc<App>) -> anyhow::Result<SocketAddr> {
+    serve_with(app, 0, false).await
+}
+
+async fn serve_with(
+    app: Arc<App>,
+    base: u16,
+    with_ui: bool,
+) -> anyhow::Result<SocketAddr> {
     let mut listener = None;
     for i in 0..20u16 {
         let Some(port) = base.checked_add(i) else {
@@ -531,20 +548,33 @@ pub async fn serve(app: Arc<App>) -> anyhow::Result<SocketAddr> {
     };
     let addr = listener.local_addr()?;
     let live = Arc::new(Live::default());
-    let _ = LIVE.set(live.clone());
-    spawn_tracker(app.clone(), live.clone());
+    if with_ui {
+        let _ = LIVE.set(live.clone());
+        spawn_tracker(app.clone(), live.clone());
+    }
     let auth = Arc::new(Auth::new(addr.port(), &app.paths.data_dir));
     SERVERS
         .lock()
         .unwrap()
-        .push((Arc::downgrade(&app), auth.clone()));
+        .push(Server {
+            app: Arc::downgrade(&app),
+            port: addr.port(),
+            ui: with_ui.then(|| auth.clone()),
+        });
     let ctx = Ctx {
         app: app.clone(),
         port: addr.port(),
         live,
         auth,
     };
-    let router = router(ctx);
+    let router = if with_ui {
+        router(ctx)
+    } else {
+        Router::new()
+            .route("/media/{token}/{name}", get(media::media))
+            .route_layer(axum::middleware::from_fn_with_state(ctx.clone(), guard))
+            .with_state(ctx)
+    };
     let shutdown = app.shutdown.clone();
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, router)
@@ -554,6 +584,6 @@ pub async fn serve(app: Arc<App>) -> anyhow::Result<SocketAddr> {
             tracing::error!("web server failed: {e}");
         }
     });
-    tracing::info!("web UI on http://{addr}/");
+    tracing::info!(with_ui, "loopback server on http://{addr}/");
     Ok(addr)
 }

@@ -96,6 +96,7 @@ pub fn start_with(dirs: Dirs) -> Result<Started> {
     }
 
     let db = db::Db::open(&paths.db_file())?;
+    plex_offline_core::youtube::init(&db)?;
     db.requeue_interrupted()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

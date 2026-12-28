@@ -19,7 +19,8 @@ use mpv::MpvLib;
 use serde::Serialize;
 use session::{Active, PlayRequest, Reporter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

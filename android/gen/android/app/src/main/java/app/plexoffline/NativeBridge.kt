@@ -39,6 +39,11 @@ object NativeBridge {
     /** True once the Rust core runs in this process. */
     @JvmStatic external fun nativeIsCoreRunning(): Boolean
 
+    /** Private video library requests. The optional access token is short-lived and never logged. */
+    @JvmStatic external fun nativeVideo(request: String, access: String?): String?
+    @JvmStatic external fun nativeVideoHistory(fd: Int): Int
+    @JvmStatic external fun nativeVideoThumbnail(video: String): ByteArray?
+
     /**
      * Player callback (JSON of `player::native::NativePlayerEvent`, e.g.
      * `{"type":"progress","position_ms":1000,"duration_ms":60000,"paused":false}`).
@@ -168,15 +173,19 @@ object NativeBridge {
         return Background.openBatterySettings(ctx)
     }
 
+    @JvmStatic
+    fun regularVersion(): String? = appContext?.let { AppUpdate.installed(it)?.versionName }
+
     /**
      * Open the system installer for a downloaded app update (an APK in cache/updates/, shared
      * through the FileProvider). Android checks the signature and asks the user; if installs
      * from this app are not allowed yet it offers the setting. null = ok, else an error message.
      */
     @JvmStatic
-    fun installApk(path: String): String? {
+    fun installApk(path: String, separate: Boolean): String? {
         val ctx = appContext ?: return "not initialised"
         return try {
+            AppUpdate.validate(ctx, java.io.File(path), separate)?.let { return it }
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 ctx, "${ctx.packageName}.fileprovider", java.io.File(path))
             val i = Intent(Intent.ACTION_VIEW)
@@ -222,6 +231,14 @@ object NativeBridge {
             Log.w(TAG, "openUrl: $e")
             false
         }
+    }
+
+    @JvmStatic
+    fun openVideoLibrary(): Boolean {
+        val ctx = appContext ?: return false
+        return runCatching {
+            ctx.startActivity(Intent(ctx, VideoHubActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.isSuccess
     }
 
     /** null if the player can play, else a message for the user. */

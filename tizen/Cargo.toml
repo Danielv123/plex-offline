@@ -1,0 +1,45 @@
+[package]
+name = "plex-offline-tv"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+log = "0.4"
+plex_offline = { path = "..", features = ["tizen"] }
+qrcode = { version = "0.14", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-femtovg"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }
+tizenforge-app = { git = "https://github.com/TizenForge/platform.git" }
+tizenforge-media = { git = "https://github.com/TizenForge/platform.git" }
+tizenforge-slint = { git = "https://github.com/TizenForge/platform.git" }
+tizenforge-system = { git = "https://github.com/TizenForge/platform.git" }
+tizenforge-window = { git = "https://github.com/TizenForge/platform.git" }
+tizenforge-webview = { git = "https://github.com/TizenForge/platform.git" }
+urlencoding = "2"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+tempfile = "3"
+slint = { version = "=1.19.1", default-features = false, features = ["renderer-software"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
+panic = "abort"

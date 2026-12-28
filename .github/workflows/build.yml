@@ -1,6 +1,5 @@
-# Builds signed packages for every push to master and publishes them as a GitHub release
-# (tag v<major>.<minor>.<run number>). The apps' Settings -> App updates installs the latest one
-# (src/app/update.rs), so the asset names below are a contract with that code.
+# Builds desktop, signed Android and unsigned Samsung packages for GitHub Releases.
+# Settings -> App updates (src/app/update.rs) depends on the exact asset names below.
 #
 # Repository secrets (Android release signing; the same key as local release builds, see
 # tools/android-build.ps1 and README "Android"):
@@ -40,8 +39,10 @@ jobs:
       - name: Stamp version
         run: python tools/ci-version.py ${{ github.run_number }}
       - uses: Swatinem/rust-cache@v2
-      - name: Test
-        run: cargo test
+      - name: Test core and YouTube library
+        run: cargo test --features youtube
+      - name: Test embedded player controls
+        run: node --test tools/youtube-player.test.mjs tools/app-update.test.mjs
       - name: Package
         shell: pwsh
         run: |
@@ -96,14 +97,32 @@ jobs:
         run: |
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo tauri android build --apk --split-per-abi --target aarch64 --target x86_64
+          cd gen/android
+          bash gradlew :app:testUniversalDebugUnitTest -x :app:rustBuildUniversalDebug
       - name: Collect and verify
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir -p out
           apks=android/gen/android/app/build/outputs/apk
           cp "$(find $apks/arm64/release -name '*.apk' | head -1)" out/plex-offline-arm64-v8a.apk
           cp "$(find $apks/x86_64/release -name '*.apk' | head -1)" out/plex-offline-x86_64.apk
-          apksigner="$(ls -d $ANDROID_HOME/build-tools/*/ | sort -V | tail -1)apksigner"
-          for f in out/*.apk; do "$apksigner" verify --print-certs "$f" | grep -m1 'SHA-256'; done
+          python3 tools/android-verify-video.py out/*.apk
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          signer=$(sed -n 's/.*const val CERTIFICATE = "\([0-9a-f]*\)"/\1/p' android/gen/android/app/src/main/java/app/plexoffline/AppUpdate.kt)
+          test "${#signer}" -eq 64
+          IFS=. read -r major minor patch <<< "$RELEASE_VERSION"
+          code=$((major * 1000000 + minor * 1000 + patch))
+          for f in out/*.apk; do
+            "$build_tools/apksigner" verify --print-certs "$f" > cert.txt
+            # Build Tools 36 prints "Signer #1" and 37 prints "V2 Signer:".
+            # All signature schemes must agree on the one release certificate.
+            test "$(awk '/certificate SHA-256 digest:/ {print $NF}' cert.txt | sort -u)" = "$signer"
+            "$build_tools/aapt" dump badging "$f" > manifest.txt
+            grep -F "package: name='app.plexoffline' versionCode='$code' versionName='$RELEASE_VERSION'" manifest.txt
+            abi=${f#out/plex-offline-}
+            grep -Fx "native-code: '${abi%.apk}'" manifest.txt
+          done
       - name: Remove signing key
         if: always()
         run: rm -rf android/keystore
@@ -113,8 +132,40 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  samsung:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Prepare TV build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg unzip
+          python3 tools/ci-version.py ${{ github.run_number }}
+      - name: Test and build the ARM TV app
+        run: |
+          bash tools/tizen-build.sh test
+          bash tools/tizen-build.sh build
+          bash tools/tizen-build.sh smoke
+      - name: Verify the package and the offline installer
+        run: |
+          python3 tools/tizen-package.py --version "$RELEASE_VERSION" --kit --with-linux-cli
+          unzip -q dist/plex-offline-samsung-s95c.zip -d kit
+          bash kit/install-tv.sh --verify-only
+          cmp kit/plex-offline-tv-unsigned.tpk dist/plex-offline-tv-unsigned.tpk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: samsung
+          path: |
+            dist/plex-offline-samsung-s95c.zip
+            dist/plex-offline-tv-unsigned.tpk
+          if-no-files-found: error
+
   release:
-    needs: [version, windows, android]
+    needs: [version, windows, android, samsung]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -132,8 +183,11 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           cd out
+          for file in plex-offline.exe plex-offline-windows-x64.zip plex-offline-{arm64-v8a,x86_64}.apk plex-offline-samsung-s95c.zip plex-offline-tv-unsigned.tpk; do
+            test -s "$file"
+          done
           sha256sum * > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
           cd ..
           prev="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
           {
@@ -148,6 +202,7 @@ jobs:
             echo
             echo "Windows: plex-offline-windows-x64.zip (or Settings -> App updates)."
             echo "Android: plex-offline-arm64-v8a.apk for phones (x86_64 for emulators)."
+            echo "Samsung S95C: extract plex-offline-samsung-s95c.zip and follow README.md. Use the same TizenForge author certificate to update."
           } > notes.md
           gh release create "v$VERSION" out/* --target "$GITHUB_SHA" \
             --title "Plex Offline $VERSION" --notes-file notes.md --latest

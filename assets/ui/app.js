@@ -341,7 +341,7 @@ function renderStatus() {
     bar.appendChild(h('a', { class: 'item', href: '#/signin' }, 'Not signed in'));
   }
   const dlTxt = d.downloading ? d.downloading + ' downloading' + (d.speed_bps ? ' · ' + fmtBytes(d.speed_bps) + '/s' : '') : (d.queued ? d.queued + ' queued' + (d.blocked ? ' · ' + d.blocked : '') : 'Idle');
-  bar.appendChild(h(d.blocked ? 'a' : 'span', { class: 'item dl-sum' + (d.blocked && d.queued ? ' warn-text' : ''), href: d.blocked ? '#/downloads' : null }, dlTxt));
+  if (st.signed_in || d.queued || d.downloading) bar.appendChild(h(d.blocked ? 'a' : 'span', { class: 'item dl-sum' + (d.blocked && d.queued ? ' warn-text' : ''), href: d.blocked ? '#/downloads' : null }, dlTxt));
   if (d.failed) bar.appendChild(h('a', { class: 'item err-text', href: '#/downloads' }, d.failed + ' failed'));
   const cnt = (d.downloading || 0) + (d.queued || 0);
   const c = $('#dl-count');
@@ -1365,86 +1365,101 @@ function storageRow(s, st, f) {
     isAndroid() ? h('div', { class: 'help' }, 'Downloads are kept in the app’s own storage. Uninstalling the app deletes them.') : null];
 }
 
-/**
- * Settings → App updates: compares this version with the newest CI build on GitHub and installs
- * it (Windows: replaces the exe and restarts; Android: opens the system installer).
- */
+/** Settings → App updates. Preview can install the regular app alongside its own library. */
 function updateCard() {
   const box = h('div', { class: 'stack' });
   let timer = null;
   let lost = 0;
+  let restarting = false;
   const poll = (ms) => {
     clearTimeout(timer);
     timer = setTimeout(async () => {
       if (!box.isConnected) return;
       try { render(await api('/api/update')); lost = 0; }
-      catch (e) { lost++; renderLost(); }
-    }, ms || 1000);
+      catch (e) {
+        clear(box);
+        box.appendChild(h('div', { class: 'small muted' }, restarting
+          ? 'Restarting Plex Offline. You can close this tab when the new one opens.'
+          : 'Waiting for Plex Offline…'));
+        if (++lost < 60) poll(2000);
+        else box.appendChild(h('button', { type: 'button', class: 'btn small', onclick: () => poll(0) }, 'Retry'));
+      }
+    }, ms);
   };
-  // Windows restart: this page's session ends with the old process.
-  const renderLost = () => {
-    clear(box);
-    box.appendChild(h('div', null, 'Restarting into the new version…'));
-    box.appendChild(h('div', { class: 'small muted' }, 'Plex Offline opens in a new browser tab when it is ready. You can close this one.'));
-    if (lost < 60) poll(2000);
-  };
-  const check = act(async () => { render(await post('/api/update/check')); });
-  const install = act(async () => { await post('/api/update/install'); poll(300); });
+  const check = act(async () => {
+    const result = post('/api/update/check');
+    poll(300);
+    try { render(await result); } finally { if (box.isConnected) poll(300); }
+  });
+  const install = (u) => act(async () => {
+    const separate = u.target === 'android_preview';
+    if (separate && !await confirmDialog(
+      u.regular_version ? 'Update the regular app?' : 'Install the regular app?',
+      'Plex Offline and Preview have separate libraries. Your Preview downloads and settings stay in Preview.',
+      u.regular_version ? 'Update regular app' : 'Install regular app')) return;
+    await post(separate ? '/api/update/install-regular' : '/api/update/install');
+    poll(100);
+  });
+  const cancel = act(async () => { await post('/api/update/cancel'); poll(100); });
   const render = (u) => {
+    clearTimeout(timer);
     clear(box);
-    const busy = u.state === 'downloading' || u.state === 'checking' || u.state === 'restarting';
-    box.appendChild(h('div', null, 'This version: ' + (u.current || '?'),
-      u.checked_at ? h('span', { class: 'small muted' }, ' · checked ' + fmtAgo(u.checked_at * 1000)) : null));
+    restarting = u.state === 'restarting';
+    const busy = u.state === 'downloading' || u.state === 'checking' || restarting;
+    const preview = u.target === 'android_preview';
     const rel = u.latest;
-    if (u.state === 'checking') box.appendChild(h('div', { class: 'small muted' }, 'Checking for updates…'));
+    box.appendChild(h('div', null, (preview ? 'Preview ' : 'This version: ') + (u.current || '?'),
+      u.regular_version ? ' · Regular app ' + u.regular_version : '',
+      u.checked_at ? h('span', { class: 'small muted' }, ' · checked ' + fmtAgo(u.checked_at * 1000)) : null));
+    if (u.state === 'checking') box.appendChild(h('div', { class: 'small muted' }, 'Checking GitHub…'));
     if (u.state === 'downloading') {
       const pct = u.bytes_total ? Math.min(100, 100 * u.bytes_done / u.bytes_total) : 0;
       box.appendChild(h('div', null,
         h('div', { class: 'small' }, 'Downloading ' + (rel ? rel.version : 'update') + (u.bytes_total ? ' · ' + fmtBytes(u.bytes_done) + ' of ' + fmtBytes(u.bytes_total) : '')),
-        h('div', { class: 'bar', style: { maxWidth: '420px', marginTop: '4px' } }, h('i', { style: { width: pct.toFixed(1) + '%' } }))));
-    } else if (u.state === 'restarting') {
+        h('div', { class: 'bar', style: { maxWidth: '420px', marginTop: '4px' } }, h('i', { style: { width: pct.toFixed(1) + '%' } })),
+        h('button', { class: 'btn small', type: 'button', onclick: cancel }, 'Cancel download')));
+    } else if (restarting) {
       box.appendChild(h('div', null, 'Installed. Restarting into ' + (rel ? rel.version : 'the new version') + '…'));
-    } else if (u.state === 'installer_opened') {
-      box.appendChild(h('div', null, 'Follow the Android installer to finish the update.'));
-      box.appendChild(h('div', { class: 'small muted' }, 'If Android says this app may not install apps, allow it in the setting it offers, then tap Update again. Downloads continue after the update.'));
+    } else if (u.state === 'installer_opened' && u.available) {
+      box.appendChild(h('div', null, 'Follow the Android installer. If asked, allow installs from this app and try again.'));
     } else if (u.state === 'failed' && u.error) {
       box.appendChild(h('div', { class: 'small err-text' }, u.error));
     }
     if (rel && !busy) {
-      const link = h('a', { href: rel.url, target: '_blank', rel: 'noopener noreferrer', onclick: openExternal }, 'what’s new');
-      const when = rel.published_at ? ' (' + new Date(rel.published_at).toLocaleDateString() + ')' : '';
-      if (u.available) {
-        box.appendChild(h('div', null, h('b', null, 'Version ' + rel.version + ' is available'), when, ' · ', link));
-      } else if (rel.asset || !u.supported) {
-        box.appendChild(h('div', { class: 'small muted' }, 'Latest: ' + rel.version + when + (u.available ? '' : ' · you are up to date')));
-      } else {
-        box.appendChild(h('div', { class: 'small muted' }, 'Latest: ' + rel.version + when + ' has no package for this device yet.'));
-      }
+      const link = h('a', { href: rel.url, target: '_blank', rel: 'noopener noreferrer', onclick: openExternal }, 'What’s new');
+      let label = 'Latest release ' + rel.version;
+      if (!rel.asset && (u.supported || preview)) label += ' · No package for this device';
+      else if (u.available) label = (preview ? 'Regular app ' : 'Version ') + rel.version + ' available';
+      else if (u.supported) label += ' · Up to date';
+      box.appendChild(h('div', { class: 'small muted' }, label, ' · ', link));
     }
-    if (!u.supported) {
-      box.appendChild(h('div', { class: 'small muted' }, 'This build cannot update itself; get new versions from ',
-        h('a', { href: 'https://github.com/Danielv123/plex-offline/releases', target: '_blank', rel: 'noopener noreferrer', onclick: openExternal }, 'GitHub'), '.'));
+    if (preview) {
+      box.appendChild(h('div', { class: 'small muted' }, 'GitHub releases install separately. Your Preview library stays here.'));
+    } else if (!u.supported) {
+      box.appendChild(h('div', { class: 'small muted' }, 'This build cannot update itself. See ',
+        h('a', { href: 'https://github.com/Danielv123/plex-offline/releases', target: '_blank', rel: 'noopener noreferrer', onclick: openExternal }, 'GitHub releases'), '.'));
     }
     if (!busy) {
+      const label = preview ? (u.regular_version ? 'Update regular app' : 'Install regular app')
+        : u.state === 'failed' || u.state === 'installer_opened' ? 'Update again' : 'Update now';
       box.appendChild(h('div', { class: 'row' },
-        u.available && u.supported ? h('button', { class: 'btn primary small', type: 'button', onclick: install },
-          (u.state === 'failed' || u.state === 'installer_opened' ? 'Update again' : 'Update now') + (rel && rel.size ? ' (' + fmtBytes(rel.size) + ')' : '')) : null,
+        u.available && (u.supported || preview) ? h('button', { class: 'btn primary small', type: 'button', onclick: install(u) },
+          label + (rel && rel.size ? ' (' + fmtBytes(rel.size) + ')' : '')) : null,
         h('button', { class: 'btn small', type: 'button', onclick: check }, 'Check for updates')));
       if (u.available && u.supported) {
         box.appendChild(h('div', { class: 'small muted' }, isAndroid()
-          ? 'Downloads the new app and opens the Android installer. Your downloads and settings are kept.'
-          : 'Downloads the new version, then Plex Offline restarts and opens in a new tab. Your downloads and settings are kept.'));
+          ? 'Android will ask before installing. Your library and settings are kept.'
+          : 'Plex Offline will restart and open in a new tab. Your library and settings are kept.'));
       }
-    } else poll(u.state === 'restarting' ? 1500 : 700);
+    } else poll(restarting ? 1500 : 700);
   };
   (async () => {
     try {
       const u = await api('/api/update');
-      render(u);
-      // Check by itself when the last check is over an hour old.
-      if (!u.checked_at || Date.now() / 1000 - u.checked_at > 3600) {
-        if (u.state !== 'checking' && u.state !== 'downloading') render(await post('/api/update/check'));
-      }
+      if (u.state === 'idle' && (!u.checked_at || Date.now() / 1000 - u.checked_at > 3600)) {
+        render({ ...u, state: 'checking' });
+        await check();
+      } else render(u);
     } catch (e) { clear(box); box.appendChild(h('div', { class: 'small err-text' }, 'Could not load the update status: ' + e.message)); }
   })();
   return box;
@@ -1859,6 +1874,7 @@ async function confirmSize(bytes, what) {
 
 function renderAccount() {
   const el = clear($('#account'));
+  if (isAndroid()) el.appendChild(h('button', { class: 'btn small', onclick: act(() => post('/api/videos/open')) }, 'YouTube'));
   const a = S.auth;
   if (!a) return;
   if (!a.signed_in) {

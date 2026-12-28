@@ -2,6 +2,10 @@ target/
 /data/
 *.part
 /dev-secrets/
+Plex Offline YouTube.json
+subscriptions.csv
+watch-history.json
+client_secret*.apps.googleusercontent.com.json
 /dist/
 /tools/chaos/data/
 /tools/chaos/media/

@@ -235,6 +235,17 @@ impl Db {
             None => self.kv_delete("account_token"),
         }
     }
+
+    /// Clear both kinds of credentials together. Keep media, queues and watch history.
+    pub(crate) fn forget_account(&self) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("DELETE FROM kv WHERE key='account_token'", [])?;
+            tx.execute("DELETE FROM servers", [])?;
+            tx.commit()
+        })
+    }
+
     /// Stable client identifier for this installation (X-Plex-Client-Identifier).
     pub fn client_id(&self) -> Result<String> {
         if let Some(id) = self.kv_get("client_id")? {

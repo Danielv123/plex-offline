@@ -28,7 +28,7 @@ use limiter::RateLimiter;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -548,6 +548,11 @@ fn ahead_of(written: &Ranges, play: u64, read: Option<u64>) -> u64 {
 }
 
 impl DownloadManager {
+    /// App updates and TV videos share the Plex bandwidth limit, even when signed out.
+    pub fn bandwidth_limiter(&self) -> &limiter::RateLimiter {
+        &self.inner.limiter
+    }
+
     /// Wait (bounded) until every running transfer has exited. Called at shutdown after the
     /// app's shutdown token is cancelled, so the transfers' graceful path (flush buffered data,
     /// final fsync, record durable ranges) can complete before the runtime is torn down.
@@ -786,6 +791,7 @@ impl DownloadManager {
 
     /// Remove a download; if `delete_files`, also delete the local file, .part and subtitles.
     pub async fn remove(&self, app: &Arc<App>, id: i64, delete_files: bool) -> Result<()> {
+        anyhow::ensure!(!delete_files || app.platform.media_available(), "Reconnect the media drive");
         let Some(d) = app.db.download(id)? else {
             return Ok(());
         };
@@ -816,6 +822,7 @@ impl DownloadManager {
             app.player.source_changed(app, &r, "The download was removed.");
         }
         if delete_files {
+            anyhow::ensure!(app.platform.media_available(), "Reconnect the media drive");
             let item = app.db.item(&r)?;
             // Only paths recorded for THIS item: never a recomputed name, which may belong to
             // another item after disambiguation.
@@ -1394,6 +1401,9 @@ enum Move {
 /// NAS or USB drive that is not mounted yet: a missing drive is not a deleted file. A file is
 /// only considered deleted when its folder is reachable.
 fn reconcile(app: &Arc<App>) -> Result<Option<usize>> {
+    if !app.platform.media_available() {
+        return Ok(None);
+    }
     let media_dir = PathBuf::from(app.settings().media_dir);
     if !media_dir.is_dir() {
         return Ok(None);
@@ -1401,6 +1411,9 @@ fn reconcile(app: &Arc<App>) -> Result<Option<usize>> {
     let mut fixed = 0;
     let mut deferred = false;
     for d in app.db.downloads()? {
+        if !app.platform.media_available() {
+            return Ok(None);
+        }
         let r = ItemRef {
             server_id: d.server_id.clone(),
             rating_key: d.rating_key.clone(),
@@ -1669,7 +1682,9 @@ async fn scheduler(app: Arc<App>, inner: Arc<Inner>, mut reconciled: bool) {
             .unwrap_or(true)
         {
             last_maintenance = Some(Instant::now());
-            retry_pending_deletes(&app).await;
+            if app.platform.media_available() {
+                retry_pending_deletes(&app).await;
+            }
             retry_failed(&app);
         }
         app.downloads.prune_live();
@@ -1783,7 +1798,7 @@ async fn resume_low_space(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) {
 /// Start queued downloads up to the concurrency limit. Returns how long until the next
 /// backoff expires (so the loop wakes in time).
 fn schedule(app: &Arc<App>, inner: &Arc<Inner>, s: &Settings) -> Result<Duration> {
-    let held = inner.held.load(Ordering::SeqCst);
+    let held = inner.held.load(Ordering::SeqCst) || !app.platform.media_available();
     let watched: HashSet<ItemRef> = lock(&inner.watched).keys().cloned().collect();
     let gate = network::gate(s.wifi_only, *lock(&inner.network), held);
     // Only the played file may run on a metered network, and only if the user said so.
@@ -2528,6 +2543,7 @@ fn forget_route(inner: &Inner, server_id: &str, failed_base: Option<&str>) {
 /// items with the same name (same movie on two servers, "Movies" + "4K Movies") get
 /// " [<ratingKey>]" (then also a short server id) appended.
 fn target_path(app: &App, item: &Item) -> Result<PathBuf> {
+    anyhow::ensure!(app.platform.media_available(), "Reconnect the media drive");
     let r = item.item_ref();
     if let Some(p) = &item.local_path {
         return Ok(PathBuf::from(p));
@@ -3049,6 +3065,7 @@ async fn save_thumb(
         _ => backend.fetch_bytes(app, &r.server_id, thumb).await?,
     };
     let tmp = naming::part_path(dest);
+    anyhow::ensure!(app.platform.media_available(), "Reconnect the media drive");
     tokio::fs::write(&tmp, &bytes).await?;
     tokio::fs::rename(&tmp, dest).await?;
     app.db

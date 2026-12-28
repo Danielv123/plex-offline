@@ -1,0 +1,6 @@
+tools/tizen-build.sh text eol=lf
+tools/install-tv.sh text eol=lf
+tizen/runtime/*.py text eol=lf
+tizen/runtime/*.rs text eol=lf
+tizen/runtime/NOTICE text eol=lf
+src/youtube/player.html text eol=lf

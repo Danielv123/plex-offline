@@ -1,6 +1,6 @@
 [package]
 name = "plex-offline-android"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Plex Offline for Android (Tauri 2 shell around plex_offline_core)"
 publish = false
@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-plex_offline = { path = ".." }
+plex_offline = { path = "..", features = ["youtube"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["full"] }

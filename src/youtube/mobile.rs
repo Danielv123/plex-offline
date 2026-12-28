@@ -1,0 +1,462 @@
+//! Android JNI contract. The UI and WorkManager use the same library even
+//! when a shared link starts the process without a Tauri window.
+use super::{drive, feed, history, player_html, playlist, valid_id, Api, Clip};
+use crate::db::Db;
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Request {
+    State,
+    Status,
+    Page {
+        view: feed::View,
+    },
+    Channel {
+        id: String,
+    },
+    Follow {
+        id: String,
+        name: String,
+        on: bool,
+    },
+    Search {
+        videos: Vec<feed::Video>,
+    },
+    Import {
+        csv: String,
+    },
+    Position {
+        id: String,
+    },
+    Saved {
+        ids: Vec<String>,
+    },
+    Record {
+        clip: Clip,
+        position: i64,
+        duration: i64,
+        ended: bool,
+        native: bool,
+    },
+    Mark {
+        clip: Clip,
+        watched: bool,
+    },
+    Embed {
+        id: String,
+        position: i64,
+        package: String,
+    },
+    Connect {
+        devices: bool,
+    },
+    Disable,
+    EnablePlaylist,
+    DisablePlaylist,
+    SyncPlaylist,
+    Disconnect,
+    Clear,
+    Refresh {
+        force: bool,
+    },
+    Sync,
+}
+
+pub struct Library {
+    db: Db,
+    api: Api,
+    account: Mutex<()>,
+    refreshing: Mutex<()>,
+    playlists: Mutex<()>,
+}
+
+struct Grant<'a> {
+    api: &'a Api,
+    token: &'a str,
+}
+
+impl playlist::Transport for Grant<'_> {
+    async fn list(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        self.api.get(path, params, self.token).await
+    }
+
+    async fn add(&self, path: &str, part: &str, body: Value) -> Result<Value> {
+        self.api
+            .send(
+                self.api
+                    .http
+                    .post(format!("{}/{path}", self.api.youtube))
+                    .query(&[("part", part)])
+                    .json(&body),
+                self.token,
+            )
+            .await
+    }
+}
+
+impl Library {
+    pub fn new(db: Db) -> Result<Self> {
+        Ok(Self {
+            db,
+            api: Api::new()?,
+            account: Mutex::new(()),
+            refreshing: Mutex::new(()),
+            playlists: Mutex::new(()),
+        })
+    }
+
+    pub async fn handle(&self, input: &str, access: Option<&str>) -> String {
+        let request = serde_json::from_str::<Request>(input);
+        let result = match request {
+            Ok(r) => self.request(r, access).await,
+            Err(_) => Err(anyhow::anyhow!("Invalid video request")),
+        };
+        match result {
+            Ok(data) => data.to_string(),
+            Err(e) => {
+                let msg = e.to_string();
+                let safe = if msg.len() > 120
+                    || msg.contains("://")
+                    || msg.contains('\n')
+                    || access.is_some_and(|t| !t.is_empty() && msg.contains(t))
+                {
+                    "Video library unavailable"
+                } else {
+                    &msg
+                };
+                json!({"error":safe}).to_string()
+            }
+        }
+    }
+
+    async fn verified(&self, token: Option<&str>) -> Result<String> {
+        let (owner, _) = feed::account(&self.db)?.context("Connect YouTube first")?;
+        let (id, _) = self
+            .api
+            .identity(token.context("Reconnect your Google account")?)
+            .await?;
+        ensure!(owner == id, "Select the connected YouTube account");
+        Ok(id)
+    }
+
+    async fn request(&self, r: Request, access: Option<&str>) -> Result<Value> {
+        use Request::*;
+        let db = &self.db;
+        match r {
+            State | Status => {
+                let (id, name) = feed::account(db)?.unwrap_or_default();
+                let playlist =
+                    !id.is_empty() && db.kv_get(history::SYNC)?.as_deref() == Some(id.as_str());
+                let queue = if playlist {
+                    history::pending(db, &id)?.len()
+                } else {
+                    0
+                };
+                let mut value = json!({"account":id,"name":name,"sync":drive::enabled(db,&id)?,
+                    "playlist":playlist,"queue":queue,
+                    "playlist_id":db.kv_get(history::PLAYLIST)?.unwrap_or_default(),
+                    "pending":drive::pending(db)?,"last":db.kv_get(drive::STATUS)?.unwrap_or_default()});
+                if matches!(r, State) {
+                    value["channels"] = serde_json::to_value(feed::channels(db)?)?;
+                }
+                return Ok(value);
+            }
+            Page { view } => return Ok(json!({"videos":feed::list(db,view)?})),
+            Channel { id } => return Ok(json!({"videos":feed::channel(db,&id)?})),
+            Follow { id, name, on } => feed::follow(db, &id, &name, on)?,
+            Import { csv } => {
+                let channels = feed::takeout(csv.as_bytes())?;
+                return Ok(json!({"added":feed::import(db,&channels)?}));
+            }
+            Search { videos } => {
+                feed::remember_search(db, &videos)?;
+                let mut hits = vec![];
+                for video in videos.into_iter().filter(|v| valid_id(&v.id)) {
+                    let h = history::lookup(db, &video.id)?;
+                    hits.push(feed::Card {
+                        video,
+                        public: true,
+                        subscribed: false,
+                        watched: h.as_ref().is_some_and(|e| e.watched),
+                        seen: h.as_ref().map_or(0, |e| e.seen),
+                        position: h.as_ref().map_or(0, |e| e.position),
+                        duration: h.map_or(0, |e| e.duration),
+                        reason: String::new(),
+                    });
+                }
+                return Ok(json!({"videos":hits}));
+            }
+            Position { id } => return Ok(json!({"history":history::lookup(db,&id)?})),
+            Saved { ids } => {
+                ensure!(
+                    ids.len() <= 500 && ids.iter().all(|id| valid_id(id)),
+                    "Invalid video list"
+                );
+                let ids = serde_json::to_string(&ids)?;
+                let mut rows = json!({});
+                db.with(|c| {
+                    let mut query=c.prepare("SELECT id,position,watched FROM tv_video_history
+                        WHERE id IN (SELECT value FROM json_each(?1))")?;
+                    let mut cursor=query.query([ids])?;
+                    while let Some(row)=cursor.next()? {
+                        let key:String=row.get(0)?;
+                        rows[key]=json!({"position":row.get::<_,i64>(1)?,"watched":row.get::<_,bool>(2)?});
+                    }
+                    Ok(())
+                })?;
+                return Ok(rows);
+            }
+            Record {
+                clip,
+                position,
+                duration,
+                ended,
+                native,
+            } => {
+                ensure!(
+                    (0..=604_800_000).contains(&position) && (0..=604_800_000).contains(&duration),
+                    "Invalid video time"
+                );
+                if native {
+                    history::record(db, &clip, position, duration, ended)?
+                } else {
+                    history::embedded(db, &clip, position, duration, ended)?
+                }
+                let pending = drive::pending(db)? || (ended && db.kv_get(history::SYNC)?.is_some());
+                return Ok(json!({"pending":pending}));
+            }
+            Mark { clip, watched } => {
+                history::mark(db, &clip, watched)?;
+                return Ok(json!({"pending":drive::pending(db)?}));
+            }
+            Embed {
+                id,
+                position,
+                package,
+            } => return Ok(json!({"html":player_html(&id,position,&package)?})),
+            Refresh { force } => {
+                let _guard = self
+                    .refreshing
+                    .try_lock()
+                    .map_err(|_| anyhow::anyhow!("Already refreshing"))?;
+                let owner = match access {
+                    Some(_) => Some(self.verified(access).await?),
+                    None => None,
+                };
+                return Ok(serde_json::to_value(
+                    self.api
+                        .refresh(db, owner.as_deref().zip(access), force)
+                        .await?,
+                )?);
+            }
+            SyncPlaylist => {
+                let _guard = self.playlists.lock().await;
+                let Some(owner) = db.kv_get(history::SYNC)? else {
+                    return Ok(json!({"queue":0}));
+                };
+                if !history::pending(db, &owner)?.is_empty() {
+                    ensure!(
+                        self.verified(access).await? == owner,
+                        "Check your YouTube account"
+                    );
+                    let grant = Grant {
+                        api: &self.api,
+                        token: access.context("Reconnect Google")?,
+                    };
+                    let watched = playlist::Watched::new(db, &self.account, &grant);
+                    tokio::time::timeout(Duration::from_secs(60), watched.sync(&owner))
+                        .await
+                        .context("Playlist sync timed out")??;
+                }
+                return Ok(json!({"queue":history::pending(db,&owner)?.len()}));
+            }
+            _ => {
+                let _guard = self.account.lock().await;
+                match r {
+                    Connect { devices } => {
+                        let (id, name) =
+                            self.api.identity(access.context("Connect Google")?).await?;
+                        feed::connect(db, &id, &name)?;
+                        if devices {
+                            drive::enable(db, &id)?;
+                        }
+                    }
+                    Disconnect => {
+                        playlist::disable(db)?;
+                        drive::disable(db, true)?;
+                        feed::disconnect(db)?;
+                    }
+                    EnablePlaylist => {
+                        let owner = self.verified(access).await?;
+                        let grant = Grant {
+                            api: &self.api,
+                            token: access.context("Reconnect Google")?,
+                        };
+                        let watched = playlist::Watched::new(db, &self.account, &grant);
+                        tokio::time::timeout(Duration::from_secs(60), watched.enable(&owner))
+                            .await
+                            .context("Playlist setup timed out")??;
+                    }
+                    DisablePlaylist => playlist::disable(db)?,
+                    Disable => drive::disable(db, false)?,
+                    Clear => history::clear(db)?,
+                    Sync => {
+                        if db.kv_get(drive::ENABLED)?.is_none() {
+                            return Ok(json!({"changed":0}));
+                        }
+                        let id = self.verified(access).await?;
+                        let changes = tokio::time::timeout(
+                            Duration::from_secs(45),
+                            drive::sync(db, &self.api, &id, access.context("Reconnect Google")?),
+                        )
+                        .await
+                        .context("Device sync timed out")??;
+                        return Ok(json!({"changed":changes,"pending":drive::pending(db)?}));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(json!({}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::{Query, State},
+        http::{HeaderMap, StatusCode},
+        routing::get,
+        Json, Router,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+    use tokio::net::TcpListener;
+
+    const OWNER: &str = "UC0000000000000000000000";
+    const OTHER: &str = "UC1111111111111111111111";
+    const ID: &str = "v12345678_A";
+
+    async fn request(lib: &Library, op: Value, token: Option<&str>) -> Value {
+        serde_json::from_str(&lib.handle(&op.to_string(), token).await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mobile_playlist_retries_only_real_local_completions_and_respects_disconnect(
+    ) -> Result<()> {
+        let db = Db::open_in_memory()?;
+        crate::youtube::init(&db)?;
+        let mut lib = Library::new(db.clone())?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        lib.api.youtube = format!("http://{}", listener.local_addr()?);
+        let list = json!({"id":"PL-local","snippet":{"channelId":OWNER,"title":playlist::NAME,
+            "description":playlist::DESCRIPTION},"status":{"privacyStatus":"private"}});
+        let router = Router::new()
+            .route(
+                "/channels",
+                get(|headers: HeaderMap| async move {
+                    let account = if headers["authorization"] == "Bearer correct" {
+                        OWNER
+                    } else {
+                        OTHER
+                    };
+                    Json(json!({"items":[{"id":account,"snippet":{"title":"Demo"}}]}))
+                }),
+            )
+            .route(
+                "/playlists",
+                get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    assert!(q.contains_key("mine") || q["id"] == "PL-local");
+                    Json(json!({"items":[list]}))
+                }),
+            )
+            .route(
+                "/playlistItems",
+                get(
+                    |State(n): State<Arc<AtomicUsize>>,
+                     Query(q): Query<HashMap<String, String>>| async move {
+                        assert_eq!(q["playlistId"], "PL-local");
+                        assert_eq!(q["videoId"], ID);
+                        if n.load(Ordering::SeqCst) > 0 {
+                            Json(json!({"items":[{"id":"already-present"}]}))
+                        } else {
+                            Json(json!({"items":[]}))
+                        }
+                    },
+                )
+                .post(
+                    |State(n): State<Arc<AtomicUsize>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        assert_eq!(headers["authorization"], "Bearer correct");
+                        assert_eq!(body["snippet"]["resourceId"]["videoId"], ID);
+                        n.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                ),
+            )
+            .with_state(count.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let token = Some("correct");
+        let clip = json!({"id":ID,"title":"Sample"});
+        let complete = json!({"op":"record","clip":clip,"position":10000,"duration":10000,"ended":true,"native":true});
+        let status = json!({"op":"status"});
+        assert_eq!(
+            request(&lib, json!({"op":"connect","devices":false}), token).await,
+            json!({})
+        );
+        assert_eq!(
+            request(&lib, complete.clone(), None).await["pending"],
+            false
+        );
+        assert!(
+            request(&lib, json!({"op":"enable_playlist"}), Some("elsewhere"))
+                .await
+                .get("error")
+                .is_some()
+        );
+        assert_eq!(
+            request(&lib, json!({"op":"enable_playlist"}), token).await,
+            json!({})
+        );
+        let enabled = request(&lib, status.clone(), None).await;
+        assert_eq!(enabled["queue"], 0);
+        assert_eq!(enabled["playlist"], true);
+        assert_eq!(enabled["sync"], false);
+        request(&lib, json!({"op":"mark","clip":clip,"watched":true}), None).await;
+        assert_eq!(request(&lib, status.clone(), None).await["queue"], 0);
+        assert_eq!(request(&lib, complete.clone(), None).await["pending"], true);
+        let sync = json!({"op":"sync_playlist"});
+        assert!(request(&lib, sync.clone(), Some("elsewhere"))
+            .await
+            .get("error")
+            .is_some());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(request(&lib, sync.clone(), token)
+            .await
+            .get("error")
+            .is_some());
+        assert_eq!(request(&lib, status.clone(), None).await["queue"], 1);
+        assert_eq!(request(&lib, sync.clone(), token).await["queue"], 0);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        request(&lib, complete, None).await;
+        request(&lib, json!({"op":"disconnect"}), None).await;
+        assert_eq!(request(&lib, status, None).await["playlist"], false);
+        assert!(history::pending(&db, OWNER)?.is_empty());
+        assert_eq!(request(&lib, sync, token).await["queue"], 0);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+}

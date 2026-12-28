@@ -48,7 +48,7 @@ pub struct TransferConfig {
     pub space_check_interval: Duration,
     /// Live free-space reserve (the setting, updated while transfers run); overrides
     /// `min_free_bytes` when set.
-    pub min_free_live: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    pub min_free_live: Option<std::sync::Arc<crate::atomic::AtomicU64>>,
     /// Backoff for slow-to-heal conditions (scheduler `LongRetry`): base doubling to cap.
     pub long_backoff_base: Duration,
     pub long_backoff_cap: Duration,
@@ -492,8 +492,10 @@ impl SpeedGuard {
         if self.min_bps == 0 {
             return None;
         }
-        let now = Instant::now();
-        let throttled = self.throttled(limiter);
+        self.sample(received, self.throttled(limiter), Instant::now())
+    }
+
+    fn sample(&mut self, received: u64, throttled: bool, now: Instant) -> Option<String> {
         if let Some((t, r, was)) = self.last {
             if !was && !throttled {
                 self.active.0 += now.duration_since(t).as_secs_f64();
@@ -501,9 +503,14 @@ impl SpeedGuard {
             }
         }
         self.last = Some((now, received, throttled));
-        self.samples.push_back(self.active);
+        if self.samples.back() != Some(&self.active) {
+            self.samples.push_back(self.active);
+        }
         let win = self.window.as_secs_f64();
-        while self.samples.len() > 2 && self.active.0 - self.samples[0].0 > win {
+        // Keep the sample just before the window starts until its successor
+        // also spans the window. Otherwise a little timer jitter can leave
+        // every sample too young for slow-route detection.
+        while self.samples.len() > 2 && self.active.0 - self.samples[1].0 >= win {
             self.samples.pop_front();
         }
         if self.active.0 < win {
@@ -511,7 +518,7 @@ impl SpeedGuard {
         }
         let (t0, b0) = *self.samples.front()?;
         let age = self.active.0 - t0;
-        if age < win * 0.9 {
+        if age <= 0.0 || age < win {
             return None;
         }
         let bps = (self.active.1 - b0) as f64 / age;
@@ -525,6 +532,24 @@ impl SpeedGuard {
             None
         }
     }
+}
+
+#[test]
+fn slow_route_meter_spans_jittered_samples_and_ignores_throttling() {
+    let mut meter = SpeedGuard::new(&TransferConfig {
+        min_speed_bps: 1024, slow_window: Duration::from_millis(400), ..Default::default()
+    });
+    let t = Instant::now();
+    for n in 0..4 {
+        assert!(meter.sample(n, false, t + Duration::from_millis(n * 101)).is_none());
+    }
+    for n in 4..20 {
+        assert!(meter.sample(n, true, t + Duration::from_millis(n * 101)).is_none());
+    }
+    assert_eq!(meter.samples.len(), 4);
+    assert!(meter.sample(20, false, t + Duration::from_millis(2020)).is_none());
+    assert!(meter.sample(21, false, t + Duration::from_millis(2121)).is_some());
+    assert!(meter.sample(4096, false, t + Duration::from_millis(2222)).is_none());
 }
 
 /// Single-stream transfer (also the fallback when a server ignores Range segments).

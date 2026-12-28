@@ -98,10 +98,13 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/languages", get(languages_api))
         .route("/api/platform", get(platform_info))
         .route("/api/open-url", post(open_url))
+        .route("/api/videos/open", post(open_video_library))
         .route("/api/battery-settings", post(battery_settings))
         .route("/api/update", get(update_get))
         .route("/api/update/check", post(update_check))
         .route("/api/update/install", post(update_install))
+        .route("/api/update/install-regular", post(update_install_regular))
+        .route("/api/update/cancel", post(update_cancel))
         .route("/api/events", get(events))
 }
 
@@ -215,7 +218,7 @@ fn clear_pending_pin(app: &std::sync::Arc<crate::app::App>, id: i64) {
 }
 
 /// Id of the PIN the background checker is polling (0 = none).
-static PIN_POLLER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static PIN_POLLER: crate::atomic::AtomicI64 = crate::atomic::AtomicI64::new(0);
 
 /// Check the pending PIN in the background until it is approved, replaced or expired, so the
 /// sign-in finishes without the sign-in page staying open.
@@ -2319,32 +2322,35 @@ async fn battery_settings(State(ctx): State<Ctx>) -> ApiResult {
 // ======================= app updates (app/update.rs) =======================
 
 async fn update_get(State(ctx): State<Ctx>) -> ApiResult {
-    Ok(Json(json!(ctx.app.updates.status(&ctx.app))))
+    Ok(Json(json!(ctx.app.updates.status_for(&ctx.app))))
 }
 
 /// Ask GitHub for the latest release (waits for the answer).
 async fn update_check(State(ctx): State<Ctx>) -> ApiResult {
-    let s = ctx.app.updates.check(&ctx.app).await?;
-    Ok(Json(json!(s)))
+    // Keep the shared state live if the user leaves Settings during the request.
+    let app = ctx.app.clone();
+    tokio::spawn(async move { app.updates.check().await })
+        .await.map_err(|_| ApiError::bad("Update check interrupted"))?;
+    update_get(State(ctx)).await
 }
 
 /// Download, verify and install the release found by the last check, in the background; poll
 /// `GET /api/update` for progress. Windows restarts into the new version, Android opens the
 /// system installer.
 async fn update_install(State(ctx): State<Ctx>) -> ApiResult {
-    let app = ctx.app.clone();
-    let st = app.updates.status(&app);
-    if !st.supported {
-        return Err(ApiError::bad("this version of the app cannot update itself"));
-    }
-    if !st.available {
-        return Err(ApiError::bad("no newer version found; check for updates first"));
-    }
-    tokio::spawn(async move {
-        if let Err(e) = app.updates.install(&app).await {
-            app.notice("error", format!("Update failed: {e:#}"));
-        }
-    });
+    ctx.app.updates.start(&ctx.app, crate::app::update::Action::Install)
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn update_install_regular(State(ctx): State<Ctx>) -> ApiResult {
+    ctx.app.updates.start(&ctx.app, crate::app::update::Action::InstallRegular)
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn update_cancel(State(ctx): State<Ctx>) -> ApiResult {
+    ctx.app.updates.cancel();
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2355,6 +2361,11 @@ async fn platform_info(State(ctx): State<Ctx>) -> ApiResult {
 #[derive(Deserialize)]
 struct OpenUrlBody {
     url: String,
+}
+
+async fn open_video_library(State(ctx): State<Ctx>) -> ApiResult {
+    blocking(move || ctx.app.platform.open_video_library()).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Open an https link in the user's browser (apps whose UI runs in an embedded webview).

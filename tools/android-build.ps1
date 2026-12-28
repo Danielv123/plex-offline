@@ -2,6 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\android-build.ps1                  # debug, x86_64 (emulator)
 #   powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Target aarch64  # debug, phones
+#   powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Target aarch64 -Preview # separate test app
 #   powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Target x86_64 -Install [-Device emulator-5556]
 #   powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Release         # signed per-ABI APKs (arm64 + x86_64)
 #   powershell -ExecutionPolicy Bypass -File tools\android-build.ps1 -Release -Aab    # + an AAB for Play
@@ -15,6 +16,7 @@
 # Needs: JDK 17/21, Android SDK (platform 36, build-tools) + NDK, Rust android targets, tauri-cli 2.
 param(
     [string[]]$Target = @(),
+    [switch]$Preview,
     [switch]$Release,
     [switch]$Aab,
     [switch]$Install,
@@ -22,6 +24,7 @@ param(
     [string]$JavaHome = ""
 )
 $ErrorActionPreference = "Stop"
+if ($Preview -and ($Release -or $Aab)) { throw "-Preview is only for debug APKs" }
 $root = Split-Path -Parent $PSScriptRoot
 if ($Target.Count -eq 0) { $Target = if ($Release) { @("aarch64", "x86_64") } else { @("x86_64") } }
 
@@ -90,15 +93,19 @@ if ($Aab) { $tauriArgs += "--aab" }
 foreach ($t in $Target) { $tauriArgs += @("--target", $t) }
 
 $started = Get-Date
+$oldPreview = $env:PLEX_OFFLINE_PREVIEW
 Push-Location (Join-Path $root "android")
 try {
+    $env:PLEX_OFFLINE_PREVIEW = if ($Preview) { "1" } else { "0" }
     & cargo @tauriArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo tauri android build failed ($LASTEXITCODE)" }
 } finally {
+    $env:PLEX_OFFLINE_PREVIEW = $oldPreview
     Pop-Location
 }
 
 $profile = if ($Release) { "release" } else { "debug" }
+$artifact = if ($Preview) { "preview" } else { $profile }
 $outputs = Join-Path $root "android\gen\android\app\build\outputs"
 $outDir = Join-Path $root "android\target\apk"
 New-Item -ItemType Directory -Force $outDir | Out-Null
@@ -110,10 +117,14 @@ $copied = @()
 $fresh = Get-ChildItem (Join-Path $outputs "apk") -Recurse -Filter "*.apk" |
     Where-Object { $_.LastWriteTime -ge $started.AddSeconds(-5) -and $_.FullName -match "\\$profile\\" }
 foreach ($f in $fresh) {
+    if ($Preview) {
+        $meta = Get-Content -LiteralPath (Join-Path $f.DirectoryName "output-metadata.json") -Raw | ConvertFrom-Json
+        if ($meta.applicationId -ne "app.plexoffline.preview") { throw "Preview application ID was not applied" }
+    }
     $flavor = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $f.FullName))
     $name = if ($flavor -eq "universal") { ($Target -join "+") } elseif ($abiOf.ContainsKey($flavor)) { $abiOf[$flavor] } else { $flavor }
     $suffix = if ($f.Name -match "unsigned") { "-unsigned" } else { "" }
-    $dest = Join-Path $outDir "plex-offline-$name-$profile$suffix.apk"
+    $dest = Join-Path $outDir "plex-offline-$name-$artifact$suffix.apk"
     Copy-Item $f.FullName $dest -Force
     $copied += Get-Item $dest
 }
@@ -140,5 +151,6 @@ if ($Install) {
     Write-Host "Installing $($apk.Name) on $deviceAbi"
     & $adb @dev install -r $apk.FullName
     if ($LASTEXITCODE -ne 0) { throw "adb install failed (a release build cannot replace a debug build: uninstall first)" }
-    & $adb @dev shell am start -n app.plexoffline/.MainActivity
+    if ($Preview) { Write-Host "Installed Plex Offline Preview" }
+    else { & $adb @dev shell am start -n app.plexoffline/.MainActivity }
 }

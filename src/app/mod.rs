@@ -43,7 +43,7 @@ impl App {
         Self::with_platform(db, paths, platform::default_platform())
     }
 
-    /// App with a platform supplied by the shell (Android).
+    /// App with a platform supplied by the Android or Samsung TV shell.
     pub fn with_platform(
         db: Db,
         paths: Paths,
@@ -57,7 +57,7 @@ impl App {
             sync: sync::SyncService::new(),
             subs: subs::SubtitleService::new(),
             player: player::Player::new(),
-            updates: update::Updater::new(),
+            updates: update::Updater::new(platform.update_target()),
             platform,
             db,
             paths,
