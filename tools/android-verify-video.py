@@ -12,6 +12,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / "android/gen/android/app/build/generated/videoRuntime/res/raw/ytdlp"
+READER = ROOT / "android/gen/android/app/src/main/assets/youtube-reader"
 PAGE = 16 * 1024
 
 # Commons Compress 1.12 ExtraFieldUtils registers each of these reflectively
@@ -74,6 +75,15 @@ def check_zip_fields(apk, code, dexdump):
 
 def verify(apk, runtime, dexdump=None):
     with ZipFile(apk) as z:
+        require("assets/omni.ja" in z.namelist(), f"{apk} is missing GeckoView resources")
+        require("assets/licenses/geckoview/NOTICE" in z.namelist(), f"{apk} missing GeckoView notice")
+        require(not any(n.startswith(("assets/reader-fixture/", "assets/public-cards/")) for n in z.namelist()),
+                f"{apk} contains browser test fixtures")
+        for name in ("manifest.json", "cards.js", "reader.js"):
+            # Git may check out CRLF on Windows and LF in the release job.
+            data = z.read(f"assets/youtube-reader/{name}").replace(b"\r\n", b"\n")
+            require(data == (READER / name).read_bytes().replace(b"\r\n", b"\n"),
+                    f"{apk} has stale reader asset {name}")
         # Release builds shorten resource paths. Compare content with the
         # checksum-verified Gradle output, independent of the resource name.
         require(any(f.filename.startswith("res/") and f.file_size == len(runtime)
@@ -85,7 +95,9 @@ def verify(apk, runtime, dexdump=None):
             require(any(marker in dex for dex in code), f"{apk} is missing installer code {marker!r}")
         for marker in (b"Lapp/plexoffline/VideoWorker;", b"po-progress:", b"--ffmpeg-location",
                        b"Lapp/plexoffline/VideoHubActivity;", b"Lapp/plexoffline/VideoPlaybackActivity;",
-                       b"Lapp/plexoffline/VideoEntryActivity;", b"begin_interval", b"refresh_shelf",
+                       b"Lapp/plexoffline/VideoEntryActivity;", b"Lapp/plexoffline/VideoWebSelectionActivity;",
+                       b"Lapp/plexoffline/VideoReaderActivity;", b"reader@plexoffline.app", b"plex_video_reader",
+                       b"Open in Plex Offline", b"begin_interval", b"refresh_shelf",
                        b"sync_youtube", b"enable_report", b"youtube_history", b"onVideoFeedsChanged",
                        b"Lapp/plexoffline/VideoSyncWorker;", b"nativeVideoHistory", b"nativeVideoThumbnail", b"videoDiagnostics",
                        b"youtube.readonly", b"drive.appdata"):
@@ -95,7 +107,8 @@ def verify(apk, runtime, dexdump=None):
         require(abis and abis <= {"arm64-v8a", "x86_64"}, f"Unexpected release ABIs in {apk}: {abis}")
         checked = 0
         for abi in abis:
-            for lib in ("plex_offline_android_lib", "ffmpeg", "python", "qjs", "ffmpeg.zip", "python.zip"):
+            for lib in ("plex_offline_android_lib", "ffmpeg", "python", "qjs", "ffmpeg.zip", "python.zip",
+                        "mozglue", "xul"):
                 require(f"lib/{abi}/lib{lib}.so" in libs, f"{apk} is missing {lib} for {abi}")
         for name in sorted(libs):
             data = z.read(name)

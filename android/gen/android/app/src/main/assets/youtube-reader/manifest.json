@@ -1,0 +1,39 @@
+{
+  "manifest_version": 2,
+  "name": "Plex Offline video cards",
+  "version": "1.1",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "reader@plexoffline.app"
+    }
+  },
+  "permissions": [
+    "geckoViewAddons",
+    "nativeMessaging",
+    "nativeMessagingFromContent"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://m.youtube.com/",
+        "https://m.youtube.com/?*",
+        "https://m.youtube.com/feed/subscriptions",
+        "https://m.youtube.com/feed/subscriptions?*",
+        "https://m.youtube.com/feed/history",
+        "https://m.youtube.com/feed/history?*",
+        "https://www.youtube.com/",
+        "https://www.youtube.com/?*",
+        "https://www.youtube.com/feed/subscriptions",
+        "https://www.youtube.com/feed/subscriptions?*",
+        "https://www.youtube.com/feed/history",
+        "https://www.youtube.com/feed/history?*"
+      ],
+      "js": [
+        "cards.js",
+        "reader.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

@@ -449,11 +449,12 @@ mod android {
         mut env: JNIEnv,
         _class: JClass,
         video: JString,
+        persist: jboolean,
     ) -> jni::sys::jbyteArray {
         guard("nativeVideoThumbnail", std::ptr::null_mut(), || {
             let mut load = || -> Option<_> {
                 let id: String = env.get_string(&video).ok()?.into();
-                let image = plex_offline_core::youtube::thumb::load(APP.get()?, &id);
+                let image = plex_offline_core::youtube::thumb::load_card(APP.get()?, &id, persist != 0);
                 let bytes = RT.get()?.block_on(image).ok()?;
                 Some(env.byte_array_from_slice(&bytes).ok()?.into_raw())
             };

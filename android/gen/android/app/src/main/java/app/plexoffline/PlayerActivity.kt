@@ -77,7 +77,7 @@ import java.util.Locale
  * pause/resume/seek, and exactly one `ended` per request (eof | stopped | error). Leaving the
  * player (back, closing PiP, the activity going away) is `stopped` at the current position.
  */
-@UnstableApi
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class PlayerActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "PlexOffline"

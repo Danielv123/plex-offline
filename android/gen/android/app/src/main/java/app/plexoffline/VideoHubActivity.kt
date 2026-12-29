@@ -29,6 +29,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.edit
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,12 +39,11 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executor
 import java.util.concurrent.Future
 
-/** Native YouTube inbox. The only web content is the explicitly opened official player. */
+/** Native library with separate browser and optional Google API account actions. */
 class VideoHubActivity : AppCompatActivity() {
     private enum class Tab(val label: String, val shelf: String? = null) {
         SUBSCRIPTIONS("Subscriptions"), RECOMMENDED("Home"), CONTINUE("Continue"), HISTORY("History"),
@@ -54,16 +54,20 @@ class VideoHubActivity : AppCompatActivity() {
     private lateinit var list: RecyclerView
     private lateinit var empty: ScrollView
     private lateinit var emptyTitle: TextView
-    private lateinit var connect: MaterialButton
+    private lateinit var webPage: MaterialButton
     private lateinit var accountButton: MaterialButton
     private lateinit var importButton: MaterialButton
     private lateinit var findButton: MaterialButton
     private lateinit var unfollowButton: MaterialButton
     private lateinit var progress: ProgressBar
     private lateinit var filter: MaterialButton
+    private lateinit var source: MaterialButton
     private lateinit var refresh: MaterialButton
     private val tabs = linkedMapOf<Tab, MaterialButton>()
-    private val cards = VideoCards({ play(it) }, { options(it) })
+    private val cards = VideoCards({ video ->
+        if (!video.saved && preferWeb()) VideoWeb.watch(this, video.id, video.position)
+        else play(video)
+    }, ::options)
     private var tab = Tab.SUBSCRIPTIONS
     private var channel: String? = null
     private var search: JSONArray? = null
@@ -81,6 +85,34 @@ class VideoHubActivity : AppCompatActivity() {
     private var lastForegroundRefresh = 0L
     private var scrollToTop = false
     private val connection by viewModels<VideoConnection>()
+    private val feeds by viewModels<VideoFeeds>()
+    private val browserResult = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val requested = feeds.opening
+        feeds.opening = null
+        feeds.initial = false
+        val data = result.data
+        val page = VideoFeed.named(data?.getStringExtra(VideoReaderActivity.FEED))
+        val valid = result.resultCode == RESULT_OK && page != null && (requested == null || page == requested) &&
+            data?.getLongExtra(VideoReaderActivity.REVISION, -1) == VideoFeeds.generation(this)
+        val rows = if (!valid) null else runCatching {
+            JSONArray(data?.getStringExtra(VideoReaderActivity.ROWS).orEmpty()).takeIf { VideoFeeds.checked(it) != null }
+        }.getOrNull()
+        if (page != null && rows != null) {
+            val setup = data?.getBooleanExtra(VideoReaderActivity.SETUP, false) == true
+            if (setup || feeds.connected) {
+                feeds.accept(page, rows, setup)
+                feeds.live = true
+                show(Tab.entries.first { it.name.lowercase() == page.view }, checkFeed = false)
+            }
+        } else {
+            if (requested != null) feeds.interrupted(requested)
+            if (requested != null && VideoDiagnostics.reader == VideoDiagnostics.Reader.LOADING) {
+                VideoDiagnostics.feed(requested, VideoDiagnostics.Reader.CANCELLED)
+            }
+            if (result.resultCode == RESULT_OK) message("Could not read YouTube videos")
+            load()
+        }
+    }
     private var connectionDialog: AlertDialog? = null
     private var searchTask: Future<*>? = null
     private val searchTimeout = Runnable {
@@ -92,21 +124,10 @@ class VideoHubActivity : AppCompatActivity() {
     private val takeout = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri?.scheme != "content") return@registerForActivityResult
         val ctx = applicationContext
-        run(VideoAccount.network, {
-            val bytes = ByteArrayOutputStream()
-            checkNotNull(ctx.contentResolver.openInputStream(uri)).use { input ->
-                val buffer = ByteArray(16 * 1024)
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n <= 0) break
-                    if (bytes.size() + n > 2 * 1024 * 1024) throw VideoAccount.Problem("Choose a subscriptions CSV under 2 MiB")
-                    bytes.write(buffer, 0, n)
-                }
-            }
-            VideoAccount.call(ctx, "import") { put("csv", bytes.toString("UTF-8")) }.getInt("added")
-        }) { result ->
+        run(VideoAccount.network, { VideoTakeout.subscriptions(ctx, uri) }) { result ->
             result.onSuccess { count ->
                 message("Added $count channels")
+                feeds.live = false
                 show(Tab.SUBSCRIPTIONS)
                 refresh(false)
             }.onFailure { message(error(it, "Could not import subscriptions")) }
@@ -115,16 +136,10 @@ class VideoHubActivity : AppCompatActivity() {
     private val activityImport = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri?.scheme != "content") return@registerForActivityResult
         val ctx = applicationContext
-        run(VideoAccount.network, {
-            check(NativeBridge.ensureCore(ctx))
-            checkNotNull(ctx.contentResolver.openFileDescriptor(uri, "r")).use { document ->
-                if (document.statSize > 128L * 1024 * 1024)
-                    throw VideoAccount.Problem("Choose a history file under 128 MiB")
-                NativeBridge.nativeVideoHistory(document.fd).also { check(it >= 0) }
-            }
-        }) { result ->
+        run(VideoAccount.network, { VideoTakeout.history(ctx, uri) }) { result ->
             result.onSuccess {
                 message(if (it > 0) "Imported $it YouTube views" else "History already up to date")
+                feeds.live = false
                 show(Tab.HISTORY)
             }.onFailure { message(error(it, "Choose watch-history.json from Google Takeout")) }
         }
@@ -229,18 +244,35 @@ class VideoHubActivity : AppCompatActivity() {
                 }
             })
         }, -1, -2)
-        filter = button("Channels") { if (channel != null || search != null) show(tab) else channels() }
+        filter = button("Channels") {
+            val feed = selectedFeed()
+            when {
+                channel != null || search != null -> show(tab, checkFeed = false)
+                feed != null -> readFeed(feed, auto = false)
+                else -> channels()
+            }
+        }
+        source = button("Live feeds") {
+            if (!feeds.connected) connectFeeds() else {
+                feeds.live = !feeds.live
+                show(if (VideoFeed.named(tab.name.lowercase()) == null) Tab.SUBSCRIPTIONS else tab)
+                if (!feeds.live) refresh(false)
+            }
+        }
         refresh = button("Refresh") {
+            val feed = selectedFeed()
             when {
                 relatedId != null -> related(relatedId!!, relatedTitle.orEmpty())
                 search != null -> submit()
                 channel != null -> refreshChannel(true)
+                feed != null -> readFeed(feed)
                 tab.shelf != null && channel == null -> refreshShelf(true)
                 else -> refresh(true)
             }
         }
         root.addView(row().apply {
             place(filter, 1f)
+            place(source, margin = 8)
             place(refresh, margin = 8)
         }, -1, -2)
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -259,7 +291,10 @@ class VideoHubActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD; textSize = 21f; gravity = Gravity.CENTER
             setTextColor(Color.WHITE); setPadding(dp(8), 0, dp(8), dp(16))
         }
-        connect = button("Connect YouTube") { authorize(false) }
+        webPage = button("") {
+            val feed = selectedFeed()
+            if (feed == null) connectFeeds() else readFeed(feed)
+        }
         importButton = button("Import subscriptions") { importChannels() }
         findButton = button("Find a channel") {
             input.requestFocus()
@@ -278,7 +313,7 @@ class VideoHubActivity : AppCompatActivity() {
             addView(LinearLayout(this@VideoHubActivity).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 addView(emptyTitle)
-                addView(connect)
+                addView(webPage)
                 addView(importButton)
                 addView(findButton)
                 addView(unfollowButton)
@@ -295,6 +330,7 @@ class VideoHubActivity : AppCompatActivity() {
         }
         if (savedInstanceState == null) {
             intent.getStringExtra("videoId")?.takeIf(VideoLink::validId)?.let { id ->
+                feeds.initial = false
                 input.setText(VideoLink.url(id))
                 input.post { if (!isFinishing && !isDestroyed) submit() }
             }
@@ -315,7 +351,7 @@ class VideoHubActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         load()
-        if (connection.busy) return
+        if (connection.busy || selectedFeed() != null) return
         if (channel != null) refreshChannel(false)
         if (tab.shelf != null && search == null && channel == null) refreshShelf(false)
         if (!refreshed || SystemClock.elapsedRealtime() - lastForegroundRefresh > 90_000) {
@@ -324,8 +360,16 @@ class VideoHubActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPostResume() {
+        super.onPostResume()
+        if (feeds.initial) {
+            feeds.initial = false
+            selectedFeed()?.let { if (feeds.get(it)?.current() != true) readFeed(it) }
+        }
+    }
+
     private fun back() {
-        if (cancelSearch()) load() else if (channel != null || search != null) show(tab) else finish()
+        if (cancelSearch()) load() else if (channel != null || search != null) show(tab, checkFeed = false) else finish()
     }
 
     private fun cancelSearch(): Boolean {
@@ -348,7 +392,7 @@ class VideoHubActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun show(t: Tab) {
+    private fun show(t: Tab, checkFeed: Boolean = true) {
         generation++
         restoringPosition = -1
         channel = null
@@ -360,6 +404,7 @@ class VideoHubActivity : AppCompatActivity() {
         scrollToTop = true
         load()
         if (t.shelf != null) refreshShelf(false)
+        if (checkFeed) selectedFeed()?.let { if (feeds.get(it)?.current() != true) readFeed(it) }
     }
 
     private fun message(text: String) {
@@ -377,7 +422,7 @@ class VideoHubActivity : AppCompatActivity() {
 
     private fun busy() {
         val checking = (channel ?: tab.shelf) in fetchingShelves && search == null
-        val fetching = checking || (online && tab.shelf == null && channel == null && search == null)
+        val fetching = checking || (online && selectedFeed() == null && tab.shelf == null && channel == null && search == null)
         progress.visibility = if (fetching || loading || connection.busy) View.VISIBLE else View.INVISIBLE
         refresh.isEnabled = !fetching && !loading && !connection.busy
     }
@@ -388,6 +433,9 @@ class VideoHubActivity : AppCompatActivity() {
         val active = tab
         val id = channel
         val hits = search
+        val page = selectedFeed()
+        val snapshot = page?.let(feeds::get)
+        val revision = VideoFeeds.generation(this)
         loading = true
         busy()
         for ((t, b) in tabs) {
@@ -401,6 +449,10 @@ class VideoHubActivity : AppCompatActivity() {
             val data = when {
                 hits != null -> VideoAccount.call(ctx, "search") { put("videos", hits) }
                 id != null -> VideoAccount.call(ctx, "channel") { put("id", id) }
+                page != null -> VideoAccount.call(ctx, "reader") {
+                    put("view", page.view)
+                    put("videos", snapshot?.videos ?: JSONArray())
+                }
                 active.shelf != null -> VideoAccount.call(ctx, "saved_shelf") { put("shelf", active.shelf) }
                 else -> VideoAccount.call(ctx, "page") { put("view", active.name.lowercase()) }
             }
@@ -408,11 +460,12 @@ class VideoHubActivity : AppCompatActivity() {
             val saved = VideoStore.get(ctx).all().filter { it.state == OfflineVideo.State.READY }.mapTo(hashSetOf()) { it.id }
             val rows = List(result.length()) { i ->
                 val item = result.getJSONObject(i)
-                HubVideo.parse(item, item.getString("id") in saved)
+                HubVideo.parse(item, item.getString("id") in saved, reader = page != null)
             }
             Triple(current, rows, data.optJSONObject("status"))
         }) { result ->
             if (ticket != generation) return@run
+            if (revision != VideoFeeds.generation(this)) { load(); return@run }
             loading = false
             busy()
             val (current, rows, shelfStatus) = result.getOrElse {
@@ -420,6 +473,9 @@ class VideoHubActivity : AppCompatActivity() {
                 return@run
             }
             state = current
+            if (page != null && snapshot != null && !snapshot.interrupted) {
+                VideoDiagnostics.feed(page, VideoDiagnostics.Reader.DISPLAYED, rows.size)
+            }
             val signedIn = state.optString("account").isNotEmpty()
             if (!signedIn && active.shelf != null) {
                 show(Tab.SUBSCRIPTIONS)
@@ -430,13 +486,17 @@ class VideoHubActivity : AppCompatActivity() {
             val subs = current.optJSONObject("subscriptions")
             val history = current.optJSONObject("history_feed")
             val serverHome = (home?.optInt("count") ?: 0) > 0
-            tabs[Tab.RECOMMENDED]?.text = if (serverHome) "Home" else "Picks"
+            tabs[Tab.RECOMMENDED]?.text = if (feeds.live || serverHome) "Home" else "Picks"
+            source.text = if (feeds.live) "On device" else "Live feeds"
             val names = following()
             filter.text = when {
                 id != null -> "‹  " + (names.find { it.optString("id") == id }?.optString("name")
                     ?: rows.firstOrNull()?.author?.takeIf { it.isNotBlank() } ?: "Channels")
                 relatedId != null -> "‹  Related to " + relatedTitle.orEmpty()
                 hits != null -> "‹  Search results"
+                page != null && snapshot == null -> "YouTube"
+                page != null && snapshot?.current() != true -> "Cached  ·  " + rows.size
+                page != null -> "YouTube  ·  " + rows.size
                 shelfStatus != null && shelfStatus.optString("problem").isNotEmpty() ->
                     if (rows.isEmpty()) "Channels  ·  YouTube unavailable" else "Channels  ·  Cached"
                 shelfStatus != null -> "Channels  ·  " + rows.size + " videos"
@@ -465,23 +525,25 @@ class VideoHubActivity : AppCompatActivity() {
             }
             list.isVisible = rows.isNotEmpty()
             empty.isVisible = rows.isEmpty()
-            val discover = id == null && hits == null && (active == Tab.SUBSCRIPTIONS || active == Tab.RECOMMENDED)
-            connect.isVisible = discover && current.optString("account").isEmpty()
+            val discover = page == null && id == null && hits == null && (active == Tab.SUBSCRIPTIONS || active == Tab.RECOMMENDED)
+            webPage.isVisible = page != null || (!feeds.connected && id == null && hits == null && (discover || active == Tab.HISTORY))
+            webPage.text = if (page == null) "Connect YouTube" else "Refresh " + page.label
             importButton.isVisible = discover
             findButton.isVisible = discover || hits != null
             unfollowButton.isVisible = id != null && names.any { it.optString("id") == id && it.optBoolean("local") }
             emptyTitle.text = when {
+                page != null -> "No videos loaded"
                 hits != null -> "No videos found"
                 id != null -> if (id in fetchingShelves) "Checking channel…" else "No recent uploads"
                 active.shelf in fetchingShelves -> "Checking YouTube…"
                 !shelfStatus?.optString("problem").isNullOrEmpty() -> shelfStatus?.optString("problem")
                 active.shelf != null -> if ((shelfStatus?.optLong("updated") ?: 0L) > 0) "No videos here" else "YouTube unavailable"
                 active == Tab.CONTINUE -> "No videos in progress"
-                active == Tab.HISTORY -> "No watch history"
+                active == Tab.HISTORY -> if (signedIn) "No watch history" else "No history on this device"
                 active == Tab.RECOMMENDED && names.isEmpty() -> "Follow a channel for recommendations"
                 active == Tab.RECOMMENDED -> if (online) "Checking recommendations…" else "No new recommendations"
                 online && (names.isNotEmpty() || current.optString("account").isNotEmpty()) -> "Checking subscriptions…"
-                names.isEmpty() -> "No subscriptions yet"
+                names.isEmpty() -> if (signedIn) "No subscriptions yet" else "No local subscriptions"
                 else -> "No recent uploads"
             }
         }
@@ -490,6 +552,68 @@ class VideoHubActivity : AppCompatActivity() {
     private fun following(): List<JSONObject> {
         val channels = state.optJSONArray("channels") ?: return emptyList()
         return List(channels.length()) { channels.getJSONObject(it) }
+    }
+
+    private fun selectedFeed(): VideoFeed? =
+        if (feeds.live && channel == null && search == null) VideoFeed.named(tab.name.lowercase()) else null
+
+    private fun readFeed(page: VideoFeed, setup: Boolean = false, auto: Boolean = true) {
+        if (feeds.opening != null || isFinishing || isDestroyed) return
+        feeds.opening = page
+        runCatching {
+            browserResult.launch(VideoReaderActivity.feed(this, page, setup, auto))
+        }.onFailure {
+            feeds.opening = null
+            message("YouTube reader unavailable")
+        }
+    }
+
+    private fun connectFeeds() {
+        val initial = VideoFeed.named(tab.name.lowercase()) ?: VideoFeed.SUBSCRIPTIONS
+        AlertDialog.Builder(this).setTitle("Connect live YouTube feeds?")
+            .setMessage("Sign in on YouTube, then tap Use live feeds. Plex Offline reads video cards and progress when you open Home, Subscriptions or History. Sign-in stays in the built-in browser.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Open YouTube") { _, _ ->
+                if (feeds.connected) {
+                    feeds.disconnect()
+                    VideoThumbnails.clear()
+                    cards.submitList(emptyList())
+                }
+                readFeed(initial, setup = true)
+            }
+            .show()
+    }
+
+    private fun clearReader() {
+        AlertDialog.Builder(this).setTitle("Clear YouTube browser data?")
+            .setMessage("Sign out of the built-in browser and remove live feeds here. Saved videos, local bookmarks and other browsers stay unchanged.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Clear") { _, _ ->
+                feeds.disconnect()
+                VideoThumbnails.clear()
+                cards.submitList(emptyList())
+                show(Tab.SUBSCRIPTIONS, checkFeed = false)
+                VideoReaderActivity.clear(applicationContext) { success ->
+                    message(if (success) "YouTube browser cleared" else "Could not clear browser data. Please retry.")
+                }
+            }.show()
+    }
+
+    private fun browseWeb() {
+        choices("YouTube in browser", VideoWeb.Page.entries.map { page ->
+            page.label to { VideoWeb.open(this, page) }
+        })
+    }
+
+    private fun preferWeb() = getSharedPreferences("video-library", MODE_PRIVATE)
+        .getBoolean("webPlayback", false)
+
+    private fun chooseOnlinePlayer() {
+        AlertDialog.Builder(this).setTitle("Online player")
+            .setSingleChoiceItems(arrayOf("Plex Offline", "YouTube web"), if (preferWeb()) 1 else 0) { dialog, index ->
+                getSharedPreferences("video-library", MODE_PRIVATE).edit { putBoolean("webPlayback", index == 1) }
+                dialog.dismiss()
+            }.setNegativeButton("Cancel", null).show()
     }
 
     private fun channels() {
@@ -533,10 +657,12 @@ class VideoHubActivity : AppCompatActivity() {
 
     private fun importChannels() {
         AlertDialog.Builder(this).setTitle("Import subscriptions?")
-            .setMessage("Choose subscriptions.csv from Google Takeout. New channels will be followed on this device.")
+            .setMessage("Choose a Google Takeout ZIP or subscriptions.csv. New channels will be followed on this device.")
+            .setNeutralButton("Takeout") { _, _ -> VideoWeb.takeout(this) }
             .setNegativeButton("Cancel", null).setPositiveButton("Choose file") { _, _ ->
                 runCatching {
-                    takeout.launch(arrayOf("text/*", "application/csv", "application/octet-stream", "application/vnd.ms-excel"))
+                    takeout.launch(arrayOf("text/*", "application/csv", "application/octet-stream", "application/vnd.ms-excel",
+                        "application/zip", "application/x-zip-compressed"))
                 }.onFailure { message("File picker unavailable") }
             }.show()
     }
@@ -642,10 +768,12 @@ class VideoHubActivity : AppCompatActivity() {
 
     private fun importHistory() {
         AlertDialog.Builder(this).setTitle("Import YouTube views?")
-            .setMessage("Choose watch-history.json from Google Takeout. The latest 500 views stay on this device for history and recommendations. Existing resume times stay unchanged.")
+            .setMessage("Choose watch-history.json or a Takeout ZIP with JSON history. The latest 500 views inform local recommendations. Resume times stay unchanged.")
+            .setNeutralButton("Takeout") { _, _ -> VideoWeb.takeout(this) }
             .setNegativeButton("Cancel", null).setPositiveButton("Choose file") { _, _ ->
                 runCatching {
-                    activityImport.launch(arrayOf("application/json", "application/octet-stream", "text/*"))
+                    activityImport.launch(arrayOf("application/json", "application/octet-stream", "text/*",
+                        "application/zip", "application/x-zip-compressed"))
                 }.onFailure { message("File picker unavailable") }
             }.show()
     }
@@ -773,7 +901,8 @@ class VideoHubActivity : AppCompatActivity() {
 
     private fun play(v: HubVideo, mode: String = if (v.saved) "saved" else if (v.public) "stream" else "embed") {
         startActivity(Intent(this, VideoPlaybackActivity::class.java)
-            .putExtra("id", v.id).putExtra("title", v.title).putExtra("mode", mode))
+            .putExtra("id", v.id).putExtra("title", v.title).putExtra("mode", mode)
+            .putExtra("resume", v.position))
     }
 
     private fun choices(title: String, items: List<Pair<String, () -> Unit>>) {
@@ -808,6 +937,8 @@ class VideoHubActivity : AppCompatActivity() {
                 })
             }
             add("YouTube player" to { play(v, "embed") })
+            val web = if (v.position >= 1000) "Resume on YouTube web  ·  ${v.time}" else "Play on YouTube web"
+            add(web to { VideoWeb.watch(this@VideoHubActivity, v.id, v.position); Unit })
             add("Related videos" to { related(v.id, v.title) })
             if (v.public && !v.saved) add("Download…" to { library(v.id) })
             if (v.public && v.channel.isNotEmpty() && v.author.isNotBlank()) {
@@ -832,7 +963,7 @@ class VideoHubActivity : AppCompatActivity() {
             add((if (v.watched) "Mark unwatched" else "Mark watched") to { mark(!v.watched) })
             if (v.position > 0L) add("Reset progress" to { mark(false) })
             add("Open in YouTube" to {
-                val link = VideoLink.url(v.id) + if (v.position > 0) "&t=" + v.position / 1000 + "s" else ""
+                val link = VideoLink.resumeUrl(v.id, v.position)
                 if (!VideoEntryActivity.openExternal(this@VideoHubActivity, link)) message("YouTube is unavailable")
                 Unit
             })
@@ -848,7 +979,7 @@ class VideoHubActivity : AppCompatActivity() {
                 .setNegativeButton("Cancel", null).setPositiveButton("Confirm") { _, _ ->
                     run(VideoAccount.network, {
                         VideoAccount.call(ctx, op) { if (op == "youtube_history") put("on", false) }
-                        if (op == "disconnect") VideoDiagnostics.signIn = VideoDiagnostics.Status(VideoConnection.Result.DISCONNECTED)
+                        if (op == "disconnect") VideoDiagnostics.apiSignIn = VideoDiagnostics.Status(VideoConnection.Result.DISCONNECTED)
                         VideoSyncWorker.enable(ctx, VideoAccount.enabled(VideoAccount.call(ctx, "status")))
                         if (op == "clear" || op == "disconnect") VideoThumbnails.clear()
                         if (op == "clear") VideoStore.get(ctx).clearPositions()
@@ -858,13 +989,17 @@ class VideoHubActivity : AppCompatActivity() {
                     }
                 }.show()
         }
-        choices(name.ifEmpty { "YouTube account" }, buildList {
+        choices(if (name.isEmpty()) "YouTube account" else "YouTube API  ·  $name", buildList {
+            if (feeds.connected) {
+                add("Change YouTube account…" to { connectFeeds() })
+            } else add("Connect live feeds…" to { connectFeeds() })
+            add("Clear YouTube browser data…" to { clearReader() })
+            add("Other browser…" to { browseWeb() })
+            val player = if (preferWeb()) "YouTube web" else "Plex Offline"
+            add("Online player  ·  $player" to { chooseOnlinePlayer() })
             add("Import subscriptions…" to { importChannels() })
             add("Import watch history…" to { importHistory() })
-            if (name.isEmpty()) {
-                add("Connect YouTube" to { authorize(false) })
-                add("Google setup…" to connection::setup)
-            } else {
+            if (state.optString("account").isNotEmpty()) {
                 if (state.optBoolean("remote_history")) {
                     val progress = state.optJSONObject("progress")
                     val queue = progress?.optInt("queued") ?: 0
@@ -961,14 +1096,24 @@ class VideoHubActivity : AppCompatActivity() {
                     stop("disconnect", "Disconnect YouTube?", "Remove Google subscriptions and synced progress. Local follows, imports and videos stay on this device. Manage access in your Google account.")
                 })
             }
-            add("Clear watch history…" to {
-                stop("clear", "Clear watch history?", "Remove local history, search results and pending updates. Turn off device sync and YouTube history sharing. Existing Drive files and YouTube history stay unchanged.")
+            add("Clear device history…" to {
+                stop("clear", "Clear device history?", "Remove local history, search results and pending updates. Turn off device sync and YouTube history sharing. Existing Drive files and YouTube history stay unchanged.")
             })
             add("Premium downloads in YouTube" to {
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/feed/downloads"))) }
                     .onFailure { message("YouTube is unavailable") }
                 Unit
             })
+            if (state.optString("account").isEmpty()) {
+                add("Advanced API sync…" to {
+                    AlertDialog.Builder(this@VideoHubActivity).setTitle("Optional Google API sync")
+                        .setMessage("Drive sync, private playlists and experimental playback reporting require a registered Google Cloud project. Live feeds work without it.")
+                        .setNegativeButton("Cancel", null)
+                        .setNeutralButton("Google setup") { _, _ -> connection.setup() }
+                        .setPositiveButton("Connect API") { _, _ -> authorize(false) }.show()
+                    Unit
+                })
+            }
         })
     }
 
@@ -982,11 +1127,7 @@ class VideoHubActivity : AppCompatActivity() {
         connectionDialog = null
         val active = connection.busy
         accountButton.isEnabled = !active
-        connect.isEnabled = !active
-        connect.text = when (step) {
-            VideoConnection.Checking -> "Checking YouTube channel…"
-            else -> if (active) "Connecting…" else "Connect YouTube"
-        }
+        accountButton.text = if (active) "Connecting…" else "Account"
         busy()
         when (step) {
             VideoConnection.Setup -> googleSetup()
@@ -995,7 +1136,7 @@ class VideoHubActivity : AppCompatActivity() {
             }
             is VideoConnection.Failed -> {
                 val detail = step.issue.detail + (step.code?.let { "\n\nGoogle status $it" } ?: "")
-                connectionDialog = AlertDialog.Builder(this).setTitle("YouTube authorization incomplete")
+                connectionDialog = AlertDialog.Builder(this).setTitle("YouTube API authorization incomplete")
                     .setMessage(detail)
                     .setNegativeButton("Close") { _, _ -> connection.acknowledge() }
                     .setNeutralButton("Google setup") { _, _ -> connection.setup() }
@@ -1008,8 +1149,8 @@ class VideoHubActivity : AppCompatActivity() {
                 message(when {
                     step.request.playlist -> "Private playlist sync enabled"
                     step.request.reporting -> "Sharing future playback with YouTube"
-                    step.request.devices -> "YouTube connected · Device sync enabled"
-                    else -> "YouTube connected"
+                    step.request.devices -> "YouTube API connected · Device sync enabled"
+                    else -> "YouTube API connected"
                 })
                 show(Tab.SUBSCRIPTIONS)
                 refresh(!step.request.playlist)

@@ -13,7 +13,7 @@
 # first release build with a random password stored next to it (keystore.properties); both are
 # git-ignored. BACK THEM UP: an update only installs over an app signed with the same key.
 #
-# Needs: JDK 17/21, Android SDK (platform 36, build-tools) + NDK, Rust android targets, tauri-cli 2.
+# Needs: JDK 17/21, Android SDK (platforms 36 and 37.2, build-tools) + NDK, Rust android targets, tauri-cli 2.
 param(
     [string[]]$Target = @(),
     [switch]$Preview,

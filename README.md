@@ -113,7 +113,7 @@ See `ARCHITECTURE.md` for the design.
 1. **Windows** runs Rust and JavaScript tests and packages the app.
 2. **Android** builds signed release APKs for arm64 and x86_64, runs unit tests and checks the signer and version.
 3. **Samsung** runs the ARM tests, builds the unsigned TPK and verifies the video runtime and offline S95C installation kit.
-4. **Release** publishes the six packages, `SHA256SUMS` and the commit messages since the previous release.
+4. **Release** publishes the six packages, `SHA256SUMS` and the commit messages since the previous release on `master`. A manual run on another branch produces the same test artifacts, including signed APKs, and leaves the latest release unchanged.
 
 `tools/ci-version.py` stamps the same version into all three Cargo manifests, their lockfiles and the Tauri configuration. Run 42 on the 0.3 line produces `v0.3.42`. Run 1000 rolls over to `v0.4.0` so Android's version code keeps increasing.
 
@@ -132,14 +132,33 @@ The same core runs in an Android app (Tauri 2, in `android/`, package `app.plexo
 
 Open **YouTube** in the header or long-press the app icon and choose **YouTube** on a supported launcher. No Plex login is needed. Android can offer the app for individual YouTube links. If available, choose the domains under **App info → Open by default**. A link opens video options. **Share → Plex Offline** still opens the download form.
 
-Search for a public video and tap **⋮** for **Related videos**, **More from** or **Follow**. Search, related videos and public channel pages use the shared Rust client without a Google account. You can also import your channels from [Google Takeout](https://takeout.google.com/).
+#### Live feeds without Google Cloud
 
-- **Subscriptions** shows the account feed in YouTube order when available, then adds missing uploads from followed channels. **Channels** filters the list. Local follows work independently. The app caches up to 8 MiB of thumbnails and checks up to three public channel feeds at a time.
-- **Home** shows the signed-in recommendations YouTube returns. **Picks** appears when the app uses local ranking based on uploads, public search results, watch history and popular videos. Local ranking skips viewed and in-progress videos.
-- **Watch later** and **Liked videos** appear after connecting a channel. They refresh when opened. Swipe across the tab row on a narrow screen. The app opens cached results first. **Refresh** requests up to three pages of a feed, with a limit of 200 videos. A failed refresh keeps the last successful copy for up to 30 days.
+1. Open **YouTube → Live feeds → Open YouTube**. Complete Google's sign-in inside the built-in browser. Its profile is separate from Chrome and the official YouTube app.
+2. Check that YouTube shows your own videos, then tap **Use live feeds**. If Google returns to a different page, tap **Open Subscriptions**. If you have no subscriptions, close the reader and start from **History** or **Picks** instead. Use **Sign in** if YouTube asks you to reconnect.
+3. Open **Subscriptions**, **Home** or **History**. The selected YouTube page opens in the foreground. Once video cards load, the app returns to its native list in YouTube's order. Tap **Refresh** to check again. Within 90 seconds, switching back to a tab reuses the list. To include more videos, tap the video count, scroll the page and tap **Show … videos**. The reader handles up to 120 distinct videos per page.
+4. Tap a card to play or **⋮** to choose a player or save an eligible video. **On device** returns to local follows, Picks and device history. **Live feeds** switches back. **Account → Clear YouTube browser data…** clears the built-in profile and live lists. Local bookmarks and saved videos remain.
+
+The reader uses the video links, titles, channel labels, durations and progress bars displayed on those three pages. It keeps the lists in memory while the hub is open. It does not verify which account YouTube selected. Google may decline sign-in, a page may be empty, or a YouTube layout change may prevent reading a list. Closing a failed refresh keeps the previous list marked **Cached** if one is available.
+
+To check a connection, open each tab and compare its first few cards with your YouTube account. **Settings → Copy diagnostics** includes a **YouTube native feeds** line with each tab's last result and card count for this app session. It omits video IDs, titles and account details. **YouTube API connected** refers only to the optional Google API setup below.
+
+For playback with your YouTube account, choose **Account → Online player → YouTube web**. With live feeds connected, this uses the built-in browser profile. A single card's **⋮ → Resume on YouTube web** sends the video ID and whole seconds. YouTube manages its own history there. A displayed progress bar gives an approximate resume time. An exact local bookmark or reset takes priority. Native downloads and playback receive no browser credentials or Premium access. Offline plays stay local unless you separately set up a sync option below.
+
+**Account → Other browser…** opens a separate browser profile. In a supported Custom Tab use **⋮ → Open in Plex Offline** on a video page to open its Stream and Download form. Ordinary browser sharing works too. Signing into that browser does not connect live feeds.
+
+#### On-device library
+
+Search for a public video and tap **⋮** for **Related videos**, **More from** or **Follow**. Search, related videos and public channel pages use the shared Rust client without a Google account. For your own channels, choose **Account → Import subscriptions… → Takeout** and export the subscriptions from [YouTube and YouTube Music](https://takeout.google.com/settings/takeout/custom/youtube). Choose JSON for history if you want to import views too.
+
+- **Subscriptions** refreshes uploads from locally followed or imported channels. With optional API sync it shows available account results in YouTube order first. **Channels** filters the list. The app caches up to 8 MiB of thumbnails and checks up to three public channel feeds at a time.
+- **Picks** ranks uploads, public search results and popular videos using local history. It skips viewed and in-progress videos. With optional API sync, **Home** appears when YouTube returns recommendations.
+- **Watch later** and **Liked videos** are available under **Account → Other browser…**. Native tabs appear after connecting a channel through API sync. They refresh when opened. Swipe across the tab row on a narrow screen. The app opens cached results first. **Refresh** requests up to three pages of an API feed, with a limit of 200 videos. A failed refresh keeps the last successful copy for up to 30 days.
 - **Continue** resumes unfinished videos. **History** shows the most recent 500 entries. Use **⋮** to mark watched, mark unwatched or reset a position. A saved copy takes priority when you tap a card.
-- **Account → Import subscriptions…** accepts the extracted `subscriptions.csv` from Takeout's YouTube and YouTube Music export. Import up to 5,000 channels in a 2 MiB file. Repeating the import adds missing channels. Local follows stay on this device and leave your Google subscriptions unchanged.
-- **Account → Import watch history…** accepts `watch-history.json` up to 128 MiB. Choose JSON as the Takeout format for history. The last 500 distinct views help rank recommendations locally. A **Viewed on YouTube** entry has a date but no reliable completion or position. Importing preserves existing bookmarks and sends no watch events. Keep exports private.
+- **Account → Import subscriptions… → Choose file** accepts a Takeout ZIP or `subscriptions.csv`. Import up to 5,000 channels in a 2 MiB CSV. Repeating the import adds missing channels. Local follows stay on this device and leave your Google subscriptions unchanged.
+- **Account → Import watch history…** accepts a Takeout ZIP or `watch-history.json` up to 128 MiB. The last 500 distinct views help rank recommendations locally. A **Viewed on YouTube** entry has a date but no reliable completion or position. Importing preserves existing bookmarks and sends no watch events.
+
+The two imports are independent. You can select the same ZIP twice. For large archives or localized filenames, extract and choose the individual CSV or JSON file. Keep exports private.
 
 #### Playback and downloads
 
@@ -147,27 +166,27 @@ Tap a card to play, or use **⋮** for player choices. **Stream in player** asks
 
 **YouTube player** opens the official [IFrame player](https://developers.google.com/youtube/iframe_api_reference) inside Plex Offline. Entries available only through the YouTube Data API use that path. Embedding depends on YouTube, the creator and WebView support. Google API authorization and the embedded player's sign-in are separate.
 
-- **Open YouTube** and **Premium downloads** hand off to the official app, with a browser fallback. Use the Google account with Premium there. Some versions open YouTube's home screen instead of the downloads page. [Premium files](https://support.google.com/youtube/answer/11977233?hl=en) remain in YouTube.
+- **Open in YouTube** and **Premium downloads** hand off to the official app, with a browser fallback. Use the Google account with Premium there. Some versions open YouTube's home screen instead of the downloads page. [Premium files](https://support.google.com/youtube/answer/11977233?hl=en) remain in YouTube.
 - **Download…** opens **Saved** with the link filled in. You can also use **Share → Plex Offline** on a single video. Choose 360p, 720p (default), 1080p or Best available and confirm **Download**. Use the independent [yt-dlp](https://github.com/yt-dlp/yt-dlp) resolver only for public videos you are authorized to access this way. It receives no login cookies or API grants. Live, protected and sign-in-only streams are unsupported. Some public videos may also be unavailable.
 - **On this device** shows progress, rate and time remaining for the current video or audio stream. Android schedules one transfer at a time through WorkManager. Pause, resume or retry an interrupted job. Playback becomes available after the download and any merge finish. Saved files and resume points stay separate from Plex history.
 - The queue respects the app's Wi-Fi-only setting and bandwidth limit. Plex and yt-dlp each apply that limit independently. Pause one queue if both together saturate a slow line. Keep enough space for separate video and audio streams and the merged file. The storage check reserves at least 512 MiB or the configured minimum, whichever is larger.
 - **Export** copies a saved file through Android's system file picker. For the TV, choose a folder named `Plex Videos` at the top level of a USB drive and keep the suggested filename. Follow the [TV guide](tizen/README.md#videos-from-android). Removing the app deletes its private library. Exported copies remain.
 
-#### Optional Google connection
+#### Optional Google API sync
 
-Public search and playback work without a Google account. The first time you set up a personal build, open **YouTube → Account → Google setup**. Google Play services can show the account picker before it checks the app's OAuth registration.
+Only follow these steps for the separate API library, device sync or playback reporting. Live feeds and Takeout imports work without this setup. Open **YouTube → Account → Advanced API sync… → Google setup**. Google Play services can show the account picker before it checks the app's OAuth registration.
 
 1. Create or select one [Google Cloud project](https://console.cloud.google.com/). Enable [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com). Enable Google Drive API only if you want device sync. Configure Google Auth Platform and add your account under [Audience → Test users](https://console.cloud.google.com/auth/audience) if the project is in testing. Testing grants can expire after seven days. Use the same project for [the TV client](tizen/README.md#connect-a-youtube-account).
 2. Create an [Android OAuth client](https://console.cloud.google.com/auth/clients). Copy the package name and certificate SHA-1 from **Google setup**. The GitHub release uses `app.plexoffline` and `42:52:13:E2:8E:02:D5:FF:D0:01:42:DE:15:ED:6D:E1:75:03:17:19`. Preview uses `app.plexoffline.preview` and a different certificate. Google Play services looks up the client automatically. No client secret, config file or rebuild is needed on the phone.
-3. Select **YouTube → Account → Connect YouTube** and grant `youtube.readonly` to refresh subscription membership. Both devices must use the same YouTube channel for sync. Local follows and Takeout imports stay separate.
+3. Select **YouTube → Account → Advanced API sync… → Connect API** and grant `youtube.readonly` to refresh subscription membership. Both devices must use the same YouTube channel for sync. Local follows and Takeout imports stay separate.
 4. To exchange positions, choose **Account → Sync with TV…** and allow `drive.appdata`. Then enable **Sync with Android…** on the TV. The [private Drive app folder](https://developers.google.com/workspace/drive/api/guides/appdata) holds up to 500 recent changes per installation, including video ID, title, position, duration, completion, timestamp and device ID. Only new plays and manual changes after opt-in are sent. A newer change wins, even when you replay from an earlier point. Keep both clocks accurate.
 5. To see future completions in YouTube, separately enable **Account → Sync finished videos…**. This requires Google's broader `youtube` permission. The app creates or reuses **Plex Offline · Watched**, checks ownership and privacy, and checks for a previous insertion before retrying. Only videos actually finished on a device with playlist sync on are queued. Imported views, manual marks and remote bookmarks never populate the playlist.
 
-If Google returns without connecting, check that the selected account has a YouTube channel and that the OAuth client, test user and YouTube API are in the same project. Then retry **Connect YouTube**. **Copy diagnostics** includes the YouTube connection state and the latest sign-in, stream and player results from the current app session. These entries omit account details and media URLs.
+If Google returns without connecting, check that the selected account has a YouTube channel and that the OAuth client, test user and YouTube API are in the same project. Then retry **Connect API**. **Copy diagnostics** reports API connection and authorization separately from browser launch, stream and player results. These entries omit account details and media URLs.
 
 Offline changes survive restarts. Android schedules retries with WorkManager using your Wi-Fi-only preference and checks periodically while sync is enabled. Use **Sync now** or **Sync watched playlist** to check immediately. If needed, reconnect the same account to keep pending work.
 
-**Turn off device sync** and **Turn off playlist sync** each discard their own pending changes. **Clear watch history** removes imported views, search results and local bookmarks and turns off device sync and YouTube history sharing. **Disconnect** removes account feeds, remote progress and pending reports. Local follows, imported views and saved videos remain. Remove the grant under [Google Account connections](https://myaccount.google.com/connections). Previously stored Drive data and playlist entries remain until removed through Google.
+**Turn off device sync** and **Turn off playlist sync** each discard their own pending changes. **Clear device history** removes imported views, search results and local bookmarks and turns off device sync and YouTube history sharing. **Disconnect** removes API account feeds, remote progress and pending reports. Local follows, imported views, saved videos and browser sign-in remain. Remove the grant under [Google Account connections](https://myaccount.google.com/connections). Previously stored Drive data and playlist entries remain until removed through Google.
 
 #### YouTube history through InnerTube
 
@@ -181,13 +200,15 @@ The app queues the latest playback interval per video for up to 500 videos and d
 
 #### Android video runtime
 
+The built-in browser uses [Mozilla GeckoView](https://mozilla.github.io/geckoview/) under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The [notice and source links](android/gen/android/app/src/main/assets/licenses/geckoview/NOTICE) ship in the APK. Update the dependency, license notice and extension version together when changing the reader engine or scripts.
+
 The Android build includes [youtubedl-android](https://github.com/yausername/youtubedl-android) and its FFmpeg package, version 0.18.1. Gradle fetches a [pinned yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12) and checks its SHA-256 before packaging. Update the version and checksum together in `android/gen/android/app/build.gradle.kts`. The app does not self-update yt-dlp.
 
 The FFmpeg package contains WebP libraries built with 4 KiB alignment. For arm64 and x86_64, `FfmpegRuntimeTask` rebuilds them from checksum-verified [libwebp 1.6.0](https://chromium.googlesource.com/webm/libwebp/+/refs/tags/v1.6.0) with 16 KiB alignment. Set `NDK_HOME` to an Android NDK with flexible page size support (tested with r29). These libraries are separate from the optional Media3 FFmpeg audio extension. Review GPL and corresponding source obligations before distributing builds.
 
 ### Building the APK
 
-The build needs JDK 17, the Android SDK (platform 36, build-tools, NDK), the Rust Android targets and the Tauri CLI 2. It does not need Node.js.
+The build needs JDK 17, Android SDK platforms 36 and 37.2, build-tools, the NDK, the Rust Android targets and the Tauri CLI 2. It does not need Node.js.
 
 ```powershell
 rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi i686-linux-android
@@ -240,7 +261,7 @@ Remove-Item Env:PLEX_OFFLINE_PREVIEW
 
 The default tests use local fixtures to check imports, authorization scopes, bookmarks, resolver selection, Media3 playback with separate tracks, resumable HTTP transfers, QuickJS and FFmpeg merging. Add `-Pandroid.testInstrumentationRunnerArguments.publicLookup=true` for an optional public search, thumbnail and metadata lookup without playing a YouTube stream. For a 16 KiB emulator, add `-Pandroid.testInstrumentationRunnerArguments.requirePageSize=16384` to verify the actual page size.
 
-Run `cargo test --locked --lib --features youtube youtube` for shared mock API, consent, replay and offline conflict tests. Run `cargo test --locked --lib --features youtube public_web_protocol -- --ignored --nocapture` for a live metadata check that uses no account and fetches no media. It prints the player status even if playback is unavailable. Run `node --test tools/youtube-player.test.mjs` for embedded player controls and progress reporting without contacting YouTube. Recreate equivalent assets with FFmpeg in `android/gen/android/app/src/androidTest/assets`.
+Run `cargo test --locked --lib --features youtube youtube` for shared mock API, consent, replay and offline conflict tests. Run `cargo test --locked --lib --features youtube public_web_protocol -- --ignored --nocapture` for a live metadata check that uses no account and fetches no media. It prints the player status even if playback is unavailable. Run `node --test tools/youtube-player.test.mjs tools/youtube-reader.test.mjs` for embedded player controls, the reader's page scope and refresh behavior without contacting YouTube. Recreate equivalent assets with FFmpeg in `android/gen/android/app/src/androidTest/assets`.
 
 ```sh
 ffmpeg -f lavfi -i testsrc=size=192x108:rate=10 -t 15 -an -c:v libx264 -pix_fmt yuv420p pattern.mp4

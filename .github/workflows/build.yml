@@ -42,7 +42,7 @@ jobs:
       - name: Test core and YouTube library
         run: cargo test --features youtube
       - name: Test embedded player controls
-        run: node --test tools/youtube-player.test.mjs tools/app-update.test.mjs
+        run: node --test tools/youtube-player.test.mjs tools/youtube-reader.test.mjs tools/app-update.test.mjs
       - name: Package
         shell: pwsh
         run: |
@@ -165,6 +165,8 @@ jobs:
           if-no-files-found: error
 
   release:
+    # Manual branch builds produce signed test artifacts without moving Latest.
+    if: github.ref == 'refs/heads/master'
     needs: [version, windows, android, samsung]
     runs-on: ubuntu-latest
     permissions:

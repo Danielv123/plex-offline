@@ -42,7 +42,7 @@ object NativeBridge {
     /** Private video library requests. The optional access token is short-lived and never logged. */
     @JvmStatic external fun nativeVideo(request: String, access: String?): String?
     @JvmStatic external fun nativeVideoHistory(fd: Int): Int
-    @JvmStatic external fun nativeVideoThumbnail(video: String): ByteArray?
+    @JvmStatic external fun nativeVideoThumbnail(video: String, persist: Boolean): ByteArray?
 
     /** Rust finished one account shelf. Other feeds can still be downloading. */
     @JvmStatic fun onVideoFeedsChanged() = VideoAccount.feedsChanged.postValue(Unit)

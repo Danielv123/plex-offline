@@ -38,7 +38,7 @@ internal fun Context.videoShape(fill: Int, radius: Int, border: Int? = null) = G
 internal data class HubVideo(
     val id: String, val title: String, val channel: String, val author: String, val published: Long,
     val public: Boolean, val position: Long, val duration: Long, val watched: Boolean,
-    val reason: String, val saved: Boolean, val seen: Long = 0L
+    val reason: String, val saved: Boolean, val seen: Long = 0L, val reader: Boolean = false
 ) {
     val time get() = DateUtils.formatElapsedTime(position / 1000)
     val label get() = listOfNotNull(
@@ -57,12 +57,12 @@ internal data class HubVideo(
     ).joinToString("  ·  ")
 
     companion object {
-        fun parse(o: JSONObject, saved: Boolean): HubVideo {
+        fun parse(o: JSONObject, saved: Boolean, reader: Boolean = false): HubVideo {
             val id = o.getString("id")
             require(VideoLink.validId(id))
             return HubVideo(id, o.optString("title", id), o.optString("channel"), o.optString("author"),
                 o.optLong("published"), o.optBoolean("public"), o.optLong("position"), o.optLong("duration"),
-                o.optBoolean("watched"), o.optString("reason"), saved, o.optLong("seen"))
+                o.optBoolean("watched"), o.optString("reason"), saved, o.optLong("seen"), reader)
         }
     }
 }
@@ -73,9 +73,15 @@ internal object VideoThumbnails {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
 
-    fun clear() = cache.evictAll()
+    @Volatile private var generation = 0
 
-    fun bind(view: ImageView, id: String) {
+    fun clear() {
+        generation++
+        cache.evictAll()
+    }
+
+    fun bind(view: ImageView, id: String, persist: Boolean) {
+        val ticket = generation
         view.tag = id
         val cached = cache[id]
         view.setImageBitmap(cached)
@@ -83,16 +89,20 @@ internal object VideoThumbnails {
         val ref = java.lang.ref.WeakReference(view)
         pool.execute {
             val target = ref.get() ?: return@execute
-            if (target.tag != id) return@execute
+            if (target.tag != id || ticket != generation) return@execute
             val bitmap = cache[id] ?: runCatching {
-                val bytes = checkNotNull(NativeBridge.nativeVideoThumbnail(id))
+                val bytes = checkNotNull(NativeBridge.nativeVideoThumbnail(id, persist))
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                 check(opts.outWidth in 1..640 && opts.outHeight in 1..480)
                 checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
             }.getOrNull() ?: return@execute
-            cache.put(id, bitmap)
-            target.post { if (target.tag == id) target.setImageBitmap(bitmap) }
+            target.post {
+                if (ticket == generation && target.tag == id) {
+                    cache.put(id, bitmap)
+                    target.setImageBitmap(bitmap)
+                }
+            }
         }
     }
 }
@@ -189,7 +199,7 @@ internal class VideoCards(
         holder.card.setOnLongClickListener { details(item); true }
         holder.progress.isVisible = item.position > 0 && item.duration > 0
         holder.progress.progress = (1000L * item.position / item.duration.coerceAtLeast(1L)).coerceIn(0, 1000).toInt()
-        VideoThumbnails.bind(holder.thumbnail, item.id)
+        VideoThumbnails.bind(holder.thumbnail, item.id, persist = !item.reader)
     }
 
     override fun onViewRecycled(holder: Holder) {

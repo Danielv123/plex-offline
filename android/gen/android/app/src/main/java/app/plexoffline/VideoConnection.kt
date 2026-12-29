@@ -137,7 +137,7 @@ internal class VideoConnection(app: Application, private val saved: SavedStateHa
                 if (current.value !== Checking) return@post
                 val error = outcome.exceptionOrNull()
                 if (error != null) return@post fail(request, accountIssue((error as? VideoAccount.Problem)?.reason))
-                VideoDiagnostics.signIn = VideoDiagnostics.Status(Result.CONNECTED)
+                VideoDiagnostics.apiSignIn = VideoDiagnostics.Status(Result.CONNECTED)
                 current.value = Connected(request)
             }
         }
@@ -149,7 +149,7 @@ internal class VideoConnection(app: Application, private val saved: SavedStateHa
     }
 
     private fun fail(request: Request, issue: Issue, code: Int? = null) {
-        VideoDiagnostics.signIn = VideoDiagnostics.Status(issue, code)
+        VideoDiagnostics.apiSignIn = VideoDiagnostics.Status(issue, code)
         current.value = Failed(request, issue, code)
     }
 

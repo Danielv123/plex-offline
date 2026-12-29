@@ -35,6 +35,27 @@ class VideoLinkTest {
         assertThrows(IllegalArgumentException::class.java) { VideoLink.url("../bad") }
     }
 
+    @Test fun browserResumeUsesOnlyAValidatedIdAndWholeSeconds() {
+        for (position in listOf(-1L, 0L, 999L)) {
+            assertEquals(VideoLink.url(id), VideoLink.resumeUrl(id, position))
+        }
+        assertEquals("https://www.youtube.com/watch?v=$id&t=72s", VideoLink.resumeUrl(id, 72_999))
+        assertEquals(id, VideoLink.parse(VideoLink.resumeUrl(id, 3_600_001)))
+        assertThrows(IllegalArgumentException::class.java) { VideoLink.resumeUrl("$id&list=WL", 2000) }
+    }
+
+    @Test fun accountPagesUseFixedYouTubeWebDestinations() {
+        assertEquals(listOf(
+            "https://www.youtube.com/signin?next=%2Ffeed%2Fsubscriptions",
+            "https://www.youtube.com/",
+            "https://www.youtube.com/feed/subscriptions",
+            "https://www.youtube.com/feed/history",
+            "https://www.youtube.com/playlist?list=WL",
+            "https://www.youtube.com/playlist?list=LL"
+        ), VideoWeb.Page.entries.map { it.url })
+        VideoWeb.Page.entries.forEach { assertNull(VideoLink.parse(it.url)) }
+    }
+
     @Test fun requestUsesOneCanonicalUrlAndFixedPaths() {
         val dir = File("saved")
         val r = VideoDownload.request(video, dir)

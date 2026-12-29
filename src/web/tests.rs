@@ -911,7 +911,7 @@ impl crate::app::platform::Platform for FakeMobile {
         }))
     }
     fn video_diagnostics(&self) -> Option<String> {
-        Some("YouTube sign-in: setup required (10)".into())
+        Some("YouTube API authorization: setup required (10)".into())
     }
     fn features(&self) -> crate::app::platform::Features {
         let mut f = crate::app::platform::HeadlessPlatform.features();
@@ -987,9 +987,9 @@ async fn web_platform_power_battery_and_background_settings() {
     }
     let report = super::api::diagnostics_text(&app).unwrap();
     assert!(report.contains("No decoder") && !report.contains("libmpv"));
-    assert!(report.contains("YouTube sign-in: setup required (10)"));
+    assert!(report.contains("YouTube API authorization: setup required (10)"));
     #[cfg(feature = "youtube")]
-    assert!(report.contains("YouTube connected: true")
+    assert!(report.contains("YouTube API connected: true")
         && !report.contains("Private name")
         && !report.contains("UC0000000000000000000000"));
     assert_eq!(v["features"]["background_jobs"], true);

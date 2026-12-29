@@ -38,7 +38,7 @@ import org.json.JSONArray
 import java.util.concurrent.Future
 
 /** Private in-app player. Intents contain a video ID and mode, never an arbitrary media URL. */
-@UnstableApi
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class VideoPlaybackActivity : AppCompatActivity() {
     private val store by lazy { VideoStore.get(applicationContext) }
     private val ui = Handler(Looper.getMainLooper())
@@ -106,11 +106,12 @@ class VideoPlaybackActivity : AppCompatActivity() {
         }, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER).apply { topMargin = videoDp(78) })
         val ctx = applicationContext
         val path = mode
+        val fromCard = intent.getLongExtra("resume", 0L).coerceIn(0L, 604_800_000L)
         // Read on the same serial executor used by the previous player's final save.
         VideoStore.io.execute {
             val item = runCatching { store.item(id) }.getOrNull()
-            val position = runCatching { VideoAccount.position(ctx, id, item?.position ?: 0L) }
-                .getOrDefault(item?.position ?: 0L)
+            val fallback = item?.position?.takeIf { it > 0 } ?: fromCard
+            val position = runCatching { VideoAccount.position(ctx, id, fallback) }.getOrDefault(fallback)
             val local = if (path == "saved" && item?.state == OfflineVideo.State.READY)
                 runCatching { VideoStore.file(ctx, id) }.getOrNull() else null
             val html = if (path == "embed") runCatching {
@@ -161,7 +162,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
                                 val stream = result.getOrElse {
                                     val issue = VideoDownload.classify(it)
                                     VideoDiagnostics.stream = Status(issue)
-                                    fail(PublicVideo.streamError(issue))
+                                    fail(PublicVideo.streamError(issue), needsAccount = issue == VideoDownload.Failure.SIGN_IN)
                                     return@resolved
                                 }
                                 VideoDiagnostics.stream = Status(if (stream.direct) PublicVideo.Lookup.INNERTUBE
@@ -346,7 +347,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
         }
     }
 
-    private fun fail(reason: String) {
+    private fun fail(reason: String, needsAccount: Boolean = false) {
         if (isFinishing || failure != null) return
         release()
         root.removeAllViews()
@@ -354,10 +355,20 @@ class VideoPlaybackActivity : AppCompatActivity() {
             .setNegativeButton("Close") { _, _ -> finish() }
             .setPositiveButton("Retry") { _, _ -> failure = null; start() }
             .setOnCancelListener { finish() }
-        if (mode != "embed") dialog.setNeutralButton("YouTube player") { _, _ ->
-            mode = "embed"
-            failure = null
-            start()
+        if (needsAccount || mode == "embed") {
+            dialog.setNeutralButton("YouTube web") { _, _ ->
+                if (VideoWeb.watch(this, id, lastSaved)) finish()
+                else {
+                    failure = null
+                    fail(reason, needsAccount)
+                }
+            }
+        } else {
+            dialog.setNeutralButton("YouTube player") { _, _ ->
+                mode = "embed"
+                failure = null
+                start()
+            }
         }
         failure = dialog.show()
     }

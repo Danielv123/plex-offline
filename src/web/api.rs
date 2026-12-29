@@ -2560,7 +2560,7 @@ pub fn diagnostics_text(app: &std::sync::Arc<crate::app::App>) -> anyhow::Result
             let connected = crate::youtube::feed::account(&app.db)
                 .map(|a| a.is_some().to_string())
                 .unwrap_or_else(|_| "unknown".into());
-            writeln!(o, "YouTube connected: {connected}")?;
+            writeln!(o, "YouTube API connected: {connected}")?;
         }
         writeln!(o, "{report}")?;
     }

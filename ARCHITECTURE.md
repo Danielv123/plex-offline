@@ -300,10 +300,36 @@ The client version and public Videos tab selector live together in `innertube/mo
 Use the ignored `public_web_protocol` test to check protocol drift without sending
 account information or requesting media.
 
+- Android's opt-in Live feeds use a dedicated GeckoView browser in the private
+  `VideoReaderActivity`. Only a visible, verified HTTPS top-level tab matching the
+  requested Home, Subscriptions or History page can supply cards. A bundled
+  extension reads rendered video tiles after native approval. It has no code on
+  Google sign-in pages, no network requests and no access to browser credentials
+  through its message interface. Authentication and YouTube web playback stay in
+  Gecko. Its renderer processes skip application startup for Plex and downloads.
+- The reader passes a bounded list of video IDs, titles, channel metadata, durations
+  and progress percentages to the hub. `VideoFeeds` retains the three snapshots
+  for the hub lifetime. An account change or disconnect invalidates pending results.
+  `mobile::reader_cards` checks the schema, deduplicates in order and prefers native
+  bookmarks and resets over estimates. It makes no writes to search, history or
+  sync queues. Reader artwork is excluded from new SQLite thumbnail writes.
+- The separate `VideoWeb` shortcuts use an external browser.
+  A generic HTTPS intent identifies the user's preferred browser before the app
+  targets its package. Custom Tabs add an explicit action for the page the user
+  selects. A non-exported activity validates the URL with `VideoLink` and builds
+  a fresh share intent containing only the canonical video link. Ordinary browser
+  sharing reaches the same form. A web resume link carries the local video ID and
+  whole seconds. It creates no local play event.
+- `VideoTakeout` handles subscriptions and JSON watch history independently.
+  It bounds ZIP scans to 4,096 entries and 256 MiB of inflated data and writes
+  no archive paths. Zipped history and non-seekable pipes reach the streaming Rust
+  parser through an unlinked private file descriptor. Seekable JSON goes directly
+  to the parser.
 - Public search, channel uploads, related results and direct MP4 lookup are anonymous.
-  Signed-in Home, subscriptions, Watch later, Liked videos and optional history use
-  the app's own Google grant. The client refuses redirects and signed-out answers to
-  account requests. Each shelf preserves server order and has a separate refresh time
+  The optional native account integration uses the app's own Google grant for
+  Home, subscriptions, Watch later, Liked videos and history. The client refuses
+  redirects and signed-out answers to account requests. Each shelf preserves
+  server order and has a separate refresh time
   and failure state. A connection generation guards against late replies after sign-out.
 - `feed.rs` keeps Data API membership, Atom uploads and local ranking available
   independently. A selected channel can refresh its public Videos tab without changing

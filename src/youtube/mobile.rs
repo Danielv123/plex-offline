@@ -20,6 +20,10 @@ enum Request {
     Page {
         view: feed::View,
     },
+    Reader {
+        view: feed::View,
+        videos: Vec<DisplayedVideo>,
+    },
     Channel {
         id: String,
     },
@@ -105,6 +109,89 @@ enum Request {
         force: bool,
     },
     Sync,
+}
+
+/// Only fields displayed on a YouTube video card can cross from the reader.
+/// Keep these out of the public search index, the watch log and sync queues.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplayedVideo {
+    id: String,
+    title: String,
+    author: String,
+    channel: String,
+    duration: u64,
+    percent: u8,
+}
+
+fn reader_cards(db: &Db, view: feed::View, videos: Vec<DisplayedVideo>) -> Result<Vec<feed::Card>> {
+    let reason = match view {
+        feed::View::Recommended => "YouTube Home",
+        feed::View::Subscriptions => "YouTube subscriptions",
+        feed::View::History => "YouTube history",
+        feed::View::Continue => anyhow::bail!("Invalid YouTube feed"),
+    };
+    ensure!(videos.len() <= 120, "Too many YouTube videos");
+    let mut seen = std::collections::HashSet::new();
+    let mut cards = Vec::with_capacity(videos.len());
+    for v in videos {
+        ensure!(
+            valid_id(&v.id)
+                && (v.channel.is_empty() || super::valid_channel(&v.channel))
+                && !v.title.trim().is_empty()
+                && v.title.chars().count() <= 240
+                && v.author.chars().count() <= 120
+                && !v
+                    .title
+                    .chars()
+                    .chain(v.author.chars())
+                    .any(char::is_control)
+                && v.percent <= 100
+                && v.duration <= 604_800_000,
+            "Invalid YouTube card"
+        );
+        if !seen.insert(v.id.clone()) {
+            continue;
+        }
+        // A percentage can only approximate a playhead. Exact bookmarks, including
+        // an explicit reset, take precedence. No inference from a history entry alone.
+        let local = history::lookup(db, &v.id)?.filter(|h| !h.remote && h.seen == 0);
+        let duration = local
+            .as_ref()
+            .map(|h| h.duration)
+            .filter(|d| *d > 0)
+            .unwrap_or(v.duration as i64);
+        let watched = local.as_ref().map_or(v.percent == 100, |h| h.watched);
+        let position = local.as_ref().map_or_else(
+            || {
+                if watched {
+                    0
+                } else {
+                    duration * i64::from(v.percent) / 100
+                }
+            },
+            |h| h.position,
+        );
+        cards.push(feed::Card {
+            video: feed::Video {
+                id: v.id,
+                title: v.title,
+                channel: v.channel,
+                author: v.author,
+                published: 0,
+                description: String::new(),
+            },
+            // Like a pasted video ID, eligible for an anonymous public lookup only.
+            public: true,
+            subscribed: view == feed::View::Subscriptions,
+            position,
+            duration,
+            watched,
+            seen: 0,
+            reason: reason.into(),
+        });
+    }
+    Ok(cards)
 }
 
 pub struct Library {
@@ -216,6 +303,9 @@ impl Library {
                 return Ok(value);
             }
             Page { view } => return Ok(json!({"videos":feed::list(db,view)?})),
+            Reader { view, videos } => {
+                return Ok(json!({"videos":reader_cards(db, view, videos)?}))
+            }
             Find { query } => return Ok(json!({"videos":self.api.inner.search(&query).await?})),
             Related { id } => return Ok(json!({"videos":self.api.inner.related(&id).await?})),
             Stream { id, height } => {
@@ -459,6 +549,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reader_preserves_order_and_local_resets_without_importing_views() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        crate::youtube::init(&db)?;
+        let lib = Library::new(db.clone())?;
+        let call = |op| request(&lib, op, None);
+        let clip = json!({"id":ID,"title":"Playhead"});
+        let card = |id: &str, n| {
+            json!({"id":id,"title":"Clip","author":"Studio",
+            "channel":OWNER,"duration":100_000,"percent":n})
+        };
+        let batch = |view, videos| json!({"op":"reader","view":view,"videos":videos});
+        let videos = json!([
+            card(ID, 36),
+            card("v12345678_B", 100),
+            card(ID, 51),
+            card("v12345678_C", 0)
+        ]);
+        for view in ["recommended", "subscriptions", "history"] {
+            let page = call(batch(view, videos.clone())).await;
+            let rows = page["videos"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0]["id"], ID);
+            assert_eq!(rows[0]["position"], 36_000);
+            assert_eq!(rows[0]["subscribed"], view == "subscriptions");
+            assert_eq!(rows[1]["position"], 0);
+            assert_eq!(rows[1]["watched"], true);
+            assert_eq!(rows[2]["watched"], false);
+            assert_eq!(rows[2]["position"], 0);
+        }
+        assert!(history::recent(&db)?.is_empty());
+        assert!(feed::list(&db, feed::View::Recommended)?.is_empty());
+        assert!(feed::channels(&db)?.is_empty());
+        assert!(feed::account(&db)?.is_none());
+        call(
+            json!({"op":"record","clip":clip,"position":12345,"duration":95000,
+            "ended":false,"native":true}),
+        )
+        .await;
+        let page = call(batch("history", videos.clone())).await;
+        assert_eq!(page["videos"][0]["position"], 12345);
+        assert_eq!(page["videos"][0]["duration"], 95000);
+        call(json!({"op":"mark","clip":clip,"watched":false})).await;
+        assert_eq!(
+            call(batch("history", videos)).await["videos"][0]["position"],
+            0
+        );
+        let mut extra = card(ID, 1);
+        extra["url"] = json!("discard");
+        for invalid in [
+            json!([extra]),
+            json!([card("bad", 0)]),
+            json!([card(ID, 101)]),
+            json!(vec![card(ID, 1); 121]),
+        ] {
+            assert!(call(batch("history", invalid)).await.get("error").is_some());
+        }
+        assert!(call(batch("continue", json!([])))
+            .await
+            .get("error")
+            .is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn connect_reports_setup_failures_without_leaking_google_errors() -> Result<()> {
         let db = Db::open_in_memory()?;
         crate::youtube::init(&db)?;
@@ -483,7 +637,10 @@ mod tests {
             ("grant-C", "Check Google API access and quota"),
         ] {
             let op = json!({"op":"connect","devices":false});
-            assert_eq!(request(&lib, op, Some(token)).await, json!({"error":expected}));
+            assert_eq!(
+                request(&lib, op, Some(token)).await,
+                json!({"error":expected})
+            );
             assert!(feed::account(&db)?.is_none());
         }
         Ok(())

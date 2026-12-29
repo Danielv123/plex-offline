@@ -139,7 +139,7 @@ class VideoLibraryActivity : AppCompatActivity() {
             add(label("Saved videos", 23, true), weight = 1f)
         })
         root.add(row().apply {
-            add(button("Open YouTube") { youtube("https://www.youtube.com/") }, weight = 1f)
+            add(button("YouTube web") { VideoWeb.open(this@VideoLibraryActivity, VideoWeb.Page.HOME) }, weight = 1f)
             add(button("Premium downloads") { youtube("https://www.youtube.com/feed/downloads") }, weight = 1f)
         }, 14)
 
@@ -368,7 +368,7 @@ class VideoLibraryActivity : AppCompatActivity() {
         private val copy = button("Export") {
             when (video.state) {
                 State.READY -> export(video)
-                State.FAILED -> youtube(VideoLink.url(video.id))
+                State.FAILED -> VideoWeb.watch(this@VideoLibraryActivity, video.id, video.position)
                 else -> Unit
             }
         }
@@ -422,7 +422,7 @@ class VideoLibraryActivity : AppCompatActivity() {
             bar.isIndeterminate = running && transfer?.percent == null
             bar.progress = transfer?.percent ?: item.progress
             copy.isVisible = item.state == State.READY || item.state == State.FAILED
-            copy.text = if (item.state == State.FAILED) "YouTube" else "Export"
+            copy.text = if (item.state == State.FAILED) "YouTube web" else "Export"
             action.isVisible = item.state != State.REMOVING
             delete.isVisible = action.isVisible
             action.text = when (item.state) {

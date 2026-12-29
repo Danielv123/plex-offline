@@ -41,7 +41,9 @@ val ffmpegRuntime = tasks.register<FfmpegRuntimeTask>("prepareFfmpegRuntime") {
 }
 
 android {
-    compileSdk = 36
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
     // Use the same toolchain as the Rust build when stripping preview builds.
     if (sideBySide) {
         providers.environmentVariable("NDK_HOME").orElse(providers.environmentVariable("ANDROID_NDK_HOME"))
@@ -152,6 +154,12 @@ val media3Version = "1.9.4"
 val ffmpegAudio = (findProperty("plexoffline.ffmpegAudio") ?: "true").toString().toBoolean()
 
 dependencies {
+    implementation("org.mozilla.geckoview:geckoview:162.0.20261218144139") {
+        // All Media3 components must match the native player's FFmpeg decoder.
+        exclude(group = "androidx.media3")
+    }
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
+    implementation("androidx.browser:browser:1.8.0")
     implementation("com.google.android.gms:play-services-auth:21.5.1")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")

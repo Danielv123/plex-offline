@@ -16,7 +16,10 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 @RunWith(AndroidJUnit4::class)
 class VideoHubTest {
@@ -39,7 +42,7 @@ class VideoHubTest {
             assertEquals(VideoConnection.Issue.INCOMPLETE, failure.issue)
             assertFalse(model.busy)
             assertFalse(saved.contains("picker"))
-            assertTrue(NativeBridge.videoDiagnostics().contains("YouTube sign-in: INCOMPLETE"))
+            assertTrue(NativeBridge.videoDiagnostics().contains("YouTube API authorization: INCOMPLETE"))
             model.setup()
             assertSame(VideoConnection.Setup, model.step.value)
             model.acknowledge()
@@ -119,7 +122,7 @@ class VideoHubTest {
         assertEquals(0L, saved.getLong("position"))
         VideoAccount.call(app, "mark") { put("clip", clip); put("watched", false) }
         assertFalse(VideoAccount.call(app, "state").optBoolean("pending"))
-        assertNull(NativeBridge.nativeVideoThumbnail("invalid"))
+        assertNull(NativeBridge.nativeVideoThumbnail("invalid", false))
     }
 
     @Test fun historyDocumentIsLocalAndDoesNotInventProgress() {
@@ -132,6 +135,10 @@ class VideoHubTest {
             file.writeText("""[{"header":"YouTube","title":"Watched Native test","titleUrl":"https://youtu.be/$id","time":"2025-12-20T12:00:00Z"}]""")
             assertEquals(1, read())
             assertEquals(0, read())
+            assertEquals(0, VideoTakeout.history(app, Uri.fromFile(file)))
+            val (reader, writer) = ParcelFileDescriptor.createPipe()
+            ParcelFileDescriptor.AutoCloseOutputStream(writer).use { it.write(file.readBytes()) }
+            assertEquals(0, VideoTakeout.readHistory(app, reader))
             val state = VideoAccount.call(app, "position") { put("id", id) }.getJSONObject("history")
             assertTrue(state.getLong("seen") > 0)
             assertFalse(state.getBoolean("watched"))
@@ -162,6 +169,40 @@ class VideoHubTest {
             val error = runCatching { add("unrelated,data") }.exceptionOrNull()
             assertTrue(error is VideoAccount.Problem && error.reason.contains("No YouTube channels"))
         } finally {
+            VideoAccount.call(app, "follow") { put("id", local); put("name", ""); put("on", false) }
+        }
+    }
+
+    @Test fun takeoutZipFeedsOnlyTheChosenComponentToTheNativeLibrary() {
+        val local = "UC" + UUID.randomUUID().toString().take(22)
+        val archive = ByteArrayOutputStream()
+        ZipOutputStream(archive).use { zip ->
+            zip.putNextEntry(ZipEntry("Takeout/subscriptions/subscriptions.csv"))
+            zip.write("$local,ignored,Example".toByteArray())
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("Takeout/history/watch-history.json"))
+            zip.write("""[{"header":"YouTube","title":"Watched Sample","titleUrl":"https://youtu.be/$id","time":"2025-12-20T12:00:00Z"}]""".toByteArray())
+            zip.closeEntry()
+        }
+        val file = java.io.File.createTempFile("takeout-fixture", ".zip", app.cacheDir)
+        fun channelPresent(): Boolean {
+            val channels = VideoAccount.call(app, "state").getJSONArray("channels")
+            return (0 until channels.length()).any { channels.getJSONObject(it).getString("id") == local }
+        }
+        try {
+            file.writeBytes(archive.toByteArray())
+            val uri = Uri.fromFile(file)
+            assertEquals(1, VideoTakeout.history(app, uri))
+            assertFalse(channelPresent())
+            assertEquals(1, VideoTakeout.subscriptions(app, uri))
+            assertTrue(channelPresent())
+            assertEquals(0, VideoTakeout.subscriptions(app, uri))
+            assertEquals(0, VideoTakeout.history(app, uri))
+            val entry = VideoAccount.call(app, "position") { put("id", id) }.getJSONObject("history")
+            assertFalse(entry.getBoolean("watched"))
+            assertEquals(0L, entry.getLong("position"))
+        } finally {
+            file.delete()
             VideoAccount.call(app, "follow") { put("id", local); put("name", ""); put("on", false) }
         }
     }
@@ -202,7 +243,7 @@ class VideoHubTest {
         val searchEnd = SystemClock.elapsedRealtime()
         instrumentation.sendStatus(2, Bundle().apply { putLong("searchMs", searchEnd - time) })
         check(NativeBridge.ensureCore(app))
-        val thumb = NativeBridge.nativeVideoThumbnail(hits.getJSONObject(0).getString("id"))
+        val thumb = NativeBridge.nativeVideoThumbnail(hits.getJSONObject(0).getString("id"), true)
         assertTrue(thumb != null && thumb.size in 1..512*1024)
         val stream = PublicVideo.resolve(app,"DTi8wZ1a1TA", VideoQuality.SD)
         assertTrue(PublicVideo.validCdn(stream.video.url))

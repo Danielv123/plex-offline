@@ -44,6 +44,12 @@ fn store(db: &Db, id: &str, bytes: &[u8]) -> Result<()> {
 /// No arbitrary URLs, redirects, cookies or account headers. An offline
 /// restart can use the same images as the last online visit.
 pub async fn load(app: &App, id: &str) -> Result<Vec<u8>> {
+    load_card(app, id, true).await
+}
+
+/// A private feed may reuse existing artwork but must not leave a new list
+/// of viewed card IDs in the public thumbnail cache.
+pub async fn load_card(app: &App, id: &str, persist: bool) -> Result<Vec<u8>> {
     ensure!(valid_id(id) && id != "tv_test_001", "Invalid video");
     if let Ok(Some(data)) = cached(&app.db, id) {
         return Ok(data);
@@ -68,7 +74,9 @@ pub async fn load(app: &App, id: &str) -> Result<Vec<u8>> {
     ensure!(response.status().is_success(), "Image unavailable");
     let data = bounded(response, MAX_FILE).await?;
     ensure!(data.starts_with(&[0xff, 0xd8, 0xff]), "Invalid thumbnail");
-    let _ = store(&app.db, id, &data);
+    if persist {
+        let _ = store(&app.db, id, &data);
+    }
     Ok(data)
 }
 

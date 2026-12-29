@@ -24,6 +24,9 @@ object VideoLink {
         return "https://www.youtube.com/watch?v=$id"
     }
 
+    fun resumeUrl(id: String, positionMs: Long): String =
+        url(id) + if (positionMs >= 1000) "&t=${positionMs / 1000}s" else ""
+
     fun parse(text: String): String? {
         if (text.length !in 1..4096) return null
         val value = text.trim()
