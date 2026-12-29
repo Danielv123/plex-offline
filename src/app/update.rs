@@ -86,6 +86,7 @@ impl UpdateState {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ReleaseInfo {
+    pub tag: String,
     pub version: String,
     pub name: String,
     pub url: String,
@@ -93,6 +94,14 @@ pub struct ReleaseInfo {
     pub notes: String,
     pub asset: Option<String>,
     pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Prerelease,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -103,10 +112,14 @@ pub struct UpdateStatus {
     /// This build can install an in-place update.
     pub supported: bool,
     pub state: UpdateState,
+    /// The current operation only. Automatic checks always use Stable.
+    pub channel: Channel,
+    /// The stable offer and its timestamp survive a one-off prerelease check.
     pub checked_at: Option<i64>,
     pub latest: Option<ReleaseInfo>,
-    /// Newer asset for the selected target. Check target before presenting an action.
     pub available: bool,
+    /// Only populated for a newer, compatible prerelease.
+    pub prerelease: Option<ReleaseInfo>,
     pub bytes_done: u64,
     pub bytes_total: Option<u64>,
     pub error: Option<String>,
@@ -115,6 +128,7 @@ pub struct UpdateStatus {
 struct Inner {
     status: UpdateStatus,
     package: Option<Package>,
+    prerelease: Option<Package>,
     cancel: Option<CancellationToken>,
 }
 
@@ -130,6 +144,7 @@ impl Updater {
                 ..Default::default()
             },
             package: None,
+            prerelease: None,
             cancel: None,
         }))
     }
@@ -142,18 +157,27 @@ impl Updater {
         let mut status = self.status();
         if status.target == Target::AndroidPreview {
             status.regular_version = app.platform.regular_version();
-            if let (Some(installed), Some(latest)) = (&status.regular_version, &status.latest) {
-                status.available &= is_newer(&latest.version, installed);
+            if let Some(installed) = &status.regular_version {
+                if let Some(latest) = &status.latest {
+                    status.available &= is_newer(&latest.version, installed);
+                }
+                status.prerelease = status
+                    .prerelease
+                    .filter(|p| is_newer(&p.version, installed));
             }
         }
         status
     }
 
     pub async fn check(&self) {
-        self.check_at(&release::endpoint()).await;
+        self.check_at(&release::endpoint(), Channel::Stable).await;
     }
 
-    async fn check_at(&self, url: &str) -> UpdateStatus {
+    pub async fn check_prerelease(&self) {
+        self.check_at(release::RELEASES, Channel::Prerelease).await;
+    }
+
+    async fn check_at(&self, url: &str, channel: Channel) -> UpdateStatus {
         let (target, current) = {
             let mut inner = self.0.lock().unwrap();
             let s = &mut inner.status;
@@ -161,37 +185,70 @@ impl Updater {
                 return s.clone();
             }
             s.state = UpdateState::Checking;
+            s.channel = channel;
             s.error = None;
-            s.available = false;
+            if channel == Channel::Stable {
+                s.available = false;
+            }
+            s.prerelease = None;
             s.bytes_done = 0;
             s.bytes_total = None;
             (s.target, s.current.clone())
         };
-        let result = release::fetch(url, target, &current).await;
+        let result = match channel {
+            Channel::Stable => release::fetch(url, target, &current)
+                .await
+                .map(|(info, package)| (Some(info), package)),
+            Channel::Prerelease => release::fetch_prerelease(url, target, &current)
+                .await
+                .map(Option::unzip),
+        };
         let mut inner = self.0.lock().unwrap();
+        inner.prerelease = None;
         match result {
             Ok((info, package)) => {
                 inner.status.state = UpdateState::Idle;
-                inner.status.checked_at = Some(chrono::Utc::now().timestamp());
-                inner.status.latest = Some(info);
-                inner.status.available = package.is_some();
-                inner.package = package;
+                if channel == Channel::Stable {
+                    inner.status.checked_at = Some(chrono::Utc::now().timestamp());
+                    inner.status.latest = info;
+                    inner.status.available = package.is_some();
+                    inner.package = package;
+                } else {
+                    inner.status.prerelease = info;
+                    inner.prerelease = package;
+                }
             }
             Err(e) => {
                 tracing::warn!("update check failed: {e:#}");
                 inner.status.state = UpdateState::Failed;
                 inner.status.error = Some(format!("Could not check for updates: {e}"));
-                inner.status.latest = None;
-                inner.package = None;
+                if channel == Channel::Stable {
+                    inner.status.latest = None;
+                    inner.package = None;
+                }
             }
         }
         inner.status.clone()
     }
 
-    /// Claim the package synchronously so a second tap cannot race the worker.
     pub fn start(&self, app: &Arc<App>, action: Action) -> Result<()> {
+        self.start_selected(app, action, None)
+    }
+
+    /// A prerelease requires an explicit request for the exact tag shown to the user.
+    pub fn start_prerelease(&self, app: &Arc<App>, action: Action, tag: &str) -> Result<()> {
+        self.start_selected(app, action, Some(tag))
+    }
+
+    /// Claim the package synchronously so a second tap cannot race the worker.
+    fn start_selected(&self, app: &Arc<App>, action: Action, tag: Option<&str>) -> Result<()> {
         let status = self.status_for(app);
-        ensure!(status.available, "Check for a newer release first");
+        let offer = if let Some(tag) = tag {
+            status.prerelease.as_ref().filter(|p| p.tag == tag)
+        } else {
+            status.latest.as_ref().filter(|_| status.available)
+        }
+        .context("Check for a newer release first")?;
         if let Some(reason) =
             network::block_reason(app.settings().wifi_only, app.downloads.network())
         {
@@ -207,19 +264,23 @@ impl Updater {
                 !inner.status.state.busy(),
                 "An update is already in progress"
             );
-            let package = inner
-                .package
-                .clone()
-                .context("Check for a newer release first")?;
+            let (channel, latest, package) = if tag.is_some() {
+                (
+                    Channel::Prerelease,
+                    &inner.status.prerelease,
+                    &inner.prerelease,
+                )
+            } else {
+                (Channel::Stable, &inner.status.latest, &inner.package)
+            };
             ensure!(
-                status
-                    .latest
-                    .as_ref()
-                    .is_some_and(|r| r.version == package.version),
+                latest.as_ref() == Some(offer),
                 "Release changed. Check for updates again."
             );
+            let package = package.clone().context("Check for a newer release first")?;
             let cancel = app.shutdown.child_token();
             inner.cancel = Some(cancel.clone());
+            inner.status.channel = channel;
             inner.status.state = UpdateState::Downloading;
             inner.status.bytes_done = 0;
             inner.status.bytes_total = Some(package.asset.size);

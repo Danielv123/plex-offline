@@ -79,7 +79,9 @@ impl Page {
 pub enum Action {
     Open(Page),
     CheckUpdates,
+    CheckPrereleases,
     SaveUpdate,
+    SavePrerelease(String),
     CancelUpdate,
     Search(String),
     Reload,
@@ -792,9 +794,18 @@ pub async fn perform(app: &Arc<App>, action: Action) -> Result<Outcome> {
             app.updates.check().await;
             Refresh("")
         }
+        Action::CheckPrereleases => {
+            app.updates.check_prerelease().await;
+            Refresh("")
+        }
         Action::SaveUpdate => {
             app.updates
                 .start(app, plex_offline_core::app::update::Action::SaveKit)?;
+            Refresh("")
+        }
+        Action::SavePrerelease(tag) => {
+            app.updates
+                .start_prerelease(app, plex_offline_core::app::update::Action::SaveKit, &tag)?;
             Refresh("")
         }
         Action::CancelUpdate => {

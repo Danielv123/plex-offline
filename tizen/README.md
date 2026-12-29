@@ -46,6 +46,8 @@ Reopen the installed app from the TV or run `tizenforge run app.plexoffline.tv -
 
 Open **Settings → App updates**. The TV checks [the latest stable GitHub release](https://github.com/Danielv123/plex-offline/releases/latest) when you open the page, at most once an hour unless you check manually. The QR code opens the same page on your phone. If the release has no Samsung kit, keep the installed version.
 
+For a test build, select **Check for prereleases**. If a newer Samsung kit is available, review the tag and size and select **Save prerelease kit to USB**. The same verification and laptop installation steps apply. Automatic checks stay on stable releases.
+
 1. Choose a drive under **Settings → USB storage**. When a newer kit is available, choose **Save update kit to USB**. The download shares the bandwidth limit. Allow about two minutes for 33 MB at 320 KiB/s. You can cancel from this page.
 2. Wait for **saved to USB**. The TV checks the published size and SHA-256 before making the ZIP available in the drive's `Plex Offline TV` folder. The TV is still running the installed version. Stop playback, pause other transfers and exit Plex Offline before disconnecting USB.
 3. Extract `v<version>-plex-offline-samsung-s95c.zip` to a fresh folder on a Linux laptop. Use the same installer laptop and author certificate used for the initial install. If you use `TV_SIGN_DIR`, set it to the same private folder. From the extracted folder, run the following command.

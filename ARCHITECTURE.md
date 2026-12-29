@@ -360,12 +360,17 @@ account information or requesting media.
   `plex-offline-arm64-v8a.apk`, `plex-offline-x86_64.apk`, `plex-offline-tv-unsigned.tpk`,
   `plex-offline-samsung-s95c.zip` and `SHA256SUMS`. CI checks the Android signing fingerprint,
   TV manifest, kit contents and checksums before publishing.
-- Each shell declares an update target. `release.rs` reads the public GitHub
-  `releases/latest` endpoint. Only debug builds can override it with
-  `PLEX_OFFLINE_UPDATE_URL`. The updater accepts stable numeric tags, chooses the exact
-  asset and rejects unexpected GitHub asset URLs, duplicates and invalid sizes. A failed
-  check invalidates any previous offer. Opening App updates checks when the last successful
-  check is over an hour old. Package downloads require an explicit action.
+- Opening App updates checks GitHub `releases/latest` when the last successful stable
+  check is over an hour old. Only debug builds can override that endpoint with
+  `PLEX_OFFLINE_UPDATE_URL`. Stable tags use `vMAJOR.MINOR.PATCH`.
+- Explicit prerelease checks read up to 100 recent releases. They select the highest
+  newer numeric version marked as a prerelease with a package for this target. Tags
+  such as `android-v0.4.7-rc1` keep their full spelling in GitHub URLs and confirmations.
+  Only the numeric version goes into local filenames. Each new build needs a higher
+  numeric version, even when only the release candidate suffix changes.
+- A prerelease check preserves the stable offer. Starting a prerelease transfer requires
+  the exact tag in the current offer. Both channels reject unexpected asset URLs,
+  duplicates and invalid sizes. A failed check clears the offer for that channel.
 - A single mutex protects the offer, progress and cancellation token. The transfer checks
   the Wi-Fi policy and uses the same rate limiter as media. It publishes a temporary file
   only after confirming the size, SHA-256 from `SHA256SUMS` and GitHub's asset digest when
@@ -383,8 +388,9 @@ account information or requesting media.
   `kit_saved` and shows a release QR code. The bundled laptop script verifies the kit and
   invokes TizenForge to sign and install the TPK with the owner's certificate.
 - The authenticated web API exposes `GET /api/update` and POST operations under
-  `/api/update/` for `check`, `install`, `install-regular` and `cancel`. Samsung uses the
-  shared Rust updater directly without exposing these routes on the TV.
+  `/api/update/` for `check`, `check-prerelease`, `install`, `install-regular`,
+  `install-prerelease` and `cancel`. Samsung uses the shared Rust updater directly
+  without exposing these routes on the TV.
 
 ## Contracts
 - Services are fields of `App`; each has `start(app: Arc<App>)` spawning its loops; public methods

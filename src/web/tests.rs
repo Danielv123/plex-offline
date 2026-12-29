@@ -73,17 +73,20 @@ async fn update_controls_require_session_and_explicit_compatible_release() {
     assert_eq!(status["current"], env!("CARGO_PKG_VERSION"));
     assert_eq!(status["state"], "idle");
     assert_eq!(status["available"], false);
-    for action in ["check", "install", "install-regular", "cancel"] {
+    assert_eq!(status["channel"], "stable");
+    assert!(status["prerelease"].is_null());
+    for action in ["check", "check-prerelease", "install", "install-regular", "install-prerelease", "cancel"] {
         let url = format!("/api/update/{action}");
         let unsigned = anon("POST", &url).header(CSRF_HEADER, CSRF_VALUE).body(Body::empty()).unwrap();
         assert!(!send(&c, unsigned).await.0.is_success());
         let missing_header = req("POST", &url).body(Body::empty()).unwrap();
         assert_eq!(send(&c, missing_header).await.0, StatusCode::FORBIDDEN);
-        if action == "check" {
+        if action.starts_with("check") {
             continue; // Keep this suite independent of GitHub availability.
         }
         let expected = if action == "cancel" {StatusCode::OK} else {StatusCode::BAD_REQUEST};
-        assert_eq!(send(&c, json_req("POST", &url, serde_json::json!({}))).await.0, expected);
+        let body = serde_json::json!({"tag":"android-v0.4.7-rc1", "separate":false});
+        assert_eq!(send(&c, json_req("POST", &url, body)).await.0, expected);
     }
 }
 

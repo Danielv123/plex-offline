@@ -53,7 +53,9 @@ Open the UI again by clicking the tray icon. Right-click the tray icon for pause
 
 ### Updates
 
-Open **Settings → App updates** to check [GitHub Releases](https://github.com/Danielv123/plex-offline/releases/latest). The page checks automatically on first use and after an hour. **Check for updates** refreshes it immediately. Only a newer stable release with a matching package and checksums can be downloaded. You choose when to start or cancel the transfer. Updates share the download bandwidth limit and respect Wi-Fi only.
+Open **Settings → App updates** to check [GitHub Releases](https://github.com/Danielv123/plex-offline/releases/latest). The page checks for stable releases on first use and after an hour. **Check for updates** refreshes it immediately.
+
+On Android and Windows, choose **Update to prerelease** to look for a newer test build for your device. Review the tag and download size before confirming. This is a one-time choice. Normal checks continue to offer stable releases. A release with the same or a lower app version cannot replace your installation. Both paths verify the package and checksum, share the download bandwidth limit and respect Wi-Fi only. You can cancel a download in progress.
 
 - **Windows:** downloads the new `plex-offline.exe`, checks its SHA-256 against the release's `SHA256SUMS`, swaps it in next to the old one and restarts. The UI opens in a new browser tab. The folder must be writable; otherwise download the zip by hand. `libmpv-2.dll` is kept.
 - **Android** downloads the APK for the phone's CPU and checks the file, package ID, version and release signing certificate. Confirm in Android's installer. If asked, allow installs from Plex Offline and try again. A verified APK can be reused. Your settings and downloads stay in place.

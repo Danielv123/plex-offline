@@ -1400,6 +1400,25 @@ function updateCard() {
     await post(separate ? '/api/update/install-regular' : '/api/update/install');
     poll(100);
   });
+  const prerelease = (u) => act(async () => {
+    render({ ...u, state: 'checking', channel: 'prerelease' });
+    let result;
+    try { result = await post('/api/update/check-prerelease'); }
+    catch (e) { render(u); throw e; }
+    if (!box.isConnected) return;
+    render(result);
+    const offer = result.prerelease;
+    if (result.channel !== 'prerelease' || result.state !== 'idle' || !offer) return;
+    const separate = result.target === 'android_preview';
+    const label = separate ? (result.regular_version ? 'Update regular app' : 'Install regular app') : 'Install prerelease';
+    const note = separate ? ' The regular app installs separately. Your Preview library stays here.'
+      : isAndroid() ? ' Android will ask before installing.' : ' Plex Offline will restart.';
+    if (!await confirmDialog('Install prerelease ' + offer.tag + '?',
+      fmtBytes(offer.size) + ' · Prereleases may be unstable.' + note, label,
+      h('a', { href: offer.url, target: '_blank', rel: 'noopener noreferrer', onclick: openExternal }, 'What’s new'))) return;
+    await post('/api/update/install-prerelease', { tag: offer.tag, separate });
+    poll(100);
+  });
   const cancel = act(async () => { await post('/api/update/cancel'); poll(100); });
   const render = (u) => {
     clearTimeout(timer);
@@ -1408,28 +1427,34 @@ function updateCard() {
     const busy = u.state === 'downloading' || u.state === 'checking' || restarting;
     const preview = u.target === 'android_preview';
     const rel = u.latest;
+    const testing = u.channel === 'prerelease';
+    const active = testing ? u.prerelease : rel;
+    const version = active && (testing ? active.tag : active.version);
     box.appendChild(h('div', null, (preview ? 'Preview ' : 'This version: ') + (u.current || '?'),
       u.regular_version ? ' · Regular app ' + u.regular_version : '',
       u.checked_at ? h('span', { class: 'small muted' }, ' · checked ' + fmtAgo(u.checked_at * 1000)) : null));
-    if (u.state === 'checking') box.appendChild(h('div', { class: 'small muted' }, 'Checking GitHub…'));
+    if (u.state === 'checking') box.appendChild(h('div', { class: 'small muted', role: 'status' },
+      testing ? 'Checking for prereleases…' : 'Checking GitHub…'));
     if (u.state === 'downloading') {
       const pct = u.bytes_total ? Math.min(100, 100 * u.bytes_done / u.bytes_total) : 0;
       box.appendChild(h('div', null,
-        h('div', { class: 'small' }, 'Downloading ' + (rel ? rel.version : 'update') + (u.bytes_total ? ' · ' + fmtBytes(u.bytes_done) + ' of ' + fmtBytes(u.bytes_total) : '')),
+        h('div', { class: 'small' }, 'Downloading ' + (version || 'update') + (u.bytes_total ? ' · ' + fmtBytes(u.bytes_done) + ' of ' + fmtBytes(u.bytes_total) : '')),
         h('div', { class: 'bar', style: { maxWidth: '420px', marginTop: '4px' } }, h('i', { style: { width: pct.toFixed(1) + '%' } })),
         h('button', { class: 'btn small', type: 'button', onclick: cancel }, 'Cancel download')));
     } else if (restarting) {
-      box.appendChild(h('div', null, 'Installed. Restarting into ' + (rel ? rel.version : 'the new version') + '…'));
-    } else if (u.state === 'installer_opened' && u.available) {
+      box.appendChild(h('div', null, 'Installed. Restarting into ' + (version || 'the new version') + '…'));
+    } else if (u.state === 'installer_opened' && (testing ? active : u.available)) {
       box.appendChild(h('div', null, 'Follow the Android installer. If asked, allow installs from this app and try again.'));
     } else if (u.state === 'failed' && u.error) {
       box.appendChild(h('div', { class: 'small err-text' }, u.error));
+    } else if (testing && u.state === 'idle' && !active) {
+      box.appendChild(h('div', { class: 'small muted', role: 'status' }, 'No newer prerelease for this device.'));
     }
     if (rel && !busy) {
       const link = h('a', { href: rel.url, target: '_blank', rel: 'noopener noreferrer', onclick: openExternal }, 'What’s new');
-      let label = 'Latest release ' + rel.version;
+      let label = 'Latest stable release ' + rel.version;
       if (!rel.asset && (u.supported || preview)) label += ' · No package for this device';
-      else if (u.available) label = (preview ? 'Regular app ' : 'Version ') + rel.version + ' available';
+      else if (u.available) label = (preview ? 'Regular app ' : 'Stable version ') + rel.version + ' available';
       else if (u.supported) label += ' · Up to date';
       box.appendChild(h('div', { class: 'small muted' }, label, ' · ', link));
     }
@@ -1441,11 +1466,12 @@ function updateCard() {
     }
     if (!busy) {
       const label = preview ? (u.regular_version ? 'Update regular app' : 'Install regular app')
-        : u.state === 'failed' || u.state === 'installer_opened' ? 'Update again' : 'Update now';
+        : !testing && (u.state === 'failed' || u.state === 'installer_opened') ? 'Update again' : 'Update now';
       box.appendChild(h('div', { class: 'row' },
         u.available && (u.supported || preview) ? h('button', { class: 'btn primary small', type: 'button', onclick: install(u) },
           label + (rel && rel.size ? ' (' + fmtBytes(rel.size) + ')' : '')) : null,
-        h('button', { class: 'btn small', type: 'button', onclick: check }, 'Check for updates')));
+        h('button', { class: 'btn small', type: 'button', onclick: check }, 'Check for updates'),
+        u.supported || preview ? h('button', { class: 'btn small', type: 'button', onclick: prerelease(u) }, 'Update to prerelease') : null));
       if (u.available && u.supported) {
         box.appendChild(h('div', { class: 'small muted' }, isAndroid()
           ? 'Android will ask before installing. Your library and settings are kept.'

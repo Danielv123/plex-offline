@@ -89,6 +89,7 @@ fn render_home_and_remote_focus() -> anyhow::Result<()> {
     let mut staged = core.updates.status();
     staged.available = true;
     staged.latest = Some(ReleaseInfo {
+        tag: "v0.3.42".into(),
         version: "0.3.42".into(),
         name: "Plex Offline".into(),
         published_at: None,

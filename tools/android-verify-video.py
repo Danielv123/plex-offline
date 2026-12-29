@@ -116,6 +116,7 @@ def verify(apk, runtime, dexdump=None):
                 abi = name.split("/")[1]
                 for marker in (b"api.github.com/repos/Danielv123/plex-offline/releases/latest",
                                b"SHA256SUMS", b"/api/update/install-regular", b"/api/update/cancel",
+                               b"/api/update/check-prerelease", b"/api/update/install-prerelease",
                                f"plex-offline-{abi}.apk".encode()):
                     require(marker in data, f"{name} is missing updater code {marker!r}")
                 for marker in (b"Java_app_plexoffline_NativeBridge_nativeVideo\0",

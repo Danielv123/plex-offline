@@ -102,8 +102,10 @@ pub fn routes() -> Router<Ctx> {
         .route("/api/battery-settings", post(battery_settings))
         .route("/api/update", get(update_get))
         .route("/api/update/check", post(update_check))
+        .route("/api/update/check-prerelease", post(update_check_prerelease))
         .route("/api/update/install", post(update_install))
         .route("/api/update/install-regular", post(update_install_regular))
+        .route("/api/update/install-prerelease", post(update_install_prerelease))
         .route("/api/update/cancel", post(update_cancel))
         .route("/api/events", get(events))
 }
@@ -2334,6 +2336,13 @@ async fn update_check(State(ctx): State<Ctx>) -> ApiResult {
     update_get(State(ctx)).await
 }
 
+async fn update_check_prerelease(State(ctx): State<Ctx>) -> ApiResult {
+    let app = ctx.app.clone();
+    tokio::spawn(async move { app.updates.check_prerelease().await })
+        .await.map_err(|_| ApiError::bad("Prerelease check interrupted"))?;
+    update_get(State(ctx)).await
+}
+
 /// Download, verify and install the release found by the last check, in the background; poll
 /// `GET /api/update` for progress. Windows restarts into the new version, Android opens the
 /// system installer.
@@ -2345,6 +2354,20 @@ async fn update_install(State(ctx): State<Ctx>) -> ApiResult {
 
 async fn update_install_regular(State(ctx): State<Ctx>) -> ApiResult {
     ctx.app.updates.start(&ctx.app, crate::app::update::Action::InstallRegular)
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct InstallPrerelease {
+    tag: String,
+    separate: bool,
+}
+
+async fn update_install_prerelease(State(ctx): State<Ctx>, Json(body): Json<InstallPrerelease>) -> ApiResult {
+    use crate::app::update::Action;
+    let action = if body.separate { Action::InstallRegular } else { Action::Install };
+    ctx.app.updates.start_prerelease(&ctx.app, action, &body.tag)
         .map_err(|e| ApiError::bad(e.to_string()))?;
     Ok(Json(json!({ "ok": true })))
 }
